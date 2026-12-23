@@ -73,7 +73,10 @@ fn run(path: Option<PathBuf>) -> Result<()> {
     let loader = Loader::new(screen);
     let path = path.map(|p| std::path::absolute(&p).unwrap_or(p));
     let settings = settings::Settings::load();
-    let gallery = |place| Job::Gallery(Query { place, how: settings.how.clone(), known: None });
+    let gallery = |place| {
+        let how = settings.how_at(&place);
+        Job::Gallery(Query { place, how, known: None })
+    };
     let first = match &path {
         Some(p) if p.is_dir() => gallery(Place::Folder(p.clone())),
         Some(p) if folder::is_video(p) => Job::Thumb(p.clone(), loader::THUMBS[0]),

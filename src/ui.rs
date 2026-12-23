@@ -85,6 +85,8 @@ pub enum Id {
     Seek,
     Mute,
     Volume,
+    /// The path of a gallery, beside its parts: turns into a field.
+    Path,
     /// One of the folders on the way to the one that is shown.
     Crumb(u8),
     GalleryBar,
@@ -93,6 +95,8 @@ pub enum Id {
     Backdrop(Backdrop),
     /// What the mouse wheel does.
     Wheel,
+    /// Shadows and light behind the pictures.
+    Shades,
     Canvas,
     Film,
     FilmBar,
@@ -215,7 +219,7 @@ pub fn layout(i: &Input) -> Layout {
     let mut x = GAP;
     if i.gallery {
         l.items.push((Id::Home, Rect::new(x, top, BTN_W, BTN_H)));
-        x += BTN_W + 2.0;
+        x += BTN_W + 6.0;
         l.items.push((Id::Up, Rect::new(x, top, BTN_W, BTN_H)));
         x += BTN_W + 2.0;
     }
@@ -264,6 +268,7 @@ pub fn layout(i: &Input) -> Layout {
         // Up to the middle of the window.
         let w = (i.w / 2.0 - gap_l).max(160.0).min(l.title.w);
         l.path = Rect::new(gap_l, top, w, BTN_H);
+        l.items.push((Id::Path, l.path));
     }
 
     // Status bar.
@@ -313,11 +318,17 @@ pub fn layout(i: &Input) -> Layout {
         l.items.push((Id::Panel, p));
         l.items.push((Id::PanelClose, Rect::new(p.right() - 40.0, p.y + 8.0, 32.0, 32.0)));
         if i.settings {
+            // Closer together in a low window.
+            let (tall, low, tight) =
+                if p.h < 380.0 { (44.0, 44.0, 3.0) } else { (56.0, 50.0, 0.0) };
+            let top = p.y + 80.0 - 1.5 * tight;
+            let row = |y: f32, h: f32| Rect::new(p.x + 14.0, top + y, p.w - 28.0, h);
             for (n, b) in Backdrop::ALL.into_iter().enumerate() {
-                let y = p.y + 80.0 + n as f32 * 62.0;
-                l.items.push((Id::Backdrop(b), Rect::new(p.x + 14.0, y, p.w - 28.0, 56.0)));
+                l.items.push((Id::Backdrop(b), row(n as f32 * (tall + 6.0 - tight), tall)));
             }
-            l.items.push((Id::Wheel, Rect::new(p.x + 14.0, p.y + 266.0, p.w - 28.0, 50.0)));
+            let below = 3.0 * (tall + 6.0 - tight);
+            l.items.push((Id::Wheel, row(below, low)));
+            l.items.push((Id::Shades, row(below + low + 6.0 - tight, low)));
         } else {
             l.items.push((Id::PanelCopy, Rect::new(p.right() - 74.0, p.y + 8.0, 32.0, 32.0)));
         }
@@ -446,13 +457,15 @@ fn video_bar(l: &mut Layout, bottom: f32) {
 
 /// Space for the separator between two parts of the path.
 pub const CRUMB_GAP: f32 = 14.0;
+/// Room at the end of the path for the arrow that hints at a list.
+pub const PATH_ARROW: f32 = 30.0;
 /// Width of the "…" for the parts that are left out.
 const CRUMB_MORE: f32 = 26.0;
 
 /// Puts the parts of the path next to each other. If there is not enough room,
 /// the first ones are left out, except for a "…" that leads to the last of them.
 pub fn place_crumbs(l: &mut Layout, widths: &[f32]) {
-    let area = l.path.inset_xy(4.0, 0.0);
+    let area = Rect { x: l.path.x + 4.0, w: l.path.w - 4.0 - PATH_ARROW, ..l.path };
     let gaps = widths.len().saturating_sub(1) as f32 * CRUMB_GAP;
     let mut first = 0;
     if widths.iter().sum::<f32>() + gaps > area.w {
@@ -644,6 +657,16 @@ mod tests {
                     assert!(l.canvas.w > 200.0 && l.canvas.bottom() == 700.0);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn settings_fit() {
+        for h in [MIN_H, 900.0] {
+            let l = layout(&Input { settings: true, ..input(1000.0, h) });
+            let last = l.rect(Id::Shades).unwrap();
+            assert!(last.bottom() < l.panel.unwrap().bottom() - 2.0, "{last:?} in {h}");
+            assert!(l.rect(Id::Wheel).unwrap().bottom() < last.y);
         }
     }
 

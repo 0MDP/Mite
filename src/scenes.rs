@@ -420,6 +420,16 @@ fn gallery_choices() {
     s.draw("formats");
     s.app.act(Action::Escape);
 
+    // Another place has a choice of its own, and this one keeps it.
+    s.app.open_gallery(Place::Folder(folder.0.join("..")));
+    assert!(!s.app.how.shows("mp4"));
+    s.app.open_gallery(Place::Tree(folder.0.clone()));
+    assert!(s.app.how.shows("mp4") && !s.app.how.shows("ico"));
+    s.app.open_gallery(Place::Folder(folder.0.clone()));
+    s.wait(|a| a.gallery.loaded);
+    s.settle();
+    assert_eq!(s.app.settings().filters.len(), 1);
+
     s.click(Id::Sort);
     s.draw("sort menu");
     let (x, y) = find(&s.app, Action::SortBy(Sort::Name));
@@ -643,4 +653,110 @@ fn programs_menu() {
         s.settle();
         s.draw(if dark { "programs dark" } else { "programs light" });
     }
+}
+
+#[test]
+fn dark_pictures_stand_out() {
+    let folder = Folder::new("night");
+    // Screenshots of dark programs, among others.
+    for n in (0..PICTURES).filter(|n| n % 10 < 7) {
+        let grey = [0x1c, 0x1c, 0x1c, 0xff];
+        let p = Pixels { w: 900, h: 500, data: grey.repeat(900 * 500) };
+        std::fs::write(folder.file(n), bmp(&p)).unwrap();
+    }
+    let mut s = Scene::new(&folder.file(WHITE), true, Backdrop::Mica);
+    s.click(Id::Gallery);
+    s.wait(|a| a.gallery.loaded);
+    s.app.act(Action::SortBy(Sort::Name));
+    s.app.act(Action::Descending(false));
+    s.wait(|a| a.gallery.files()[0].path.ends_with("picture 00.bmp"));
+    s.app.act(Action::First);
+    s.settle();
+    // The pointer on a bright one, and a small group with nothing around it.
+    let (x, y) = s.app.gallery.cell(7).center();
+    s.app.on_mouse_move(x, y);
+    s.settle();
+    let shot = s.draw("dark pictures");
+    // Lighter than the window between the dark ones, darker beside the others.
+    let beside = |i: usize| {
+        let r = s.app.gallery.cell(i);
+        at(&shot, (r.right() + 4.0, r.center().1))
+    };
+    let [dark, bright] = [beside(0), beside(7)];
+    assert!(dark[0] > 15 && dark[0] + 8 > dark[3], "{dark:?} is not light");
+    assert!(bright[3] > 40 && bright[0] < bright[3] / 2, "{bright:?} is not dark");
+    // Around the one under the pointer there is a ring, with a gap.
+    let r = s.app.gallery.cell(7);
+    assert!(at(&shot, (r.x - 3.0, y))[3] > 180 && at(&shot, (r.x - 1.0, y))[3] < 150);
+
+    s.app.act(Action::Shades);
+    let (x, y) = (r.right() + 4.0, r.center().1);
+    s.app.on_mouse_move(5.0, 5.0);
+    s.settle();
+    assert_eq!(at(&s.draw("without shades"), (x, y))[3], 0);
+    s.app.act(Action::Shades);
+    s.app.act(Action::Search);
+    s.app.type_text("picture 00");
+    s.wait(|a| a.gallery.files().len() == 1);
+    s.app.act(Action::SortBy(Sort::Modified));
+    s.settle();
+    s.draw("a lonely dark one");
+}
+
+#[test]
+fn paths_are_typed() {
+    let folder = Folder::new("path");
+    let inner = folder.0.join("Trip 7");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::create_dir_all(folder.0.join("Other")).unwrap();
+    std::fs::copy(folder.file(7), inner.join("inside.bmp")).unwrap();
+    let mut s = Scene::new(&folder.file(WHITE), true, Backdrop::Mica);
+    s.click(Id::Gallery);
+    s.wait(|a| a.gallery.loaded);
+
+    // A click on the folder one is in opens the field and offers the usual ones.
+    s.click(Id::Crumb(s.app.crumbs.len() as u8 - 1));
+    assert!(s.app.path.active && s.app.path.all);
+    assert_eq!(s.app.path.text(), folder.0.display().to_string());
+    assert!(s.app.menu.as_ref().is_some_and(|m| m.items.len() > 1));
+    s.draw("path offers");
+
+    // Typing goes on inside, and Tab completes.
+    let labels = |a: &App| -> Vec<String> {
+        a.menu.iter().flat_map(|m| m.items.iter().map(|i| i.label.clone())).collect()
+    };
+    s.app.type_text(&format!("{}\\", folder.0.display()));
+    s.wait(|a| labels(a) == ["Other", "Trip 7"]);
+    s.app.type_text("tr");
+    assert_eq!(labels(&s.app), ["Trip 7"]);
+    s.settle();
+    s.draw("path typed");
+    s.app.complete_path();
+    assert_eq!(s.app.path.text(), format!("{}\\", inner.display()));
+    s.app.type_text("nothing");
+    s.app.enter_path();
+    assert!(s.app.path.active && s.app.toast.is_some(), "stays for another try");
+
+    // As copied in File Explorer.
+    s.app.edit_text(crate::field::Edit::SelectAll);
+    s.app.type_text(&format!("\"{}\"", inner.display()));
+    s.app.enter_path();
+    assert!(!s.app.path.active && s.app.menu.is_none());
+    s.wait(|a| a.gallery.loaded);
+    assert_eq!(s.app.gallery.place, Place::Folder(inner.clone()));
+    assert_eq!(s.app.settings().recent, std::slice::from_ref(&inner));
+
+    // Now it is the first one offered; a click elsewhere puts the path back.
+    s.app.act(Action::EditPath);
+    assert_eq!(labels(&s.app)[0], "Trip 7");
+    let (x, y) = s.app.layout.canvas.center();
+    s.app.on_mouse_down(x, y + 250.0);
+    s.app.on_mouse_up(x, y + 250.0);
+    assert!(!s.app.path.active && s.app.menu.is_none());
+    assert!(s.app.layout.rect(Id::Crumb(0)).is_some());
+
+    // The folders everybody has go by the names people know.
+    let pictures = &crate::shell::usual_folders()[0];
+    let label = pictures.as_ref().map(|dir| s.app.folder_label(dir).0);
+    assert!(label.is_none_or(|l| l == s.app.s.pictures));
 }

@@ -73,6 +73,11 @@ strings! {
     gallery: "Gallery", "Галерея";
     all_photos: "All photos", "Все фото";
     up: "Up one folder", "На папку выше";
+    path_tip: "Type or paste a path", "Ввести или вставить путь";
+    path_hint: "Paste the path of a folder", "Вставьте путь к папке";
+    no_such_folder: "There is no such folder", "Такой папки нет";
+    downloads: "Downloads", "Загрузки";
+    desktop: "Desktop", "Рабочий стол";
     subfolders: "With subfolders", "С подпапками";
     subfolders_tip: "Also show what is in the folders inside", "Показать и то, что лежит во вложенных папках";
     search: "Search", "Поиск";
@@ -117,6 +122,8 @@ strings! {
     wheel_leafs: "Leaf with the wheel", "Листать колесом";
     wheel_zooms_note: "Now it zooms; Ctrl + wheel leafs", "Сейчас приближает, с Ctrl — листает";
     wheel_leafs_note: "Ctrl + wheel zooms", "С Ctrl — приближает";
+    shades: "Glow behind pictures", "Свечение под фото";
+    shades_note: "Shadow or light around them", "Тень или свет вокруг снимка";
     plain: "Plain", "Обычный";
     plain_note: "One even colour", "Ровный цвет без эффектов";
     mica: "Mica", "Mica";

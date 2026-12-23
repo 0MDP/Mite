@@ -82,6 +82,11 @@ pub fn is_video_ext(ext: &str) -> bool {
     VIDEOS.iter().any(|(k, _)| ext.eq_ignore_ascii_case(k))
 }
 
+/// Icons are pictures too, but hardly ever the ones somebody is looking for.
+pub fn is_icon_ext(ext: &str) -> bool {
+    ext.eq_ignore_ascii_case("ico")
+}
+
 pub fn is_video(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(is_video_ext)
 }
@@ -90,9 +95,13 @@ pub fn is_media(path: &Path) -> bool {
     is_picture(path) || is_video(path)
 }
 
-/// All known extensions of pictures or of videos.
+/// All known extensions of pictures, except icons, or of videos.
 pub fn extensions(videos: bool) -> Vec<&'static str> {
-    if videos { VIDEOS.iter().map(|(e, _)| *e).collect() } else { EXTENSIONS.to_vec() }
+    if videos {
+        VIDEOS.iter().map(|(e, _)| *e).collect()
+    } else {
+        EXTENSIONS.iter().copied().filter(|e| !is_icon_ext(e)).collect()
+    }
 }
 
 /// Name of a video's format.

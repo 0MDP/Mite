@@ -572,6 +572,7 @@ fn key_action(key: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> Option<Ac
         (VK_C, true, true, false) => Action::CopyPath,
         (VK_O, true, _, false) => Action::OpenFile,
         (VK_F, true, _, false) => Action::Search,
+        (VK_L, true, _, false) => Action::EditPath,
         (VK_P, true, _, false) => Action::Print,
         (VK_E, true, _, false) => Action::Reveal,
         (VK_B, true, _, false) => Action::Wallpaper,
@@ -610,7 +611,24 @@ fn video_key(key: VIRTUAL_KEY, shift: bool) -> Option<Action> {
     })
 }
 
-/// What a key does while something is typed into the search field. `None` if it
+/// What a key does only while the path is typed. Returns whether it was used.
+fn path_key(a: &mut App, key: VIRTUAL_KEY, ctrl: bool) -> bool {
+    match key {
+        VK_UP => drop(a.menu_key(-1, false)),
+        VK_DOWN => drop(a.menu_key(1, false)),
+        VK_RETURN if a.menu.as_ref().is_some_and(|m| m.selected.is_some()) => {
+            a.menu_key(0, true);
+        }
+        VK_RETURN => a.enter_path(),
+        VK_TAB => a.complete_path(),
+        VK_ESCAPE => a.leave_search(false),
+        VK_C if ctrl => a.copy_typed_path(),
+        _ => return false,
+    }
+    true
+}
+
+/// What a key does while something is typed. `None` if it
 /// means the same as always; otherwise whether Windows is to ignore it.
 fn search_key(a: &mut App, key: VIRTUAL_KEY, ctrl: bool, alt: bool) -> Option<bool> {
     let edit = match (key, ctrl) {
@@ -642,7 +660,7 @@ fn search_key(a: &mut App, key: VIRTUAL_KEY, ctrl: bool, alt: bool) -> Option<bo
         // Arrives as text, in another message.
         _ => return Some(false),
     };
-    a.edit_search(edit);
+    a.edit_text(edit);
     Some(true)
 }
 
@@ -651,7 +669,14 @@ fn on_key(hwnd: HWND, key: VIRTUAL_KEY) -> bool {
     let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0.into()) } < 0;
     let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
     with(hwnd, |a| {
-        if a.search.active
+        if a.path.active && !alt && path_key(a, key, ctrl) {
+            return true;
+        }
+        if a.browsing && ctrl && key == VK_V && !a.typing() {
+            // Most likely a path.
+            a.act(Action::EditPath);
+        }
+        if a.typing()
             && let Some(used) = search_key(a, key, ctrl, alt)
         {
             return used;
@@ -891,8 +916,9 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
             DONE
         }
         WM_SETCURSOR if l.0 as u32 & 0xffff == HTCLIENT => {
-            let (hide, text) =
-                with(hwnd, |a| (a.fullscreen && !a.controls, a.hover == Some(Id::Search)))?;
+            let (hide, text) = with(hwnd, |a| {
+                (a.fullscreen && !a.controls, matches!(a.hover, Some(Id::Search | Id::Path)))
+            })?;
             // SAFETY: no cursor hides it; the class cursor is the default.
             (hide || text).then(|| unsafe {
                 SetCursor(if hide { None } else { LoadCursorW(None, IDC_IBEAM).ok() });

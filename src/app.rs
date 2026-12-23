@@ -5,7 +5,9 @@
 //! `window.rs` once the state is no longer borrowed: those calls send messages
 //! back to our own window while they run.
 
-use std::cell::Cell;
+mod address;
+
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -13,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::UI::Shell::IAssocHandler;
 
-use crate::catalog::{Group, How, Known, Listing, Place, Query, Sort};
+use crate::catalog::{Filters, Group, How, Known, Listing, Place, Query, Sort};
 use crate::decode::{Decoded, Exif, Frame, Orientation, Pixels};
 use crate::field::{Edit, Field};
 use crate::folder::{self, Entry};
@@ -27,6 +29,7 @@ use crate::ui::{self, Id, Layout, Rect};
 use crate::video::Player;
 use crate::view::{self, Stage, View};
 use crate::{ocr, shell, sizes};
+pub use address::MAX_RECENT;
 
 /// Pictures decoded ahead on either side of the current one.
 const PREFETCH: usize = 2;
@@ -34,7 +37,7 @@ const PREFETCH: usize = 2;
 const MAX_THUMBS: usize = 300 << 20;
 /// Bytes of GIFs that move in the gallery; any more stay still.
 const MAX_MOVING: usize = 384 << 20;
-/// The caret of the search field appears and disappears this often.
+/// The caret of a text field appears and disappears this often.
 const BLINK: Duration = Duration::from_millis(530);
 /// Zooming the gallery by one step.
 const GALLERY_ZOOM: f32 = 1.15;
@@ -148,8 +151,14 @@ pub enum Action {
     Subfolders,
     Search,
     ClearSearch,
+    /// Turns the path into a field to type into.
+    EditPath,
+    /// Goes to a folder from the list below that field.
+    Offer(usize),
     /// Changes what the mouse wheel does.
     Wheel,
+    /// Shadows and light behind the pictures, or none.
+    Shades,
     SortBy(Sort),
     Descending(bool),
     GroupBy(Group),
@@ -367,6 +376,14 @@ pub struct App {
     pub how: How,
     pub look: Look,
     pub search: Field,
+    /// Holds the path only while it is typed.
+    pub path: Field,
+    /// Folders listed below the path, and where one went by typing before.
+    offers: Vec<PathBuf>,
+    recent: Vec<PathBuf>,
+    /// The folders inside the one that was typed last.
+    inside: Option<(PathBuf, Vec<PathBuf>)>,
+    usual: OnceCell<Vec<address::Usual>>,
     /// The caret is in its visible half second.
     pub caret: bool,
     /// Numbers of photos, videos and hidden files in the gallery.
@@ -398,6 +415,11 @@ pub struct App {
     awake: Option<Instant>,
 
     pub wheel_leafs: bool,
+    /// Shadows and light behind the pictures.
+    pub shades: bool,
+    filters: Filters,
+    /// How strongly pictures in the gallery are lit by the pointer.
+    lit: HashMap<usize, f32>,
     /// Parts of a step of the wheel that touchpads have sent so far.
     wheel_rest: f32,
     pub view: View,
@@ -450,6 +472,11 @@ impl App {
             how: settings.how,
             look: settings.look,
             search: Field::default(),
+            path: Field::default(),
+            offers: Vec::new(),
+            recent: settings.recent,
+            inside: None,
+            usual: OnceCell::new(),
             caret: false,
             counts: (0, 0, 0),
             rewind: false,
@@ -470,6 +497,9 @@ impl App {
             muted: settings.muted,
             awake: None,
             wheel_leafs: settings.wheel_leafs,
+            shades: settings.glow,
+            filters: settings.filters,
+            lit: HashMap::new(),
             wheel_rest: 0.0,
             view: View::default(),
             filmstrip: settings.filmstrip,
@@ -511,6 +541,9 @@ impl App {
             volume: self.volume,
             muted: self.muted,
             wheel_leafs: self.wheel_leafs,
+            glow: self.shades,
+            filters: self.filters.clone(),
+            recent: self.recent.clone(),
         }
     }
 
@@ -572,6 +605,9 @@ impl App {
         if let Some((bar, _)) = self.gallery.bar() {
             self.layout.items.push((Id::GalleryBar, bar));
         }
+        if self.path.active {
+            return;
+        }
         let width = |c: &Crumb| {
             self.gfx.as_ref().map_or(80.0, |g| g.text_width(&c.label, Font::Body)) + 20.0
         };
@@ -594,6 +630,11 @@ impl App {
     /// What a file looks like in the gallery at this moment.
     pub fn tile(&self, path: &Path) -> Option<&ID2D1Bitmap1> {
         self.moving.get(path).and_then(|m| m.bitmap.as_ref()).or_else(|| self.thumb(path))
+    }
+
+    /// How bright a file is along its edges, 0 to 1, once its thumbnail is here.
+    pub fn tile_brightness(&self, path: &Path) -> Option<f32> {
+        self.thumbs.get(path).filter(|t| t.texture.is_some()).map(|t| t.edge)
     }
 
     /// How bright the current picture is along its edges, 0 to 1.
@@ -675,6 +716,7 @@ impl App {
         if self.panel != Some(Panel::Settings) {
             self.panel = None;
         }
+        self.stop_typing();
         self.text = TextScan::None;
         self.menu = None;
         self.drag = None;
@@ -693,7 +735,9 @@ impl App {
             self.slow = false;
             self.effects.push(Effect::SetTimer(Timer::Slow, SLOW));
         }
-        self.crumbs = crumbs(&place, self.s.all_photos);
+        self.how.formats = self.filters.get(&place.key()).cloned().unwrap_or_default();
+        self.lit.clear();
+        self.crumbs = self.crumbs_to(&place);
         let title = self.crumbs.last().map(|c| c.label.clone()).unwrap_or_default();
         self.effects.push(Effect::Title(title));
         let job = self.gallery_job(place, None);
@@ -787,6 +831,7 @@ impl App {
         }
         let selected =
             self.gallery.selected.and_then(|i| Some(self.gallery.files().get(i)?.path.clone()));
+        self.lit.clear();
         let old = std::mem::take(&mut self.gallery.list);
         self.forget_changed(&old.files, &list.files);
         self.gallery.list = list;
@@ -865,6 +910,17 @@ impl App {
         self.queue(job, true);
     }
 
+    /// The same for formats, which every place remembers for itself.
+    fn change_formats(&mut self, change: impl FnOnce(&mut How)) {
+        self.change_how(false, change);
+        let (key, formats) = (self.gallery.place.key(), self.how.formats.clone());
+        if formats.is_empty() {
+            self.filters.remove(&key);
+        } else {
+            self.filters.insert(key, formats);
+        }
+    }
+
     /// Larger or smaller pictures; the one at `at` stays where it is.
     fn zoom_gallery(&mut self, size: f32, at: Option<(f32, f32)>) {
         self.look.size = size.clamp(*SIZES.start(), *SIZES.end());
@@ -895,7 +951,7 @@ impl App {
         }
     }
 
-    // ---- Search ----
+    // ---- Typing ----
 
     /// Everything is listed again; the field is empty.
     fn end_search(&mut self) {
@@ -904,7 +960,13 @@ impl App {
         self.how.search.clear();
     }
 
+    /// Something is being typed.
+    pub fn typing(&self) -> bool {
+        self.search.active || self.path.active
+    }
+
     fn start_typing(&mut self) {
+        self.stop_typing();
         self.search.active = true;
         self.menu = None;
         self.show_caret();
@@ -912,6 +974,12 @@ impl App {
     }
 
     fn stop_typing(&mut self) {
+        if self.path.active {
+            self.end_path();
+            if self.browsing {
+                self.relayout();
+            }
+        }
         if std::mem::take(&mut self.search.active) {
             self.search.all = false;
             self.effects.push(Effect::StopTimer(Timer::Caret));
@@ -935,16 +1003,24 @@ impl App {
         self.change_how(true, |how| how.search = text);
     }
 
-    /// Something was typed or pasted; only the search field takes that.
+    /// Something was typed or pasted; only text fields take that.
     pub fn type_text(&mut self, s: &str) {
-        if self.search.active && self.browsing {
+        if self.path.active && self.browsing {
+            self.path.insert(s);
+            self.show_caret();
+            self.offer();
+        } else if self.search.active && self.browsing {
             self.search.insert(s);
             self.search_again();
         }
     }
 
-    pub fn edit_search(&mut self, edit: Edit) {
-        if self.search.edit(edit) {
+    pub fn edit_text(&mut self, edit: Edit) {
+        if self.path.active {
+            self.path.edit(edit);
+            self.show_caret();
+            self.offer();
+        } else if self.search.edit(edit) {
             self.search_again();
         } else {
             self.show_caret();
@@ -963,10 +1039,28 @@ impl App {
     /// left so that the caret can be seen.
     pub fn search_area(&self) -> Option<(Rect, f32)> {
         let r = self.layout.rect(Id::Search).filter(|_| !self.layout.search_compact)?;
-        let area = Rect::new(r.x + 32.0, r.y, (r.w - 66.0).max(10.0), r.h);
+        Some(
+            self.typing_area(&self.search, Rect::new(r.x + 32.0, r.y, (r.w - 66.0).max(10.0), r.h)),
+        )
+    }
+
+    fn typing_area(&self, field: &Field, area: Rect) -> (Rect, f32) {
         let width = |s: &str| self.gfx.as_ref().map_or(0.0, |g| g.text_width(s, Font::Body));
-        let caret = if self.search.active { width(self.search.before_caret()) } else { 0.0 };
-        Some((area, (caret - area.w + 2.0).max(0.0)))
+        let caret = if field.active { width(field.before_caret()) } else { 0.0 };
+        (area, (caret - area.w + 2.0).max(0.0))
+    }
+
+    /// How many characters have their middle to the left of `x`, which counts
+    /// from the start of the text.
+    fn characters_before(&self, field: &Field, x: f32) -> usize {
+        let Some(g) = &self.gfx else { return 0 };
+        let mut start = 0.0;
+        let before = |c: &char| {
+            let w = g.text_width(c.encode_utf8(&mut [0; 4]), Font::Body);
+            start += w;
+            start - w / 2.0 <= x
+        };
+        field.text().chars().take_while(before).count()
     }
 
     fn click_search(&mut self, x: f32) {
@@ -974,18 +1068,8 @@ impl App {
             self.start_typing();
         }
         self.show_caret();
-        let (Some((area, moved)), Some(g)) = (self.search_area(), &self.gfx) else { return };
-        // Behind the last character whose middle is to the left of the pointer.
-        let (mut start, mut count) = (area.x - moved, 0);
-        for c in self.search.text().chars() {
-            let w = g.text_width(c.encode_utf8(&mut [0; 4]), Font::Body);
-            if start + w / 2.0 > x {
-                break;
-            }
-            start += w;
-            count += 1;
-        }
-        self.search.place(count);
+        let Some((area, moved)) = self.search_area() else { return };
+        self.search.place(self.characters_before(&self.search, x - area.x + moved));
     }
 
     fn scroll_gallery(&mut self, to: f32) {
@@ -1080,12 +1164,12 @@ impl App {
             Action::Format(n) => {
                 if let Some((ext, _)) = self.gallery.list.formats.get(n).cloned() {
                     let on = !self.how.shows(&ext);
-                    self.change_how(false, |how| how.show(&ext, on));
+                    self.change_formats(|how| how.show(&ext, on));
                 }
             }
             Action::Kind { videos } => {
                 let on = !self.shows_all(videos);
-                self.change_how(false, |how| {
+                self.change_formats(|how| {
                     folder::extensions(videos).into_iter().for_each(|e| how.show(e, on));
                 });
             }
@@ -1103,6 +1187,8 @@ impl App {
                 self.search.active = true;
                 self.search_again();
             }
+            Action::EditPath => self.start_path(),
+            Action::Offer(i) => self.take_offer(i),
             Action::Up => {
                 if let Some(n) = self.crumbs.len().checked_sub(2) {
                     let place = self.crumbs[n].place.clone();
@@ -1114,9 +1200,13 @@ impl App {
     }
 
     /// Whether every picture format found here is shown, or every video format.
+    /// Icons belong to neither kind: they are switched on their own.
+    fn is_kind(ext: &str, videos: bool) -> bool {
+        folder::is_video_ext(ext) == videos && !folder::is_icon_ext(ext)
+    }
+
     fn shows_all(&self, videos: bool) -> bool {
-        let mut of_kind =
-            self.gallery.list.formats.iter().filter(|f| folder::is_video_ext(&f.0) == videos);
+        let mut of_kind = self.gallery.list.formats.iter().filter(|f| Self::is_kind(&f.0, videos));
         of_kind.all(|f| self.how.shows(&f.0))
     }
 
@@ -1577,6 +1667,10 @@ impl App {
                     self.pending.remove(&Job::Gallery(query.clone()));
                     self.on_gallery(query, known, list, aspects);
                 }
+                Done::Inside(dir, folders) => {
+                    self.pending.remove(&Job::Inside(dir.clone()));
+                    self.on_inside(dir, folders);
+                }
                 Done::Exif(path, exif) => {
                     self.pending.remove(&Job::Exif(path.clone()));
                     if self.current.as_ref() == Some(&path) {
@@ -1801,7 +1895,7 @@ impl App {
             }
             Timer::Slow => self.slow = true,
             Timer::Moving => self.move_on(),
-            Timer::Caret if self.search.active => {
+            Timer::Caret if self.typing() => {
                 self.caret = !self.caret;
                 self.effects.push(Effect::SetTimer(Timer::Caret, BLINK));
             }
@@ -1860,11 +1954,35 @@ impl App {
             }
             *v > 0.0 || to > 0.0
         });
+        if let Some(i) = self.pointed_at() {
+            self.lit.entry(i).or_insert(0.0);
+        }
+        let (over, k) = (self.pointed_at(), 1.0 - (-dt * 20.0).exp());
+        self.lit.retain(|i, v| {
+            let to = if over == Some(*i) { 1.0 } else { 0.0 };
+            *v += (to - *v) * k;
+            if (to - *v).abs() < 0.02 {
+                *v = to;
+            } else {
+                moving = true;
+            }
+            *v > 0.0 || to > 0.0
+        });
         self.last_frame = moving.then_some(now);
         moving
     }
 
     // ---- Pointer ----
+
+    /// The picture in the gallery under the pointer.
+    fn pointed_at(&self) -> Option<usize> {
+        let (x, y) = self.mouse.filter(|_| self.browsing && self.hover == Some(Id::Canvas))?;
+        self.gallery.picture_at(x, y)
+    }
+
+    pub fn lit(&self, index: usize) -> f32 {
+        self.lit.get(&index).copied().unwrap_or(0.0)
+    }
 
     fn set_hover(&mut self, id: Option<Id>) {
         if self.hover == id {
@@ -1940,6 +2058,10 @@ impl App {
     pub fn on_mouse_down(&mut self, x: f32, y: f32) {
         self.tip = None;
         self.dirty = true;
+        let in_menu = self.menu.as_ref().is_some_and(|m| m.rect.contains(x, y));
+        if self.path.active && !in_menu && self.hit(x, y) == Some(Id::Path) {
+            return self.click_path(x);
+        }
         if let Some(menu) = self.menu.take() {
             if let Some(i) = menu.at(x, y) {
                 return self.choose(menu, i);
@@ -1950,7 +2072,7 @@ impl App {
             }
         }
         let hit = self.hit(x, y);
-        if !matches!(hit, Some(Id::Search | Id::SearchClear)) {
+        if !matches!(hit, Some(Id::Search | Id::SearchClear | Id::Path)) {
             self.stop_typing();
         }
         self.pressed = hit;
@@ -1958,6 +2080,7 @@ impl App {
         match hit {
             Some(Id::Canvas) if self.browsing => self.pressed_item = self.item_at(x, y),
             Some(Id::Search) => self.click_search(x),
+            Some(Id::Path) => self.click_path(x),
             Some(Id::GalleryBar) => {
                 if let Some((_, thumb)) = self.gallery.bar() {
                     let held = thumb.contains(x, y);
@@ -2248,12 +2371,15 @@ impl App {
             Id::Subfolders => Action::Subfolders,
             Id::SearchClear => Action::ClearSearch,
             Id::Wheel => Action::Wheel,
+            Id::Shades => Action::Shades,
             Id::Formats => Action::FormatMenu,
             Id::Sort => Action::SortMenu,
             Id::Group => Action::GroupMenu,
             Id::Look => Action::LookMenu,
             Id::Play => Action::PlayPause,
             Id::Mute => Action::Mute,
+            // The last one is where one is already.
+            Id::Crumb(n) if usize::from(n) + 1 == self.crumbs.len() => Action::EditPath,
             Id::Crumb(n) => Action::Crumb(n),
             Id::Filmstrip => Action::Filmstrip,
             Id::Slideshow => Action::Slideshow,
@@ -2277,7 +2403,9 @@ impl App {
             Id::Slider | Id::Canvas | Id::Film | Id::FilmBar | Id::GalleryBar | Id::Panel => {
                 return None;
             }
-            Id::Timeline | Id::VideoBar | Id::Seek | Id::Volume | Id::Search => return None,
+            Id::Timeline | Id::VideoBar | Id::Seek | Id::Volume | Id::Search | Id::Path => {
+                return None;
+            }
         })
     }
 
@@ -2298,6 +2426,7 @@ impl App {
                 return self.relayout();
             }
             Action::Wheel => return self.wheel_leafs = !self.wheel_leafs,
+            Action::Shades => return self.shades = !self.shades,
             Action::ClosePanel => {
                 self.panel = None;
                 self.text = TextScan::None;
@@ -2339,6 +2468,7 @@ impl App {
             Action::SortMenu | Action::GroupMenu | Action::LookMenu | Action::FormatMenu => {}
             Action::SortBy(_) | Action::Descending(_) | Action::GroupBy(_) => {}
             Action::Subfolders | Action::Search | Action::ClearSearch => {}
+            Action::EditPath | Action::Offer(_) => {}
             Action::River(_) | Action::Format(_) | Action::Kind { .. } => {}
             Action::Edit => self.effects.push(Effect::Edit(path)),
             Action::Print => self.effects.push(Effect::Print(path)),
@@ -2460,6 +2590,7 @@ impl App {
             | Action::Crumb(_)
             | Action::Backdrop(_)
             | Action::Wheel
+            | Action::Shades
             | Action::ClosePanel
             | Action::Escape => unreachable!("handled above"),
         }
@@ -2522,6 +2653,8 @@ impl App {
         let lines = items.iter().filter(|i| i.line_above).count() as f32;
         let all = items.len() as f32 * MENU_ROW + lines * MENU_LINE + 2.0 * MENU_PAD;
         let height = all.min(self.height() - 16.0);
+        // As wide as the field it belongs to.
+        let width = if owner == Id::Path { anchor.w } else { width };
         let w = width.clamp(120.0, self.width() - 16.0);
         // Under the button in the title bar, above it in the status bar.
         let below = anchor.y < self.height() / 2.0;
@@ -2670,7 +2803,7 @@ impl App {
         let formats = &self.gallery.list.formats;
         let mut items = Vec::new();
         for (label, videos) in [(self.s.all_pictures, false), (self.s.all_videos, true)] {
-            let all = formats.iter().filter(|f| folder::is_video_ext(&f.0) == videos);
+            let all = formats.iter().filter(|f| Self::is_kind(&f.0, videos));
             let count: usize = all.map(|f| f.1).sum();
             if count > 0 {
                 let on = self.shows_all(videos);
@@ -2743,6 +2876,7 @@ impl App {
             Id::Gallery => (s.gallery, "G"),
             Id::Home => (s.all_photos, ""),
             Id::Up => (s.up, "Backspace"),
+            Id::Path => (s.path_tip, "Ctrl+L"),
             Id::Subfolders => (s.subfolders_tip, ""),
             Id::Search if self.layout.search_compact => (s.search, "Ctrl+F"),
             Id::SearchClear => (s.clear_search, "Esc"),
@@ -2793,23 +2927,6 @@ impl App {
         self.theme = Theme { dark, accent: shell::accent(dark), ..self.theme };
         self.dirty = true;
     }
-}
-
-/// The way from the drive to a folder.
-fn crumbs(place: &Place, home: &str) -> Vec<Crumb> {
-    let Some(dir) = place.dir() else {
-        return vec![Crumb { label: home.to_owned(), place: Place::Home }];
-    };
-    let mut out: Vec<Crumb> = dir
-        .ancestors()
-        .map(|p| {
-            let root = || p.display().to_string().trim_end_matches('\\').to_owned();
-            let label = p.file_name().map_or_else(root, |n| n.to_string_lossy().into_owned());
-            Crumb { label, place: Place::Folder(p.to_owned()) }
-        })
-        .collect();
-    out.reverse();
-    out
 }
 
 impl MenuItem {

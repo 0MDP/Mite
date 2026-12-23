@@ -9,9 +9,10 @@ use windows_numerics::Matrix3x2;
 
 use crate::app::{Action, App, Menu, Panel, TextScan};
 use crate::catalog::{Heading, Place};
+use crate::field::Field;
 use crate::folder;
 use crate::gallery::PAD;
-use crate::gfx::{Align, Color, Font, Gfx, SOFT_REACH, Symbol, rect_f, rgba};
+use crate::gfx::{Align, Color, Font, Gfx, SOFT_REACH, Shade, Symbol, rect_f, rgba};
 use crate::settings::Backdrop;
 use crate::ui::{self, Id, Rect};
 use crate::{shell, view};
@@ -73,8 +74,27 @@ impl Theme {
         let (least, most) = if self.dark { (0.30, 0.60) } else { (0.10, 0.26) };
         rgba(0.0, 0.0, 0.0, least + (most - least) * k)
     }
-    fn gallery_shadow(&self) -> Color {
-        rgba(0.0, 0.0, 0.0, if self.dark { 0.36 } else { 0.11 })
+    /// What sets a picture in the gallery apart from the window, depending on
+    /// how bright its edges are: a shadow, or a glow behind what is as dark as
+    /// the window itself.
+    fn tile_shade(&self, edge: f32) -> Shade {
+        if self.dark {
+            let k = Self::darkness(edge);
+            Shade { black: 0.36 * (1.0 - k), white: 0.13 * k }
+        } else {
+            let k = ((edge - 0.6) / 0.3).clamp(0.0, 1.0);
+            Shade { black: 0.11 + 0.09 * k, white: 0.0 }
+        }
+    }
+    /// A fine line around pictures that would run into the window otherwise.
+    fn tile_line(&self, edge: f32) -> Color {
+        let k =
+            if self.dark { Self::darkness(edge) } else { ((edge - 0.75) / 0.2).clamp(0.0, 1.0) };
+        self.ink(0.11 * k)
+    }
+    /// 1 for edges like those of a dark window, 0 if they stand out from it.
+    fn darkness(edge: f32) -> f32 {
+        ((0.36 - edge) / 0.2).clamp(0.0, 1.0)
     }
     fn accent(&self, a: f32) -> Color {
         let [r, g, b] = self.accent;
@@ -107,7 +127,13 @@ impl App {
             g.clear(if t.mica { rgba(0.0, 0.0, 0.0, 0.0) } else { t.background() });
             if self.browsing {
                 // Not cut off where the pictures are: that would show an edge.
-                g.soft_shadow(&self.gallery.shapes(SOFT_REACH), t.gallery_shadow());
+                if self.shades {
+                    let shade = |(i, r): (usize, Rect)| {
+                        let edge = self.tile_brightness(&self.gallery.files()[i].path);
+                        (r, t.tile_shade(edge.unwrap_or(0.5)))
+                    };
+                    g.soft_shades(&self.gallery.shapes(SOFT_REACH).map(shade).collect::<Vec<_>>());
+                }
                 self.gallery_view(g);
                 self.gallery_bar(g);
                 self.gallery_header(g);
@@ -121,7 +147,9 @@ impl App {
                 return self.tooltip(g);
             }
             // May reach below the bars; ending at them would show an edge.
-            self.picture_shadow(g);
+            if self.shades {
+                self.picture_shadow(g);
+            }
             self.title_bar(g);
             self.canvas(g);
             self.side_buttons(g);
@@ -172,6 +200,16 @@ impl App {
         }
     }
 
+    /// Leads to the gallery, or to every picture.
+    fn home_button(&self, g: &Gfx, id: Id) {
+        if let Some(r) = self.layout.rect(id) {
+            g.fill(r, 6.0, self.theme.ink(0.055));
+            let c = self.button(g, id, r, false);
+            g.stroke(r, 6.0, 1.0, self.theme.faint());
+            g.icon('\u{E80F}', Font::IconLarge, r, c);
+        }
+    }
+
     fn symbol_button(&self, g: &Gfx, id: Id, symbol: Symbol) {
         if let Some(r) = self.layout.rect(id) {
             let c = self.button(g, id, r, false);
@@ -183,7 +221,7 @@ impl App {
 
     fn title_bar(&self, g: &Gfx) {
         let t = &self.theme;
-        self.icon_button(g, Id::Gallery, '\u{E80F}', false);
+        self.home_button(g, Id::Gallery);
         if let Some(r) = self.layout.rect(Id::Edit) {
             g.fill(r, 6.0, t.ink(0.055));
             let c = self.button(g, Id::Edit, r, false);
@@ -230,7 +268,7 @@ impl App {
     /// Title bar of the gallery: home, up, and the way to the folder.
     fn gallery_bar(&self, g: &Gfx) {
         let t = &self.theme;
-        self.icon_button(g, Id::Home, '\u{E80F}', false);
+        self.home_button(g, Id::Home);
         self.icon_button(g, Id::More, '\u{E712}', false);
         if let Some(r) = self.layout.rect(Id::Up) {
             if self.crumbs.len() > 1 {
@@ -240,8 +278,17 @@ impl App {
             }
         }
         let field = self.layout.path;
-        g.fill(field, 7.0, t.ink(if t.dark { 0.06 } else { 0.045 }));
+        let glow = 0.025 * self.glow_of(Id::Path);
+        g.fill(field, 7.0, t.ink(glow + if t.dark { 0.06 } else { 0.045 }));
+        if self.path.active {
+            g.stroke(field, 7.0, 1.5, t.accent(0.9));
+            let (area, moved) = self.path_area();
+            self.typed_text(g, &self.path, area, moved, self.s.path_hint);
+            return self.caption_buttons(g);
+        }
         g.stroke(field, 7.0, 1.0, t.ink(0.05));
+        let arrow = Rect::new(field.right() - ui::PATH_ARROW, field.y + 1.0, 24.0, field.h);
+        g.icon('\u{E70D}', Font::IconCaption, arrow, t.dim());
         let hidden = self.layout.hidden_crumbs;
         for (n, crumb) in self.crumbs.iter().enumerate() {
             let id = Id::Crumb(n as u8);
@@ -348,24 +395,29 @@ impl App {
             return g.icon('\u{E721}', Font::Icon, r, t.text());
         };
         g.icon('\u{E721}', Font::Icon, Rect::new(r.x + 5.0, r.y, 24.0, r.h), t.dim());
-        let text = self.search.text();
+        self.typed_text(g, &self.search, area, moved, self.s.search);
+        self.icon_small(g, Id::SearchClear, '\u{E711}');
+    }
+
+    /// The text of a field, moved to the left by `moved`, with its caret.
+    fn typed_text(&self, g: &Gfx, field: &Field, area: Rect, moved: f32, hint: &str) {
+        let (t, text) = (&self.theme, field.text());
         if text.is_empty() {
-            g.text(self.s.search, Font::Body, area, Align::Left, t.dim());
+            g.text(hint, Font::Body, area, Align::Left, t.dim());
         }
         g.clipped(Rect { x: area.x - 1.0, w: area.w + 2.0, ..area }, 0.0, || {
             let line = Rect { x: area.x - moved, w: 10_000.0, ..area };
             let (_, y) = area.center();
-            if self.search.all {
+            if field.all {
                 let w = g.text_width(text, Font::Body);
                 g.fill(Rect::new(line.x, y - 10.0, w, 20.0), 2.0, t.accent(0.35));
             }
             g.text(text, Font::Body, line, Align::Left, t.text());
-            if active && self.caret && !self.search.all {
-                let x = line.x + g.text_width(self.search.before_caret(), Font::Body);
+            if field.active && self.caret && !field.all {
+                let x = line.x + g.text_width(field.before_caret(), Font::Body);
                 g.fill(Rect::new(x, y - 9.0, 1.3, 18.0), 0.0, t.text());
             }
         });
-        self.icon_small(g, Id::SearchClear, '\u{E711}');
     }
 
     fn icon_small(&self, g: &Gfx, id: Id, icon: char) {
@@ -385,6 +437,10 @@ impl App {
         let x = rail.x + LINE;
         let line = Rect::new(x - 0.5, rail.y, 1.0, rail.h);
         g.fill(line, 0.0, t.ink(0.07 + 0.05 * near));
+        // Between the timeline and the pictures, as long as the timeline.
+        let edge = ((rail.right() + 10.0) * self.scale).round() / self.scale;
+        let thin = self.scale.floor().max(1.0) / self.scale;
+        g.fill(Rect::new(edge, rail.y, thin, rail.h), 0.0, t.ink(0.085));
 
         let (mut dot, mut label, mut year) = (f32::MIN, f32::MIN, 0);
         for m in &self.gallery.marks {
@@ -821,7 +877,6 @@ impl App {
         // Items react only while nothing lies on top of them.
         let mouse = self.mouse.filter(|_| self.hover == Some(Id::Canvas));
         let over_folder = mouse.and_then(|(x, y)| gallery.folder_at(x, y));
-        let over = mouse.and_then(|(x, y)| gallery.picture_at(x, y));
         g.clipped(area, 0.0, || {
             for (i, dir) in gallery.folders().iter().enumerate() {
                 let r = gallery.folder(i);
@@ -831,8 +886,8 @@ impl App {
                 g.fill(r, 7.0, t.ink(if over_folder == Some(i) { 0.09 } else { 0.045 }));
                 g.stroke(r, 7.0, 1.0, t.faint());
                 let icon = Rect::new(r.x + 10.0, r.y, 24.0, r.h);
-                g.icon('\u{E8B7}', Font::Icon, icon, t.accent(1.0));
-                let name = dir.file_name().unwrap_or_default().to_string_lossy();
+                let (name, symbol) = self.folder_label(dir);
+                g.icon(symbol, Font::Icon, icon, t.accent(1.0));
                 let label = Rect::new(r.x + 42.0, r.y, r.w - 52.0, r.h);
                 g.text(&name, Font::Body, label, Align::Left, t.text());
             }
@@ -854,17 +909,27 @@ impl App {
             for i in gallery.visible(gallery.scroll) {
                 let r = gallery.cell(i);
                 match self.tile(&gallery.files()[i].path) {
-                    Some(b) => g.picture_tile(b, r, TILE_RADIUS),
+                    Some(b) => {
+                        g.picture_tile(b, r, TILE_RADIUS);
+                        let edge = self.tile_brightness(&gallery.files()[i].path).unwrap_or(0.5);
+                        let line = t.tile_line(edge);
+                        if line.a > 0.0 {
+                            g.stroke(r.inset(0.5), TILE_RADIUS, 1.0, line);
+                        }
+                    }
                     None => {
                         g.fill(r, TILE_RADIUS, t.ink(0.045));
                         g.icon('\u{E8B9}', Font::Icon, r, t.ink(0.22));
                     }
                 }
                 self.badge(g, &gallery.files()[i].path, r);
+                // A ring at a small distance: it can be told from any picture.
+                let ring = |d: f32, c| g.stroke(r.inset(-d), TILE_RADIUS + d, 2.0, c);
+                let lit = self.lit(i);
                 if gallery.selected == Some(i) {
-                    g.stroke(r, TILE_RADIUS, 2.5, t.accent(1.0));
-                } else if over == Some(i) {
-                    g.stroke(r, TILE_RADIUS, 2.0, t.ink(0.55));
+                    ring(3.0, t.accent(1.0));
+                } else if lit > 0.0 {
+                    ring(1.0 + 2.0 * lit, t.ink(0.85 * lit));
                 }
             }
         });
@@ -988,7 +1053,9 @@ impl App {
 
     fn settings_panel(&self, g: &Gfx, panel: Rect) {
         let (t, s) = (&self.theme, self.s);
-        self.wheel_switch(g);
+        let note = if self.wheel_leafs { s.wheel_leafs_note } else { s.wheel_zooms_note };
+        self.switch(g, Id::Wheel, self.wheel_leafs, s.wheel_leafs, note);
+        self.switch(g, Id::Shades, self.shades, s.shades, s.shades_note);
         let head = Rect::new(panel.x + 18.0, panel.y + 51.0, panel.w - 36.0, 22.0);
         g.text(s.backdrop, Font::Caption, head, Align::Left, t.dim());
         for b in Backdrop::ALL {
@@ -1018,7 +1085,8 @@ impl App {
             g.fill(Rect { x: mini.right() - 14.0, w: 8.0, ..bar }, 1.5, t.ink(0.35));
 
             let x = mini.right() + 12.0;
-            let line = |y: f32, h: f32| Rect::new(x, r.y + y, r.right() - x - 36.0, h);
+            let line =
+                |y: f32, h: f32| Rect::new(x, r.center().1 - 28.0 + y, r.right() - x - 36.0, h);
             g.text(name, Font::Strong, line(8.0, 20.0), Align::Left, t.text());
             g.text(note, Font::Caption, line(29.0, 18.0), Align::Left, t.dim());
             if chosen {
@@ -1028,15 +1096,14 @@ impl App {
         }
     }
 
-    /// Whether the mouse wheel leafs through the pictures.
-    fn wheel_switch(&self, g: &Gfx) {
-        let (Some(r), t, s) = (self.layout.rect(Id::Wheel), &self.theme, self.s) else { return };
-        let on = self.wheel_leafs;
-        g.fill(r, 7.0, t.ink(0.035 + 0.04 * self.glow_of(Id::Wheel)));
+    /// Something in the settings that is either on or off.
+    fn switch(&self, g: &Gfx, id: Id, on: bool, name: &str, note: &str) {
+        let (Some(r), t) = (self.layout.rect(id), &self.theme) else { return };
+        g.fill(r, 7.0, t.ink(0.035 + 0.04 * self.glow_of(id)));
         g.stroke(r, 7.0, 1.0, t.faint());
-        let line = |y: f32, h: f32| Rect::new(r.x + 13.0, r.y + y, r.w - 72.0, h);
-        g.text(s.wheel_leafs, Font::Strong, line(6.0, 20.0), Align::Left, t.text());
-        let note = if on { s.wheel_leafs_note } else { s.wheel_zooms_note };
+        let top = r.center().1 - 25.0;
+        let line = |y: f32, h: f32| Rect::new(r.x + 13.0, top + y, r.w - 72.0, h);
+        g.text(name, Font::Strong, line(6.0, 20.0), Align::Left, t.text());
         g.text(note, Font::Caption, line(26.0, 18.0), Align::Left, t.dim());
 
         let track = Rect::new(r.right() - 52.0, r.center().1 - 10.0, 40.0, 20.0);

@@ -40,6 +40,8 @@ pub enum Job {
     Ocr(PathBuf, u8),
     /// List the folder this file is in.
     Folder(PathBuf),
+    /// List the folders inside this one.
+    Inside(PathBuf),
     /// List what a gallery shows.
     Gallery(Query),
     /// Find out the proportions of these files, for the list with this number.
@@ -60,6 +62,7 @@ pub enum Done {
     Exif(PathBuf, Exif),
     Ocr(PathBuf, u8, Result<Vec<ocr::Line>, String>),
     Folder(PathBuf, Vec<Entry>),
+    Inside(PathBuf, Vec<PathBuf>),
     Gallery {
         query: Query,
         known: Known,
@@ -254,6 +257,7 @@ impl Loader {
                     | Job::Copy(..)
                     | Job::Ocr(..)
                     | Job::Folder(_)
+                    | Job::Inside(_)
                     | Job::Gallery(_) => true,
                 };
                 if !stay {
@@ -298,6 +302,10 @@ fn run(wic: &IWICImagingFactory, job: Job, shared: &Shared) -> Done {
         Job::Folder(file) => {
             let list = file.parent().map(folder::list).unwrap_or_default();
             Done::Folder(file, list)
+        }
+        Job::Inside(dir) => {
+            let folders = folder::subfolders(&dir);
+            Done::Inside(dir, folders)
         }
         Job::Gallery(query) => {
             let known = match &query.known {

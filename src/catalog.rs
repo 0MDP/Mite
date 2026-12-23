@@ -27,6 +27,11 @@ impl Place {
             Self::Folder(dir) | Self::Tree(dir) => Some(dir),
         }
     }
+
+    /// What its formats are remembered under. Empty for every picture.
+    pub fn key(&self) -> PathBuf {
+        self.dir().map(Path::to_owned).unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -46,14 +51,20 @@ pub enum Group {
     Format,
 }
 
+/// Formats that were switched on or off by hand, by extension.
+pub type Formats = BTreeMap<String, bool>;
+
+/// Those of every place where something was switched; see `Place::key`.
+pub type Filters = BTreeMap<PathBuf, Formats>;
+
 /// The user's choice of order and contents.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct How {
     pub sort: Sort,
     pub descending: bool,
     pub group: Group,
-    /// Formats that were switched on or off by hand, by extension.
-    pub formats: BTreeMap<String, bool>,
+    /// Only for the place that is shown.
+    pub formats: Formats,
     /// Only what has all these words in its name. Not remembered.
     pub search: String,
 }
@@ -71,13 +82,17 @@ impl Default for How {
 }
 
 impl How {
-    /// Videos are only listed once somebody asks for them.
+    /// Videos and icons are only listed once somebody asks for them.
+    fn usually_shows(ext: &str) -> bool {
+        !folder::is_video_ext(ext) && !folder::is_icon_ext(ext)
+    }
+
     pub fn shows(&self, ext: &str) -> bool {
-        self.formats.get(ext).copied().unwrap_or(!folder::is_video_ext(ext))
+        self.formats.get(ext).copied().unwrap_or(Self::usually_shows(ext))
     }
 
     pub fn show(&mut self, ext: &str, on: bool) {
-        if on == folder::is_video_ext(ext) {
+        if on != Self::usually_shows(ext) {
             self.formats.insert(ext.to_owned(), on);
         } else {
             self.formats.remove(ext);
@@ -144,7 +159,13 @@ pub struct Listing {
 
 pub fn find(place: &Place) -> Found {
     match place {
-        Place::Home => Found { folders: Vec::new(), files: folder::all(shell::picture_roots()) },
+        Place::Home => {
+            let roots = shell::picture_roots();
+            let files = folder::all(roots.clone());
+            // Without any pictures there is a hint instead of folders.
+            let folders = if files.is_empty() { Vec::new() } else { roots };
+            Found { folders, files }
+        }
         Place::Folder(dir) => Found { folders: folder::subfolders(dir), files: folder::list(dir) },
         Place::Tree(dir) => {
             Found { folders: folder::subfolders(dir), files: folder::all(vec![dir.clone()]) }

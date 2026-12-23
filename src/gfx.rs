@@ -176,6 +176,7 @@ pub enum Font {
     Section,
     Headline,
     Icon,
+    IconLarge,
     IconCaption,
     IconHuge,
 }
@@ -245,6 +246,7 @@ impl Fonts {
                 (Font::Section, label(strong, 15.5, small)?),
                 (Font::Headline, label(strong, 30.0, small)?),
                 (Font::Icon, make(icons, normal, 16.0)?),
+                (Font::IconLarge, make(icons, normal, 18.0)?),
                 (Font::IconCaption, make(icons, normal, 10.0)?),
                 (Font::IconHuge, make(icons, normal, 44.0)?),
             ];
@@ -497,10 +499,11 @@ impl Gfx {
         }
     }
 
-    /// One soft shadow behind many rectangles, as if they were a single shape:
-    /// it follows their outline and is even where they are close together.
-    /// Reaches `SOFT_REACH` beyond them.
-    pub fn soft_shadow(&self, rects: &[Rect], c: Color) {
+    /// One soft shadow or glow behind many rectangles, as if they were a single
+    /// shape: it follows their outline and is even where they are close
+    /// together. Between different shades it changes softly. Reaches
+    /// `SOFT_REACH` beyond them.
+    pub fn soft_shades(&self, rects: &[(Rect, Shade)]) {
         let Some((area, mask)) = soft_mask(rects) else { return };
         let Ok(bitmap) = self.bitmap(&mask, None).and_then(|b| b.cast::<ID2D1Bitmap>()) else {
             return;
@@ -508,7 +511,7 @@ impl Gfx {
         // SAFETY: plain COM call on live objects.
         unsafe {
             let mode = D2D1_INTERPOLATION_MODE_LINEAR;
-            self.ctx.DrawBitmap(&bitmap, Some(&rect_f(area)), c.a, mode, None, None);
+            self.ctx.DrawBitmap(&bitmap, Some(&rect_f(area)), 1.0, mode, None, None);
         }
     }
 
@@ -834,10 +837,20 @@ const SOFT_CELL: f32 = 12.0;
 const SOFT_BLUR: usize = 2;
 pub const SOFT_REACH: f32 = SOFT_CELL * SOFT_BLUR as f32 * 3.0;
 
+/// What lies behind a picture, 0 to 1 each: darker, lighter, or some of both.
+/// Light is weaker where there are no pictures around, because it is much more
+/// striking there than between them.
+#[derive(Clone, Copy, Debug)]
+pub struct Shade {
+    pub black: f32,
+    pub white: f32,
+}
+
 /// Shades the rectangles in a tiny picture and blurs it; enlarged, it is as
 /// smooth as a real blur and costs next to nothing.
-fn soft_mask(rects: &[Rect]) -> Option<(Rect, Pixels)> {
-    let rects = || rects.iter().filter(|r| r.w > 0.0 && r.h > 0.0);
+fn soft_mask(rects: &[(Rect, Shade)]) -> Option<(Rect, Pixels)> {
+    let shades = || rects.iter().filter(|(r, _)| r.w > 0.0 && r.h > 0.0);
+    let rects = || shades().map(|(r, _)| r);
     rects().next()?;
     let far = f32::INFINITY;
     let min = rects().fold((far, far), |m, r| (m.0.min(r.x), m.1.min(r.y)));
@@ -848,8 +861,9 @@ fn soft_mask(rects: &[Rect]) -> Option<(Rect, Pixels)> {
     let cells = |from: f32, to: f32| ((to + edge - from) / SOFT_CELL).ceil() as usize;
     let (w, h) = (cells(x0, max.0), cells(y0, max.1));
 
-    let mut shade = vec![0f32; w * h];
-    for r in rects() {
+    let (mut black, mut white) = (vec![0f32; w * h], vec![0f32; w * h]);
+    let mut covered = vec![0f32; w * h];
+    for (r, shade) in shades() {
         // How much of each column and row is covered.
         let cover = |from: f32, to: f32, n: usize| {
             let first = (from / SOFT_CELL) as usize;
@@ -862,16 +876,24 @@ fn soft_mask(rects: &[Rect]) -> Option<(Rect, Pixels)> {
         };
         for (y, part_y) in cover(r.y - y0, r.bottom() - y0, h) {
             for (x, part_x) in cover(r.x - x0, r.right() - x0, w) {
-                shade[y * w + x] += part_x * part_y;
+                covered[y * w + x] += part_x * part_y;
+                black[y * w + x] += part_x * part_y * shade.black;
+                white[y * w + x] += part_x * part_y * shade.white;
             }
         }
     }
-    for _ in 0..3 {
-        shade = blur_line(&shade, w, h, 1, w);
-        shade = blur_line(&shade, h, w, w, 1);
+    for shade in [&mut black, &mut white, &mut covered] {
+        for _ in 0..3 {
+            *shade = blur_line(shade, w, h, 1, w);
+            *shade = blur_line(shade, h, w, w, 1);
+        }
     }
-    let alpha = |v: &f32| [0, 0, 0, (v.min(1.0) * 255.0).round() as u8];
-    let data = shade.iter().flat_map(alpha).collect();
+    let byte = |v: f32| (v.min(1.0) * 255.0).round() as u8;
+    let mix = |((b, w), covered): ((&f32, &f32), &f32)| {
+        let w = w * (0.3 + 0.7 * covered.min(1.0).powi(2));
+        [byte(w), byte(w), byte(w), byte(b + w)]
+    };
+    let data = black.iter().zip(&white).zip(&covered).flat_map(mix).collect();
     let area = Rect::new(x0, y0, w as f32 * SOFT_CELL, h as f32 * SOFT_CELL);
     Some((area, Pixels { w: w as u32, h: h as u32, data }))
 }
@@ -915,7 +937,8 @@ mod tests {
 
     #[test]
     fn soft_shadows_follow_the_outline() {
-        let tile = |x: f32, y: f32| Rect::new(x, y, 191.0, 191.0);
+        let black = Shade { black: 1.0, white: 0.0 };
+        let tile = |x: f32, y: f32| (Rect::new(x, y, 191.0, 191.0), black);
         let rects = [tile(300.0, 300.0), tile(500.0, 300.0), tile(300.0, 500.0)];
         let (area, mask) = soft_mask(&rects).unwrap();
         let at = |x: f32, y: f32| {
@@ -927,5 +950,17 @@ mod tests {
         assert!((90..165).contains(&at(300.0, 400.0)), "half gone at the edge");
         assert_eq!((at(area.x + 1.0, 400.0), at(400.0, area.y + 1.0)), (0, 0));
         assert!(soft_mask(&[]).is_none());
+
+        // A light one beside a dark one.
+        let light = Shade { black: 0.0, white: 0.5 };
+        let (area, mask) = soft_mask(&[rects[0], (rects[1].0, light)]).unwrap();
+        let at = |x: f32| {
+            let cell = |v: f32| (v / SOFT_CELL) as usize;
+            let i = (cell(400.0 - area.y) * mask.w as usize + cell(x - area.x)) * 4;
+            (mask.data[i], mask.data[i + 3])
+        };
+        assert!(at(360.0).0 < 10 && at(360.0).1 > 230, "{:?}", at(360.0));
+        let (white, all) = at(600.0);
+        assert!((100..140).contains(&white) && all - white < 10, "{white} {all}");
     }
 }

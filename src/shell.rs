@@ -17,6 +17,7 @@ use windows::Win32::Globalization::{
     DATE_LONGDATE, GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS,
 };
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Storage::FileSystem::GetLogicalDrives;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IBindCtx, IDataObject,
 };
@@ -201,10 +202,23 @@ pub fn set_wallpaper(path: &Path) -> bool {
 
 /// Where people keep pictures and videos.
 pub fn picture_roots() -> Vec<PathBuf> {
+    usual_folders().into_iter().flatten().collect()
+}
+
+/// Pictures, videos, downloads and the desktop, wherever the user keeps them.
+pub fn usual_folders() -> [Option<PathBuf>; 4] {
     let folders = [FOLDERID_Pictures, FOLDERID_Videos, FOLDERID_Downloads, FOLDERID_Desktop];
     // SAFETY: the returned strings are freed by `take`.
     let path = |id| unsafe { SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None).ok().map(take) };
-    folders.into_iter().filter_map(path).map(PathBuf::from).collect()
+    folders.map(|id| path(id).map(PathBuf::from))
+}
+
+/// The roots of all drives.
+pub fn drives() -> Vec<PathBuf> {
+    // SAFETY: no arguments, no preconditions.
+    let there = unsafe { GetLogicalDrives() };
+    let letters = ('A'..='Z').enumerate().filter(|(n, _)| there >> n & 1 == 1);
+    letters.map(|(_, c)| PathBuf::from(format!("{c}:\\"))).collect()
 }
 
 /// A program that can open a file.

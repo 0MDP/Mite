@@ -3,7 +3,8 @@
 
 use std::path::PathBuf;
 
-use crate::catalog::{Group, How, Sort};
+use crate::app::MAX_RECENT;
+use crate::catalog::{Filters, Group, How, Place, Sort};
 use crate::gallery::{Look, SIZE, SIZES};
 
 /// What is behind the window's contents.
@@ -45,6 +46,11 @@ pub struct Settings {
     /// The mouse wheel leafs through the pictures and zooms with Ctrl, instead
     /// of the other way round.
     pub wheel_leafs: bool,
+    /// Shadows and light behind the pictures.
+    pub glow: bool,
+    pub filters: Filters,
+    /// Folders whose path was typed, the last one first.
+    pub recent: Vec<PathBuf>,
 }
 
 const SORTS: [(&str, Sort); 4] = [
@@ -81,6 +87,9 @@ impl Default for Settings {
             volume: 0.8,
             muted: false,
             wheel_leafs: false,
+            glow: true,
+            filters: Filters::new(),
+            recent: Vec::new(),
         }
     }
 }
@@ -91,6 +100,12 @@ fn file() -> Option<PathBuf> {
 }
 
 impl Settings {
+    /// Order and contents of the gallery at a certain place.
+    pub fn how_at(&self, place: &Place) -> How {
+        let formats = self.filters.get(&place.key()).cloned().unwrap_or_default();
+        How { formats, ..self.how.clone() }
+    }
+
     pub fn load() -> Self {
         let text = file().and_then(|f| std::fs::read_to_string(f).ok());
         Self::parse(&text.unwrap_or_default())
@@ -122,14 +137,11 @@ impl Settings {
                 "sort" => s.how.sort = named(&SORTS, value).unwrap_or(s.how.sort),
                 "descending" => s.how.descending = value == "1",
                 "group" => s.how.group = named(&GROUPS, value).unwrap_or(s.how.group),
-                "formats" => {
-                    // "+mp4,-ico": what was switched on or off.
-                    for f in value.split(',') {
-                        if let Some(ext) = f.strip_prefix('+') {
-                            s.how.show(ext, true);
-                        } else if let Some(ext) = f.strip_prefix('-') {
-                            s.how.show(ext, false);
-                        }
+                // Once there was one choice for all places.
+                "formats" => s.filter(value, ""),
+                "filter" => {
+                    if let Some((formats, place)) = value.split_once('|') {
+                        s.filter(formats, place);
                     }
                 }
                 "river" => s.look.river = value == "1",
@@ -142,11 +154,28 @@ impl Settings {
                     s.volume = volume.unwrap_or(s.volume);
                 }
                 "muted" => s.muted = value == "1",
+                "recent" if s.recent.len() < MAX_RECENT => s.recent.push(value.into()),
+                "glow" => s.glow = value == "1",
                 "wheel-leafs" => s.wheel_leafs = value == "1",
                 _ => {}
             }
         }
         s
+    }
+
+    /// "+mp4,-gif": what was switched on or off at a place.
+    fn filter(&mut self, formats: &str, place: &str) {
+        let mut how = How::default();
+        for f in formats.split(',') {
+            if let Some(ext) = f.strip_prefix('+') {
+                how.show(ext, true);
+            } else if let Some(ext) = f.strip_prefix('-') {
+                how.show(ext, false);
+            }
+        }
+        if !how.formats.is_empty() {
+            self.filters.insert(place.into(), how.formats);
+        }
     }
 
     fn to_text(&self) -> String {
@@ -161,12 +190,22 @@ impl Settings {
         out += &format!("descending={}\n", u8::from(self.how.descending));
         out += &format!("group={}\n", name_of(&GROUPS, self.how.group));
         let sign = |on: bool| if on { '+' } else { '-' };
-        let formats = self.how.formats.iter().map(|(e, on)| format!("{}{e}", sign(*on)));
-        out += &format!("formats={}\n", formats.collect::<Vec<_>>().join(","));
+        for (place, formats) in &self.filters {
+            let formats = formats.iter().map(|(e, on)| format!("{}{e}", sign(*on)));
+            let formats = formats.collect::<Vec<_>>().join(",");
+            if let Some(place) = place.to_str() {
+                out += &format!("filter={formats}|{place}\n");
+            }
+        }
         out += &format!("river={}\n", u8::from(self.look.river));
         out += &format!("size={}\n", self.look.size);
         out += &format!("volume={}\nmuted={}\n", self.volume, u8::from(self.muted));
+        out += &format!("glow={}\n", u8::from(self.glow));
         out += &format!("wheel-leafs={}\n", u8::from(self.wheel_leafs));
+        // A path that is not proper Unicode is not worth the trouble.
+        for dir in self.recent.iter().filter_map(|d| d.to_str()) {
+            out += &format!("recent={dir}\n");
+        }
         out
     }
 }
@@ -179,9 +218,10 @@ mod tests {
     fn round_trip() {
         for backdrop in Backdrop::ALL {
             let window = Some([-1920, 40, -300, 900]);
-            let formats = [("mp4".to_owned(), true), ("ico".to_owned(), false)].into();
+            let formats = [("mp4".to_owned(), true), ("gif".to_owned(), false)].into();
+            let icons = [("ico".to_owned(), true)].into();
             let group = Group::Year;
-            let how = How { sort: Sort::Size, descending: false, group, formats, ..How::default() };
+            let how = How { sort: Sort::Size, descending: false, group, ..How::default() };
             let look = Look { river: false, size: 333.5 };
             let s = Settings {
                 window,
@@ -193,9 +233,20 @@ mod tests {
                 volume: 0.25,
                 muted: true,
                 wheel_leafs: true,
+                glow: false,
+                filters: [(PathBuf::new(), formats), ("D:\\a=b, c".into(), icons)].into(),
+                recent: vec!["D:\\Фото = 1".into(), "C:\\b".into()],
             };
             assert_eq!(Settings::parse(&s.to_text()), s);
         }
+    }
+
+    #[test]
+    fn formats_of_older_versions() {
+        let s = Settings::parse("formats=+mp4,-ico\n");
+        assert!(s.how_at(&Place::Home).shows("mp4") && !s.how_at(&Place::Home).shows("ico"));
+        assert!(!s.how_at(&Place::Folder("C:\\a".into())).shows("mp4"));
+        assert_eq!(s.filters.len(), 1);
     }
 
     #[test]

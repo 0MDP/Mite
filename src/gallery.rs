@@ -314,14 +314,14 @@ impl Gallery {
     }
 
     /// Visible parts of the pictures, and what lies just below the window.
-    pub fn shapes(&self, below: f32) -> Vec<Rect> {
+    pub fn shapes(&self, below: f32) -> impl Iterator<Item = (usize, Rect)> {
         let (s, a) = (self.scroll, self.area);
-        let cut = |i| {
+        let cut = move |i| {
             let r = self.cell(i);
             let y = r.y.max(a.y);
-            Rect { y, h: r.bottom() - y, ..r }
+            (i, Rect { y, h: r.bottom() - y, ..r })
         };
-        self.between(s, s + a.h + below).map(cut).collect()
+        self.between(s, s + a.h + below).map(cut)
     }
 
     /// The pictures up to a good half of a screen before and after.
