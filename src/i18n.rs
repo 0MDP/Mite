@@ -124,6 +124,7 @@ strings! {
     wheel_leafs_note: "Ctrl + wheel zooms", "С Ctrl — приближает";
     shades: "Glow behind pictures", "Свечение под фото";
     shades_note: "Shadow or light around them", "Тень или свет вокруг снимка";
+    icons_by: "Icons by Icons8", "Иконки: Icons8";
     plain: "Plain", "Обычный";
     plain_note: "One even colour", "Ровный цвет без эффектов";
     mica: "Mica", "Mica";

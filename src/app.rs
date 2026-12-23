@@ -110,6 +110,8 @@ pub enum Effect {
     Paste,
     /// Of a video, only the file.
     CopyPicture(PathBuf, Option<Pixels>),
+    /// Open a page in the browser.
+    OpenLink(&'static str),
     /// Open a video and give it to `on_player`.
     Play(PathBuf),
     KeepAwake,
@@ -159,6 +161,8 @@ pub enum Action {
     Wheel,
     /// Shadows and light behind the pictures, or none.
     Shades,
+    /// Opens the page of those who drew the icons.
+    Credit,
     SortBy(Sort),
     Descending(bool),
     GroupBy(Group),
@@ -266,6 +270,9 @@ pub struct Menu {
     height: f32,
     scroll: f32,
 }
+
+/// Their licence asks for a link in the application.
+pub const ICONS_BY: &str = "https://icons8.com";
 
 pub const MENU_ROW: f32 = 36.0;
 pub const MENU_PAD: f32 = 5.0;
@@ -2372,6 +2379,7 @@ impl App {
             Id::SearchClear => Action::ClearSearch,
             Id::Wheel => Action::Wheel,
             Id::Shades => Action::Shades,
+            Id::Credit => Action::Credit,
             Id::Formats => Action::FormatMenu,
             Id::Sort => Action::SortMenu,
             Id::Group => Action::GroupMenu,
@@ -2427,6 +2435,7 @@ impl App {
             }
             Action::Wheel => return self.wheel_leafs = !self.wheel_leafs,
             Action::Shades => return self.shades = !self.shades,
+            Action::Credit => return self.effects.push(Effect::OpenLink(ICONS_BY)),
             Action::ClosePanel => {
                 self.panel = None;
                 self.text = TextScan::None;
@@ -2591,6 +2600,7 @@ impl App {
             | Action::Backdrop(_)
             | Action::Wheel
             | Action::Shades
+            | Action::Credit
             | Action::ClosePanel
             | Action::Escape => unreachable!("handled above"),
         }

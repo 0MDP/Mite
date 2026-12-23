@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 
-use crate::app::{Action, App, Effect, MenuItem, Panel};
+use crate::app::{Action, App, Effect, ICONS_BY, MenuItem, Panel};
 use crate::catalog::{Group, Place, Sort};
 use crate::decode::Pixels;
 use crate::gfx::{self, Gfx, Kind};
@@ -261,6 +261,8 @@ fn window_background_can_be_chosen() {
     assert_eq!(s.app.panel, Some(Panel::Settings));
     s.settle();
     s.draw("settings");
+    s.click(Id::Credit);
+    assert!(s.app.effects.iter().any(|e| matches!(e, Effect::OpenLink(ICONS_BY))));
 
     for b in [Backdrop::MicaAlt, Backdrop::Plain] {
         s.app.effects.clear();

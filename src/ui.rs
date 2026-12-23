@@ -97,6 +97,8 @@ pub enum Id {
     Wheel,
     /// Shadows and light behind the pictures.
     Shades,
+    /// Where the icons come from.
+    Credit,
     Canvas,
     Film,
     FilmBar,
@@ -320,7 +322,7 @@ pub fn layout(i: &Input) -> Layout {
         if i.settings {
             // Closer together in a low window.
             let (tall, low, tight) =
-                if p.h < 380.0 { (44.0, 44.0, 3.0) } else { (56.0, 50.0, 0.0) };
+                if p.h < 412.0 { (40.0, 40.0, 3.0) } else { (56.0, 50.0, 0.0) };
             let top = p.y + 80.0 - 1.5 * tight;
             let row = |y: f32, h: f32| Rect::new(p.x + 14.0, top + y, p.w - 28.0, h);
             for (n, b) in Backdrop::ALL.into_iter().enumerate() {
@@ -329,6 +331,8 @@ pub fn layout(i: &Input) -> Layout {
             let below = 3.0 * (tall + 6.0 - tight);
             l.items.push((Id::Wheel, row(below, low)));
             l.items.push((Id::Shades, row(below + low + 6.0 - tight, low)));
+            let y = p.bottom() - if tight > 0.0 { 27.0 } else { 34.0 };
+            l.items.push((Id::Credit, Rect::new(p.right() - 144.0, y, 130.0, 24.0)));
         } else {
             l.items.push((Id::PanelCopy, Rect::new(p.right() - 74.0, p.y + 8.0, 32.0, 32.0)));
         }
@@ -662,9 +666,10 @@ mod tests {
 
     #[test]
     fn settings_fit() {
-        for h in [MIN_H, 900.0] {
+        for h in [MIN_H, 512.0, 514.0, 900.0] {
             let l = layout(&Input { settings: true, ..input(1000.0, h) });
-            let last = l.rect(Id::Shades).unwrap();
+            let last = l.rect(Id::Credit).unwrap();
+            assert!(l.rect(Id::Shades).unwrap().bottom() < last.y);
             assert!(last.bottom() < l.panel.unwrap().bottom() - 2.0, "{last:?} in {h}");
             assert!(l.rect(Id::Wheel).unwrap().bottom() < last.y);
         }

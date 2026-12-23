@@ -17,3 +17,5 @@
 - Gallery: a fine line between the timeline and the pictures.
 - Settings: the shadows and the light behind pictures can be switched off.
 - The button that leads to the gallery has an outline and a larger icon.
+- Settings: the version and a link to Icons8, whose icons are now part of the
+  repository under their own licence.

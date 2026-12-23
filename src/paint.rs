@@ -1056,6 +1056,13 @@ impl App {
         let note = if self.wheel_leafs { s.wheel_leafs_note } else { s.wheel_zooms_note };
         self.switch(g, Id::Wheel, self.wheel_leafs, s.wheel_leafs, note);
         self.switch(g, Id::Shades, self.shades, s.shades, s.shades_note);
+        if let Some(r) = self.layout.rect(Id::Credit) {
+            let version = concat!("Mite ", env!("CARGO_PKG_VERSION"));
+            let left = Rect { x: panel.x + 18.0, w: r.x - panel.x - 18.0, ..r };
+            g.text(version, Font::Caption, left, Align::Left, t.dim());
+            let c = t.accent(0.8 + 0.2 * self.glow_of(Id::Credit));
+            g.text(s.icons_by, Font::Caption, Rect { w: r.w - 4.0, ..r }, Align::Right, c);
+        }
         let head = Rect::new(panel.x + 18.0, panel.y + 51.0, panel.w - 36.0, 22.0);
         g.text(s.backdrop, Font::Caption, head, Align::Left, t.dim());
         for b in Backdrop::ALL {

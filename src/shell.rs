@@ -169,6 +169,10 @@ pub fn edit(owner: HWND, path: &Path) -> bool {
         || execute(owner, w!("open"), &paint, &quoted)
 }
 
+pub fn open_link(owner: HWND, url: &'static str) -> bool {
+    execute(owner, w!("open"), &HSTRING::from(url), &HSTRING::new())
+}
+
 pub fn print(owner: HWND, path: &Path) -> bool {
     execute(owner, w!("print"), &hs(path), &HSTRING::new())
 }

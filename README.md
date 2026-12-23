@@ -45,5 +45,10 @@ AVIF, RAW and some videos may need an extension from the Microsoft Store.
 [AGPL-3.0](LICENSE): you may use, change and share Mite, as long as whatever you
 make of it comes with its source code under the same licence.
 
+Icons by [Icons8](https://icons8.com). The pictures in [assets/icons](assets/icons)
+are not covered by the AGPL: they belong to Icons8, are used under the
+[Icons8 licence](https://icons8.com/license) and are here only as part of the
+interface of Mite. To use them elsewhere, get them from Icons8 under its terms.
+
 Mite is an independent project, not affiliated with or endorsed
 by Microsoft. Windows is a trademark of the Microsoft group of companies.

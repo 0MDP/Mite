@@ -1,9 +1,12 @@
 # Icons
 
-Six icons of the interface can be replaced by pictures placed here before
-building: `edit.png`, `rotate.png`, `delete.png`, `share.png`, `previous.png`
-and `next.png`. Only their transparency is used. Without a picture the icon
-comes from the font that Windows itself brings along.
+The pictures in this folder are by [Icons8](https://icons8.com). They are
+third-party assets used under the [Icons8 licence](https://icons8.com/license),
+**not** under the AGPL-3.0 that covers the code of Mite.
 
-The pictures are not in the repository because the licence of the ones used
-during development does not allow handing them on.
+They are here only as part of the interface of Mite. This is not an icon pack:
+to use them in something else, get them from Icons8 under its terms.
+
+The build uses only their transparency; the application gives them the colour of
+the theme. Where a picture is missing, the icon comes from the font that Windows
+itself brings along, so Mite can also be built without this folder's pictures.

@@ -19,7 +19,7 @@ fn main() {
     let out = std::env::var("OUT_DIR").unwrap();
     let mut code = format!("static MASKS: [Option<Mask>; {}] = [\n", SYMBOLS.len());
     for name in SYMBOLS {
-        // They are not part of the repository, see `assets/icons/README.md`.
+        // Can be left out, see `assets/icons/README.md`.
         let picture = Path::new("assets/icons").join(format!("{name}.png"));
         if !picture.exists() {
             code += "    None,\n";

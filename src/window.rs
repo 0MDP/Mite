@@ -118,6 +118,7 @@ fn run(hwnd: HWND, effect: Effect) {
                 with(hwnd, |a| a.resume_video());
             }
             Effect::Edit(p) => ok = shell::edit(hwnd, &p),
+            Effect::OpenLink(url) => ok = shell::open_link(hwnd, url),
             Effect::Print(p) => ok = shell::print(hwnd, &p),
             Effect::Share(p) => ok = shell::share(hwnd, &p).is_ok(),
             Effect::Reveal(p) => ok = shell::reveal(&p),
@@ -916,12 +917,18 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
             DONE
         }
         WM_SETCURSOR if l.0 as u32 & 0xffff == HTCLIENT => {
-            let (hide, text) = with(hwnd, |a| {
-                (a.fullscreen && !a.controls, matches!(a.hover, Some(Id::Search | Id::Path)))
+            let (hide, shape) = with(hwnd, |a| {
+                let shape = match a.hover {
+                    Some(Id::Search | Id::Path) => Some(IDC_IBEAM),
+                    Some(Id::Credit) => Some(IDC_HAND),
+                    _ => None,
+                };
+                (a.fullscreen && !a.controls, shape)
             })?;
             // SAFETY: no cursor hides it; the class cursor is the default.
-            (hide || text).then(|| unsafe {
-                SetCursor(if hide { None } else { LoadCursorW(None, IDC_IBEAM).ok() });
+            (hide || shape.is_some()).then(|| unsafe {
+                let shape = shape.filter(|_| !hide);
+                SetCursor(shape.and_then(|s| LoadCursorW(None, s).ok()));
                 LRESULT(1)
             })
         }
