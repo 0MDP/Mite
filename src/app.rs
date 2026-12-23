@@ -20,7 +20,7 @@ use crate::decode::{Decoded, Exif, Frame, Orientation, Pixels};
 use crate::field::{Edit, Field};
 use crate::folder::{self, Entry};
 use crate::gallery::{Gallery, Look, SIZE, SIZES};
-use crate::gfx::{Font, Gfx, Texture};
+use crate::gfx::{Font, Gfx, Icon, Symbol, Texture};
 use crate::i18n::Strings;
 use crate::loader::{Done, Job, Loader, MOVING_THREADS, THUMBS};
 use crate::paint::Theme;
@@ -149,7 +149,7 @@ pub enum Action {
     GroupMenu,
     LookMenu,
     FormatMenu,
-    /// Shows or hides what is in the folders inside.
+    /// From no folders inside to those one level down, to all of them.
     Subfolders,
     Search,
     ClearSearch,
@@ -252,7 +252,7 @@ pub enum TextScan {
 }
 
 pub struct MenuItem {
-    pub icon: Option<char>,
+    pub icon: Option<Icon>,
     pub label: String,
     pub keys: String,
     pub action: Action,
@@ -583,7 +583,12 @@ impl App {
             video: self.is_video(),
             player: self.video.is_some() && self.picture().is_some(),
             empty: self.gallery.loaded && self.gallery.is_empty() && self.how.search.is_empty(),
-            subfolders_w: self.gallery.place.dir().map(|_| label(self.s.subfolders, 48.0)),
+            // As wide in every state, so that it stays under the pointer.
+            subfolders_w: self.gallery.place.dir().map(|_| {
+                let s = self.s;
+                let labels = [s.subfolders, s.subfolders_one, s.subfolders_all];
+                labels.map(|l| label(l, 48.0)).into_iter().fold(0.0, f32::max)
+            }),
             searching: self.search.active || !self.search.text().is_empty(),
             search_text: !self.search.text().is_empty(),
             edit_w: label(self.s.edit, 48.0),
@@ -768,6 +773,15 @@ impl App {
         if let Some(i) = self.gallery.selected {
             self.gallery.reveal(i, true);
             self.gallery.scroll = self.gallery.target;
+        }
+    }
+
+    /// How far down the gallery shows what is inside.
+    pub fn subfolders_label(&self) -> &'static str {
+        match self.gallery.place {
+            Place::Near(_) => self.s.subfolders_one,
+            Place::Tree(_) => self.s.subfolders_all,
+            _ => self.s.subfolders,
         }
     }
 
@@ -1180,11 +1194,7 @@ impl App {
                     folder::extensions(videos).into_iter().for_each(|e| how.show(e, on));
                 });
             }
-            Action::Subfolders => match self.gallery.place.clone() {
-                Place::Folder(dir) => self.open_gallery(Place::Tree(dir)),
-                Place::Tree(dir) => self.open_gallery(Place::Folder(dir)),
-                Place::Home => {}
-            },
+            Action::Subfolders => self.open_gallery(self.gallery.place.next_depth()),
             Action::Search => {
                 self.start_typing();
                 self.search.edit(Edit::SelectAll);
@@ -2149,9 +2159,8 @@ impl App {
                 match self.item_at(x, y).filter(|i| pressed == Some(*i)) {
                     Some(Item::Folder(i)) => {
                         let dir = self.gallery.folders()[i].clone();
-                        // Whether subfolders are included stays the same.
-                        let tree = matches!(self.gallery.place, Place::Tree(_));
-                        self.open_gallery(if tree { Place::Tree(dir) } else { Place::Folder(dir) });
+                        // How far down it shows what is inside stays the same.
+                        self.open_gallery(self.gallery.place.same_depth(dir));
                     }
                     Some(Item::Picture(i)) => self.open_from_gallery(i),
                     None => {}
@@ -2681,7 +2690,7 @@ impl App {
 
     fn more_menu(&mut self) {
         let s = self.s;
-        let item = |icon, label: &str, keys: &str, action, line_above| MenuItem {
+        let item = |icon: Icon, label: &str, keys: &str, action, line_above| MenuItem {
             icon: Some(icon),
             label: label.to_owned(),
             keys: keys.to_owned(),
@@ -2689,19 +2698,26 @@ impl App {
             line_above,
             checked: None,
         };
-        let mut items = vec![item('\u{E8E5}', s.open_file, "Ctrl+O", Action::OpenFile, false)];
+        let mut items =
+            vec![item('\u{E8E5}'.into(), s.open_file, "Ctrl+O", Action::OpenFile, false)];
         if self.current.is_some() && !self.browsing {
             items.extend([
-                item('\u{E8C8}', s.copy, "Ctrl+C", Action::Copy, true),
-                item('\u{E71B}', s.copy_path, "Ctrl+Shift+C", Action::CopyPath, false),
-                item('\u{E838}', s.reveal, "Ctrl+E", Action::Reveal, false),
-                item('\u{E946}', s.properties, "Alt+Enter", Action::Properties, false),
+                item('\u{E8C8}'.into(), s.copy, "Ctrl+C", Action::Copy, true),
+                item('\u{E71B}'.into(), s.copy_path, "Ctrl+Shift+C", Action::CopyPath, false),
+                item('\u{E838}'.into(), s.reveal, "Ctrl+E", Action::Reveal, false),
+                item(Symbol::Info.into(), s.properties, "Alt+Enter", Action::Properties, false),
             ]);
             if !self.is_video() {
-                items.push(item('\u{E771}', s.wallpaper, "Ctrl+B", Action::Wallpaper, false));
+                items.push(item(
+                    '\u{E771}'.into(),
+                    s.wallpaper,
+                    "Ctrl+B",
+                    Action::Wallpaper,
+                    false,
+                ));
             }
         }
-        items.push(item('\u{E713}', s.settings, "Ctrl+,", Action::Settings, true));
+        items.push(item('\u{E713}'.into(), s.settings, "Ctrl+,", Action::Settings, true));
         self.open_menu(Id::More, items);
     }
 
@@ -2735,7 +2751,7 @@ impl App {
             .enumerate()
             .map(|(i, h)| MenuItem {
                 // Shown if the program has no icon of its own.
-                icon: Some('\u{ECAA}'),
+                icon: Some('\u{ECAA}'.into()),
                 label: h.name.clone(),
                 keys: String::new(),
                 action: Action::OpenWith(i),
@@ -2744,7 +2760,7 @@ impl App {
             })
             .collect();
         items.push(MenuItem {
-            icon: Some('\u{E7AC}'),
+            icon: Some(Symbol::OpenWith.into()),
             label: self.s.choose_app.to_owned(),
             keys: String::new(),
             action: Action::ChooseApp,
@@ -2792,8 +2808,8 @@ impl App {
 
     fn look_menu(&mut self) {
         let (s, river) = (self.s, self.look.river);
-        let step = |icon, label: &str, keys: &str, k| MenuItem {
-            icon: Some(icon),
+        let step = |icon: Symbol, label: &str, keys: &str, k| MenuItem {
+            icon: Some(icon.into()),
             label: label.to_owned(),
             keys: keys.to_owned(),
             action: Action::ZoomStep(k),
@@ -2803,8 +2819,8 @@ impl App {
         let items = vec![
             MenuItem::choice(s.river, Action::River(true), river),
             MenuItem::choice(s.squares, Action::River(false), !river),
-            step('\u{E8A3}', s.larger, "Ctrl +", 2.0),
-            step('\u{E71F}', s.smaller, "Ctrl −", 0.5),
+            step(Symbol::ZoomIn, s.larger, "Ctrl +", 2.0),
+            step(Symbol::ZoomOut, s.smaller, "Ctrl −", 0.5),
         ];
         self.open_menu(Id::Look, items);
     }
@@ -2887,7 +2903,11 @@ impl App {
             Id::Home => (s.all_photos, ""),
             Id::Up => (s.up, "Backspace"),
             Id::Path => (s.path_tip, "Ctrl+L"),
-            Id::Subfolders => (s.subfolders_tip, ""),
+            Id::Subfolders => match self.gallery.place {
+                Place::Near(_) => (s.subfolders_one_tip, ""),
+                Place::Tree(_) => (s.subfolders_all_tip, ""),
+                _ => (s.subfolders_tip, ""),
+            },
             Id::Search if self.layout.search_compact => (s.search, "Ctrl+F"),
             Id::SearchClear => (s.clear_search, "Esc"),
             Id::Formats => (s.formats, ""),

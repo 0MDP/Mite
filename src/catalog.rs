@@ -16,6 +16,8 @@ pub enum Place {
     /// Every picture of the user.
     Home,
     Folder(PathBuf),
+    /// A folder with what is in the folders right inside it.
+    Near(PathBuf),
     /// A folder with everything below it.
     Tree(PathBuf),
 }
@@ -24,7 +26,26 @@ impl Place {
     pub fn dir(&self) -> Option<&Path> {
         match self {
             Self::Home => None,
-            Self::Folder(dir) | Self::Tree(dir) => Some(dir),
+            Self::Folder(dir) | Self::Near(dir) | Self::Tree(dir) => Some(dir),
+        }
+    }
+
+    /// Another folder, with as much of what is inside.
+    pub fn same_depth(&self, dir: PathBuf) -> Self {
+        match self {
+            Self::Home | Self::Folder(_) => Self::Folder(dir),
+            Self::Near(_) => Self::Near(dir),
+            Self::Tree(_) => Self::Tree(dir),
+        }
+    }
+
+    /// The same folder with more of what is inside, or without any after all.
+    pub fn next_depth(&self) -> Self {
+        match self.clone() {
+            Self::Home => Self::Home,
+            Self::Folder(dir) => Self::Near(dir),
+            Self::Near(dir) => Self::Tree(dir),
+            Self::Tree(dir) => Self::Folder(dir),
         }
     }
 
@@ -167,9 +188,16 @@ pub fn find(place: &Place) -> Found {
             Found { folders, files }
         }
         Place::Folder(dir) => Found { folders: folder::subfolders(dir), files: folder::list(dir) },
-        Place::Tree(dir) => {
-            Found { folders: folder::subfolders(dir), files: folder::all(vec![dir.clone()]) }
+        Place::Near(dir) => {
+            // The folders offered are those whose contents are not shown yet.
+            let (mut folders, mut files) = (Vec::new(), folder::list(dir));
+            for inner in folder::subfolders(dir) {
+                files.append(&mut folder::list(&inner));
+                folders.append(&mut folder::subfolders(&inner));
+            }
+            Found { folders, files }
         }
+        Place::Tree(dir) => Found { folders: Vec::new(), files: folder::all(vec![dir.clone()]) },
     }
 }
 

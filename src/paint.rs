@@ -12,7 +12,7 @@ use crate::catalog::{Heading, Place};
 use crate::field::Field;
 use crate::folder;
 use crate::gallery::PAD;
-use crate::gfx::{Align, Color, Font, Gfx, SOFT_REACH, Shade, Symbol, rect_f, rgba};
+use crate::gfx::{Align, Color, Font, Gfx, Icon, SOFT_REACH, Shade, Symbol, rect_f, rgba};
 use crate::settings::Backdrop;
 use crate::ui::{self, Id, Rect};
 use crate::{shell, view};
@@ -193,10 +193,30 @@ impl App {
         }
     }
 
-    fn icon_button(&self, g: &Gfx, id: Id, icon: char, on: bool) {
+    fn icon_button(&self, g: &Gfx, id: Id, icon: impl Into<Icon>, on: bool) {
         if let Some(r) = self.layout.rect(id) {
             let c = self.button(g, id, r, on);
-            g.icon(icon, Font::Icon, r, c);
+            self.any_icon(g, icon.into(), r, c);
+        }
+    }
+
+    fn any_icon(&self, g: &Gfx, icon: Icon, r: Rect, c: Color) {
+        match icon {
+            Icon::Font(icon) => g.icon(icon, Font::Icon, r, c),
+            Icon::Drawn(symbol) => g.symbol(symbol, SYMBOL, r, c),
+        }
+    }
+
+    /// Two bars while something plays, which go with the triangle.
+    fn play_button(&self, g: &Gfx, id: Id, playing: bool) {
+        if !playing {
+            return self.icon_button(g, id, Symbol::Play, false);
+        }
+        let Some(r) = self.layout.rect(id) else { return };
+        let c = self.button(g, id, r, false);
+        let (x, y) = r.center();
+        for x in [x - 5.5, x + 1.5] {
+            g.fill(Rect::new(x, y - 6.5, 4.0, 13.0), 1.5, c);
         }
     }
 
@@ -206,14 +226,7 @@ impl App {
             g.fill(r, 6.0, self.theme.ink(0.055));
             let c = self.button(g, id, r, false);
             g.stroke(r, 6.0, 1.0, self.theme.faint());
-            g.icon('\u{E80F}', Font::IconLarge, r, c);
-        }
-    }
-
-    fn symbol_button(&self, g: &Gfx, id: Id, symbol: Symbol) {
-        if let Some(r) = self.layout.rect(id) {
-            let c = self.button(g, id, r, false);
-            g.symbol(symbol, SYMBOL, r, c);
+            g.symbol(Symbol::Home, 21.0, r, c);
         }
     }
 
@@ -234,23 +247,23 @@ impl App {
                 g.text(self.s.edit, Font::Body, label, Align::Left, c);
             }
         }
-        self.symbol_button(g, Id::Rotate, Symbol::Rotate);
-        self.symbol_button(g, Id::Delete, Symbol::Delete);
-        self.icon_button(g, Id::Print, '\u{E749}', false);
-        self.symbol_button(g, Id::Share, Symbol::Share);
-        self.icon_button(g, Id::More, '\u{E712}', false);
+        self.icon_button(g, Id::Rotate, Symbol::Rotate, false);
+        self.icon_button(g, Id::Delete, Symbol::Delete, false);
+        self.icon_button(g, Id::Print, Symbol::Print, false);
+        self.icon_button(g, Id::Share, Symbol::Share, false);
+        self.icon_button(g, Id::More, Symbol::More, false);
 
         if let Some(r) = self.layout.rect(Id::OpenWith) {
             g.fill(r, 6.0, t.ink(0.055));
             let c = self.button(g, Id::OpenWith, r, false);
             g.stroke(r, 6.0, 1.0, t.faint());
             if self.layout.compact {
-                g.icon('\u{E7AC}', Font::Icon, r, c);
+                g.symbol(Symbol::OpenWith, SYMBOL, r, c);
             } else {
                 let label = Rect::new(r.x + 13.0, r.y, r.w - 42.0, r.h);
                 g.text(self.s.open_with, Font::Body, label, Align::Left, c);
-                let arrow = Rect::new(r.right() - 29.0, r.y + 1.0, 20.0, r.h);
-                g.icon('\u{E70D}', Font::IconCaption, arrow, t.dim());
+                let arrow = Rect::new(r.right() - 30.0, r.y, 20.0, r.h);
+                g.symbol(Symbol::OpenWith, 15.0, arrow, c);
             }
         }
 
@@ -269,12 +282,12 @@ impl App {
     fn gallery_bar(&self, g: &Gfx) {
         let t = &self.theme;
         self.home_button(g, Id::Home);
-        self.icon_button(g, Id::More, '\u{E712}', false);
+        self.icon_button(g, Id::More, Symbol::MoreVertical, false);
         if let Some(r) = self.layout.rect(Id::Up) {
             if self.crumbs.len() > 1 {
-                self.icon_button(g, Id::Up, '\u{E74A}', false);
+                self.icon_button(g, Id::Up, Symbol::Up, false);
             } else {
-                g.icon('\u{E74A}', Font::Icon, r, t.ink(0.25));
+                g.symbol(Symbol::Up, SYMBOL, r, t.ink(0.25));
             }
         }
         let field = self.layout.path;
@@ -313,7 +326,7 @@ impl App {
         let (t, s) = (&self.theme, self.s);
         let head = self.layout.header;
         let name = match (&self.gallery.place, self.crumbs.last()) {
-            (Place::Folder(_) | Place::Tree(_), Some(c)) => c.label.as_str(),
+            (Place::Folder(_) | Place::Near(_) | Place::Tree(_), Some(c)) => c.label.as_str(),
             _ => s.gallery,
         };
         let title = Rect::new(head.x, head.y + 7.0, head.w, 40.0);
@@ -335,20 +348,19 @@ impl App {
         }
         self.subfolders_switch(g);
         self.search_field(g);
-        let look = if self.look.river { '\u{E8A9}' } else { '\u{E80A}' };
         for (id, icon) in [
-            (Id::Formats, '\u{E71C}'),
-            (Id::Sort, '\u{E8CB}'),
-            (Id::Group, '\u{F168}'),
-            (Id::Look, look),
+            (Id::Formats, Symbol::Filter),
+            (Id::Sort, Symbol::Sort),
+            (Id::Group, Symbol::Group),
+            (Id::Look, Symbol::Grid),
         ] {
             let Some(r) = self.layout.rect(id) else { continue };
             let c = self.button(g, id, r, false);
             if self.layout.header_compact {
-                g.icon(icon, Font::Icon, r, c);
+                g.symbol(icon, SYMBOL, r, c);
                 continue;
             }
-            g.icon(icon, Font::Icon, Rect::new(r.x + 7.0, r.y, 24.0, r.h), c);
+            g.symbol(icon, SYMBOL, Rect::new(r.x + 7.0, r.y, 24.0, r.h), c);
             let arrow = Rect::new(r.right() - 22.0, r.y + 1.0, 16.0, r.h);
             g.icon('\u{E70D}', Font::IconCaption, arrow, t.dim());
         }
@@ -358,28 +370,25 @@ impl App {
         }
     }
 
-    /// Whether the folders inside are included: a box to tick, with its label.
+    /// How far down the folders inside are included: a box to tick, in three
+    /// states, with a label.
     fn subfolders_switch(&self, g: &Gfx) {
         let (Some(r), t) = (self.layout.rect(Id::Subfolders), &self.theme) else { return };
-        let on = matches!(self.gallery.place, Place::Tree(_));
+        let (symbol, on) = match self.gallery.place {
+            Place::Near(_) => (Symbol::SubfoldersOne, true),
+            Place::Tree(_) => (Symbol::SubfoldersAll, true),
+            _ => (Symbol::SubfoldersOff, false),
+        };
         g.fill(r, 6.0, t.ink(0.055));
         let c = self.button(g, Id::Subfolders, r, false);
         g.stroke(r, 6.0, 1.0, if on { t.accent(0.7) } else { t.faint() });
+        let ink = if on { t.accent(1.0) } else { c };
         if r.w < 60.0 {
-            return g.icon('\u{E8B7}', Font::Icon, r, if on { t.accent(1.0) } else { c });
+            return g.symbol(symbol, 23.0, r, ink);
         }
-        let y = r.center().1;
-        let tick = Rect::new(r.x + 11.0, y - 8.5, 17.0, 17.0);
-        if on {
-            let ink = if t.dark { rgba(0.0, 0.0, 0.0, 0.9) } else { rgba(1.0, 1.0, 1.0, 1.0) };
-            g.fill(tick, 4.5, t.accent(1.0));
-            let (x, y) = tick.center();
-            g.lines(&[(x - 3.8, y + 0.2), (x - 1.1, y + 2.9), (x + 4.0, y - 2.7)], 1.7, ink);
-        } else {
-            g.stroke(tick, 4.5, 1.3, t.ink(0.55));
-        }
+        g.symbol(symbol, 23.0, Rect::new(r.x + 7.0, r.y, 25.0, r.h), ink);
         let label = Rect::new(r.x + 37.0, r.y, r.w - 41.0, r.h);
-        g.text(self.s.subfolders, Font::Body, label, Align::Left, c);
+        g.text(self.subfolders_label(), Font::Body, label, Align::Left, c);
     }
 
     fn search_field(&self, g: &Gfx) {
@@ -392,11 +401,11 @@ impl App {
             g.stroke(r, 6.0, 1.0, t.faint());
         }
         let Some((area, moved)) = self.search_area() else {
-            return g.icon('\u{E721}', Font::Icon, r, t.text());
+            return g.symbol(Symbol::Search, SYMBOL, r, t.text());
         };
-        g.icon('\u{E721}', Font::Icon, Rect::new(r.x + 5.0, r.y, 24.0, r.h), t.dim());
+        g.symbol(Symbol::Search, 17.0, Rect::new(r.x + 5.0, r.y, 24.0, r.h), t.dim());
         self.typed_text(g, &self.search, area, moved, self.s.search);
-        self.icon_small(g, Id::SearchClear, '\u{E711}');
+        self.icon_small(g, Id::SearchClear, Symbol::Close);
     }
 
     /// The text of a field, moved to the left by `moved`, with its caret.
@@ -420,10 +429,10 @@ impl App {
         });
     }
 
-    fn icon_small(&self, g: &Gfx, id: Id, icon: char) {
+    fn icon_small(&self, g: &Gfx, id: Id, icon: Symbol) {
         if let Some(r) = self.layout.rect(id) {
             let c = self.button_in(g, id, r, false, 5.0);
-            g.icon(icon, Font::IconCaption, r, c);
+            g.symbol(icon, 14.0, r, c);
         }
     }
 
@@ -568,9 +577,9 @@ impl App {
         let t = &self.theme;
         self.hairline(g, self.height() - ui::STATUS_H);
         self.icon_button(g, Id::Filmstrip, '\u{E8B9}', self.filmstrip && self.files.len() > 1);
-        self.icon_button(g, Id::Slideshow, '\u{E786}', false);
-        self.icon_button(g, Id::Info, '\u{E946}', self.panel == Some(Panel::Info));
-        self.icon_button(g, Id::Ocr, '\u{E8FE}', self.panel == Some(Panel::Text));
+        self.icon_button(g, Id::Slideshow, Symbol::Slideshow, false);
+        self.icon_button(g, Id::Info, Symbol::Info, self.panel == Some(Panel::Info));
+        self.icon_button(g, Id::Ocr, Symbol::ScanText, self.panel == Some(Panel::Text));
         match self.layout.rect(Id::Fit) {
             Some(r) if self.view.fit => {
                 let c = self.button(g, Id::Fit, r, false);
@@ -578,7 +587,7 @@ impl App {
             }
             _ => self.icon_button(g, Id::Fit, '\u{E9A6}', false),
         }
-        self.icon_button(g, Id::Fullscreen, '\u{E740}', false);
+        self.icon_button(g, Id::Fullscreen, Symbol::Fullscreen, false);
 
         // Format, size in pixels, size on disk: as many as there is room for.
         if let (Some(p), Some((w, h))) = (self.picture(), self.shown_size()) {
@@ -617,8 +626,8 @@ impl App {
             let arrow = Rect::new(r.right() - 22.0, r.y + 1.0, 16.0, r.h);
             g.icon('\u{E70D}', Font::IconCaption, arrow, t.dim());
         }
-        self.icon_button(g, Id::ZoomOut, '\u{E71F}', false);
-        self.icon_button(g, Id::ZoomIn, '\u{E8A3}', false);
+        self.icon_button(g, Id::ZoomOut, Symbol::ZoomOut, false);
+        self.icon_button(g, Id::ZoomIn, Symbol::ZoomIn, false);
         if let (Some(r), Some(stage)) = (self.layout.rect(Id::Slider), self.stage()) {
             let (left, width) = (r.x + 10.0, r.w - 20.0);
             let y = r.center().1;
@@ -822,10 +831,9 @@ impl App {
         }
         let t = &self.theme;
         self.flyout(g, bar, 10.0);
-        let icon = if v.is_playing() { '\u{E769}' } else { '\u{E768}' };
-        self.icon_button(g, Id::Play, icon, false);
+        self.play_button(g, Id::Play, v.is_playing());
         let silent = self.muted || self.volume == 0.0;
-        self.icon_button(g, Id::Mute, if silent { '\u{E74F}' } else { '\u{E767}' }, false);
+        self.icon_button(g, Id::Mute, if silent { Symbol::Muted } else { Symbol::Sound }, false);
 
         let (time, length) = (v.time(), v.duration());
         if let Some(r) = self.layout.rect(Id::Seek) {
@@ -862,9 +870,8 @@ impl App {
         let bar = Rect::new(a.x - 5.0, a.y - 5.0, b.right() - a.x + 10.0, a.h + 10.0);
         g.frosted(bar, 10.0, t.flyout());
         g.stroke(bar, 10.0, 1.0, t.faint());
-        let play = if self.slideshow { '\u{E769}' } else { '\u{E768}' };
-        self.icon_button(g, Id::Slideshow, play, false);
-        self.icon_button(g, Id::Fullscreen, '\u{E73F}', false);
+        self.play_button(g, Id::Slideshow, self.slideshow);
+        self.icon_button(g, Id::Fullscreen, Symbol::LeaveFullscreen, false);
     }
 
     // ---- Gallery ----
@@ -886,7 +893,11 @@ impl App {
                 g.fill(r, 7.0, t.ink(if over_folder == Some(i) { 0.09 } else { 0.045 }));
                 g.stroke(r, 7.0, 1.0, t.faint());
                 let icon = Rect::new(r.x + 10.0, r.y, 24.0, r.h);
-                let (name, symbol) = self.folder_label(dir);
+                let (mut name, symbol) = self.folder_label(dir);
+                // Further down, names alone may not tell the folders apart.
+                if let (Place::Near(_), Some(parent)) = (&gallery.place, dir.parent()) {
+                    name = format!("{} › {name}", self.folder_label(parent).0);
+                }
                 g.icon(symbol, Font::Icon, icon, t.accent(1.0));
                 let label = Rect::new(r.x + 42.0, r.y, r.w - 52.0, r.h);
                 g.text(&name, Font::Body, label, Align::Left, t.text());
@@ -982,7 +993,7 @@ impl App {
             _ => None,
         };
         let (before, after) = self.film_room();
-        // The ends darken as soon as there is something beyond them.
+        // The ends turn to glass as soon as there is something beyond them.
         let (before, after) = ((before / 48.0).min(1.0), (after / 48.0).min(1.0));
         g.clipped(film.inset(1.0), CARD_RADIUS - 1.0, || {
             for i in ui::film_visible(film, self.files.len(), self.film_scroll) {
@@ -1006,11 +1017,19 @@ impl App {
                     g.stroke(cell.inset(-2.0), 7.0, 1.5, t.ink(0.45));
                 }
             }
-            let shade = |k: f32| rgba(0.0, 0.0, 0.0, k * if t.dark { 0.62 } else { 0.24 });
-            let end = Rect::new(film.x, film.y, FILM_FADE.min(film.w / 2.0), film.h);
-            g.fade(end, true, FILM_FADE_EVEN, shade(before));
-            g.fade(Rect { x: film.right() - end.w, ..end }, false, FILM_FADE_EVEN, shade(after));
         });
+        // The same glass as that of the menus, fading out. Only the row of
+        // pictures is blurred: the empty space around it would thin it out.
+        let (inner, cell) = (film.inset(1.0), ui::film_cell(film, 0.0, 0));
+        let wide = FILM_FADE.min(film.w / 2.0);
+        for (left, a) in [(true, before), (false, after)] {
+            let x = |w: f32| if left { inner.x } else { inner.right() - w };
+            let end = Rect { x: x(wide), w: wide, ..inner };
+            let near = (wide + 45.0).min(inner.w);
+            let below = Rect::new(x(near), cell.y, near, cell.h);
+            let card = (inner, CARD_RADIUS - 1.0);
+            g.frosted_end(card, end, below, left, FILM_FADE_EVEN, t.flyout(), a);
+        }
         g.stroke(film, CARD_RADIUS, 1.0, t.faint());
 
         if let Some(bar) = self.layout.film_bar {
@@ -1043,7 +1062,7 @@ impl App {
         };
         let head = Rect::new(r.x + 18.0, r.y + 6.0, r.w - 100.0, 36.0);
         g.text(title, Font::Title, head, Align::Left, t.text());
-        self.icon_button(g, Id::PanelClose, '\u{E711}', false);
+        self.icon_button(g, Id::PanelClose, Symbol::Close, false);
         g.clipped(r.inset(1.0), 0.0, || match kind {
             Panel::Info => self.info_panel(g, r),
             Panel::Text => self.text_panel(g, r),
@@ -1274,7 +1293,7 @@ impl App {
                 };
                 match program {
                     Some(b) => g.image(b, at.inset_xy(1.0, 8.0)),
-                    None => g.icon(icon, Font::Icon, at, t.text()),
+                    None => self.any_icon(g, icon, at, t.text()),
                 }
                 x = r.x + 41.0;
             }

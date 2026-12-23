@@ -5,7 +5,39 @@
 use std::path::Path;
 
 /// In the order of `gfx::Symbol`.
-const SYMBOLS: [&str; 6] = ["edit", "rotate", "delete", "share", "previous", "next"];
+const SYMBOLS: [&str; 31] = [
+    "edit",
+    "rotate",
+    "delete",
+    "share",
+    "previous",
+    "next",
+    "home",
+    "more",
+    "more-vertical",
+    "zoom-in",
+    "zoom-out",
+    "sound",
+    "muted",
+    "open-with",
+    "close",
+    "fullscreen",
+    "leave-fullscreen",
+    "play",
+    "scan-text",
+    "info",
+    "slideshow",
+    "print",
+    "up",
+    "subfolders-off",
+    "subfolders-one",
+    "subfolders-all",
+    "filter",
+    "search",
+    "grid",
+    "group",
+    "sort",
+];
 
 fn main() {
     println!("cargo:rerun-if-changed=assets");

@@ -477,24 +477,49 @@ fn searching_and_subfolders() {
     let inner = folder.0.join("Trip 7");
     std::fs::create_dir_all(&inner).unwrap();
     std::fs::copy(folder.file(7), inner.join("inside 7.bmp")).unwrap();
+    let deep = inner.join("Day 1");
+    std::fs::create_dir_all(deep.join("Raw")).unwrap();
+    std::fs::copy(folder.file(8), deep.join("deep.bmp")).unwrap();
+    std::fs::copy(folder.file(9), deep.join("Raw").join("deeper.bmp")).unwrap();
     let mut s = Scene::new(&folder.file(WHITE), true, Backdrop::Mica);
     s.click(Id::Gallery);
     s.wait(|a| a.gallery.loaded);
 
+    // First one level down, with the folders that are left below it.
+    assert_eq!(s.app.gallery.folders(), std::slice::from_ref(&inner));
+    s.settle();
+    s.draw("subfolders off");
+    s.click(Id::Subfolders);
+    s.wait(|a| a.gallery.loaded);
+    assert_eq!(s.app.gallery.place, Place::Near(folder.0.clone()));
+    assert_eq!(s.app.gallery.files().len(), PICTURES + 1);
+    assert_eq!(s.app.gallery.folders(), std::slice::from_ref(&deep));
+    s.app.gallery.target = 0.0;
+    s.app.gallery.scroll = 0.0;
+    s.settle();
+    s.draw("subfolders");
+    // Then all the way down: nothing is left to go into.
     s.click(Id::Subfolders);
     s.wait(|a| a.gallery.loaded);
     assert_eq!(s.app.gallery.place, Place::Tree(folder.0.clone()));
-    assert_eq!(s.app.gallery.files().len(), PICTURES + 1);
+    assert_eq!(s.app.gallery.files().len(), PICTURES + 3);
+    assert!(s.app.gallery.folders().is_empty());
     s.settle();
-    s.draw("subfolders");
+    s.draw("subfolders all");
+    s.click(Id::Subfolders);
+    s.wait(|a| a.gallery.loaded);
+    assert_eq!(s.app.gallery.place, Place::Folder(folder.0.clone()));
+    assert_eq!(s.app.gallery.files().len(), PICTURES);
+    s.click(Id::Subfolders);
+    s.wait(|a| a.gallery.loaded);
+    s.settle();
 
     // "picture 07", 17, 27, 37, 47 and the one inside.
     s.click(Id::Search);
     s.app.type_text("7");
-    s.wait(|a| a.gallery.files().len() == 6);
-    assert_eq!(s.app.gallery.folders(), std::slice::from_ref(&inner));
+    s.wait(|a| a.gallery.files().len() == 6 && a.gallery.folders().is_empty());
     s.app.type_text(" pic");
-    s.wait(|a| a.gallery.files().len() == 5 && a.gallery.folders().is_empty());
+    s.wait(|a| a.gallery.files().len() == 5);
     s.settle();
     s.draw("search");
     // The strip has what was found, and the way back leads there.
@@ -510,7 +535,7 @@ fn searching_and_subfolders() {
     s.settle();
     s.draw("search without result");
 
-    // Another folder starts without a search, but with its subfolders.
+    // Another folder starts without a search, but with as many subfolders.
     s.click(Id::SearchClear);
     s.wait(|a| !a.gallery.is_empty());
     s.app.act(Action::First);
@@ -521,8 +546,8 @@ fn searching_and_subfolders() {
     s.app.on_mouse_down(x, y);
     s.app.on_mouse_up(x, y);
     s.wait(|a| a.gallery.loaded);
-    assert_eq!(s.app.gallery.place, Place::Tree(inner));
-    assert_eq!((s.app.gallery.files().len(), s.app.search.text()), (1, ""));
+    assert_eq!(s.app.gallery.place, Place::Near(deep));
+    assert_eq!((s.app.gallery.files().len(), s.app.search.text()), (2, ""));
     s.app.type_text("7");
     assert_eq!(s.app.search.text(), "", "nothing is typed any more");
 }

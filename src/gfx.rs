@@ -53,6 +53,31 @@ pub enum Symbol {
     Share,
     Previous,
     Next,
+    Home,
+    More,
+    MoreVertical,
+    ZoomIn,
+    ZoomOut,
+    Sound,
+    Muted,
+    OpenWith,
+    Close,
+    Fullscreen,
+    LeaveFullscreen,
+    Play,
+    ScanText,
+    Info,
+    Slideshow,
+    Print,
+    Up,
+    SubfoldersOff,
+    SubfoldersOne,
+    SubfoldersAll,
+    Filter,
+    Search,
+    Grid,
+    Group,
+    Sort,
 }
 
 impl Symbol {
@@ -64,7 +89,50 @@ impl Symbol {
             Self::Share => '\u{E72D}',
             Self::Previous => '\u{E76B}',
             Self::Next => '\u{E76C}',
+            Self::Home => '\u{E80F}',
+            Self::More | Self::MoreVertical => '\u{E712}',
+            Self::ZoomIn => '\u{E8A3}',
+            Self::ZoomOut => '\u{E71F}',
+            Self::Sound => '\u{E767}',
+            Self::Muted => '\u{E74F}',
+            Self::OpenWith => '\u{E7AC}',
+            Self::Close => '\u{E711}',
+            Self::Fullscreen => '\u{E740}',
+            Self::LeaveFullscreen => '\u{E73F}',
+            Self::Play => '\u{E768}',
+            Self::ScanText => '\u{E8FE}',
+            Self::Info => '\u{E946}',
+            Self::Slideshow => '\u{E786}',
+            Self::Print => '\u{E749}',
+            Self::Up => '\u{E74A}',
+            Self::SubfoldersOff => '\u{E739}',
+            Self::SubfoldersOne => '\u{E73A}',
+            Self::SubfoldersAll => '\u{E9D5}',
+            Self::Filter => '\u{E71C}',
+            Self::Search => '\u{E721}',
+            Self::Grid => '\u{E80A}',
+            Self::Group => '\u{F168}',
+            Self::Sort => '\u{E8CB}',
         }
+    }
+}
+
+/// What a button or an entry of a menu shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Font(char),
+    Drawn(Symbol),
+}
+
+impl From<char> for Icon {
+    fn from(c: char) -> Self {
+        Self::Font(c)
+    }
+}
+
+impl From<Symbol> for Icon {
+    fn from(s: Symbol) -> Self {
+        Self::Drawn(s)
     }
 }
 
@@ -176,7 +244,6 @@ pub enum Font {
     Section,
     Headline,
     Icon,
-    IconLarge,
     IconCaption,
     IconHuge,
 }
@@ -246,7 +313,6 @@ impl Fonts {
                 (Font::Section, label(strong, 15.5, small)?),
                 (Font::Headline, label(strong, 30.0, small)?),
                 (Font::Icon, make(icons, normal, 16.0)?),
-                (Font::IconLarge, make(icons, normal, 18.0)?),
                 (Font::IconCaption, make(icons, normal, 10.0)?),
                 (Font::IconHuge, make(icons, normal, 44.0)?),
             ];
@@ -272,7 +338,7 @@ pub struct Gfx {
     /// Scratch space for text, to avoid an allocation per label.
     text: RefCell<Vec<u16>>,
     /// Those used so far, in white or black.
-    symbols: RefCell<HashMap<(Symbol, bool), ID2D1Bitmap1>>,
+    symbols: RefCell<HashMap<(Symbol, [u8; 3]), ID2D1Bitmap1>>,
     size: (u32, u32),
 }
 
@@ -518,7 +584,8 @@ impl Gfx {
     /// A card of frosted glass with a soft shadow: what has been drawn below it
     /// so far, strongly blurred, under `tint`. Must not be used inside `clipped`.
     pub fn frosted(&self, r: Rect, radius: f32, tint: Color) {
-        let blurred = self.blurred(r, 20.0);
+        // The blur looks this far around each pixel.
+        let blurred = self.blurred(r.inset(-3.0 * 20.0), 20.0);
         for i in (1..=6).rev() {
             let d = i as f32 * 2.0;
             let shadow = Rect::new(r.x - d, r.y - d + 4.0, r.w + 2.0 * d, r.h + 2.0 * d);
@@ -553,15 +620,65 @@ impl Gfx {
         }
     }
 
-    /// A brush with the blurred contents of the frame around `r`, in place.
+    /// Frosted glass over `end` of a card, which fades out from the left or the
+    /// right edge like `fade`. `below` is what gets blurred and goes on beyond
+    /// its edges, `a` how much there is of it all. Not to be used in `clipped`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn frosted_end(
+        &self,
+        (card, radius): (Rect, f32),
+        end: Rect,
+        below: Rect,
+        from_left: bool,
+        even: f32,
+        tint: Color,
+        a: f32,
+    ) {
+        if a <= 0.0 {
+            return;
+        }
+        let Ok(brush) = self.blurred(below, 14.0) else {
+            return self.fade(end, from_left, even, Color { a: tint.a * a, ..tint });
+        };
+        let (from, to) = if from_left { (end.x, end.right()) } else { (end.right(), end.x) };
+        let line = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 { x: from, y: 0.0 },
+            endPoint: Vector2 { x: to, y: 0.0 },
+        };
+        let Ok(stops) = self.falloff(rgba(0.0, 0.0, 0.0, a), even) else { return };
+        // SAFETY: push and pop are balanced; the masks outlive the layer.
+        unsafe {
+            let shape = self.d2d.CreateRoundedRectangleGeometry(&rounded(card, radius));
+            let mask = self.ctx.CreateLinearGradientBrush(&line, None, &stops);
+            let (Ok(shape), Ok(mask)) = (shape, mask) else { return };
+            let mut params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: rect_f(end),
+                geometricMask: ManuallyDrop::new(shape.cast().ok()),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: ManuallyDrop::new(mask.cast().ok()),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            self.ctx.PushLayer(&params, None::<&ID2D1Layer>);
+            // The gaps between the pictures leave the blur a little translucent.
+            // Twice, it is dense enough to hide the sharp edges below it.
+            self.ctx.FillRectangle(&rect_f(end), &brush);
+            self.ctx.FillRectangle(&rect_f(end), &brush);
+            self.fill(end, 0.0, tint);
+            self.ctx.PopLayer();
+            ManuallyDrop::drop(&mut params.geometricMask);
+            ManuallyDrop::drop(&mut params.opacityBrush);
+        }
+    }
+
+    /// A brush with the blurred contents of the frame in `r`, in place.
     fn blurred(&self, r: Rect, deviation: f32) -> Result<ID2D1ImageBrush> {
         // SAFETY: plain COM calls on live objects.
         unsafe {
             let (mut dpi, mut dpi_y) = (0.0, 0.0);
             self.ctx.GetDpi(&mut dpi, &mut dpi_y);
             let k = dpi / 96.0;
-            // The blur looks this far around each pixel.
-            let r = r.inset(-deviation * 3.0);
             let from = D2D_RECT_U {
                 left: (r.x * k).max(0.0) as u32,
                 top: (r.y * k).max(0.0) as u32,
@@ -657,20 +774,22 @@ impl Gfx {
         self.text(c.encode_utf8(&mut [0; 4]), font, r, Align::Center, color);
     }
 
-    /// In black or white like all text.
+    /// `side` is the height; most are as wide as high. Every colour is kept as a
+    /// picture of its own, so only `a` may change smoothly.
     pub fn symbol(&self, symbol: Symbol, side: f32, r: Rect, c: Color) {
         let Some((w, h, alpha)) = MASKS[symbol as usize] else {
             return self.icon(symbol.in_font(), Font::Icon, r, c);
         };
-        let white = c.r > 0.5;
+        let tint = [c.b, c.g, c.r].map(|v| (v * 255.0).round() as u8);
         let mut made = self.symbols.borrow_mut();
-        let bitmap = made.entry((symbol, white)).or_insert_with(|| {
-            let v = |a: u8| if white { a } else { 0 };
-            let data = alpha.iter().flat_map(|a| [v(*a), v(*a), v(*a), *a]).collect();
+        let bitmap = made.entry((symbol, tint)).or_insert_with(|| {
+            let v = |a: u8, n: usize| (u32::from(a) * u32::from(tint[n]) / 255) as u8;
+            let data = alpha.iter().flat_map(|&a| [v(a, 0), v(a, 1), v(a, 2), a]).collect();
             self.bitmap(&Pixels { w, h, data }, None).expect("room for a tiny picture")
         });
         let (cx, cy) = r.center();
-        let to = rect_f(Rect::new(cx - side / 2.0, cy - side / 2.0, side, side));
+        let wide = side * w as f32 / h as f32;
+        let to = rect_f(Rect::new(cx - wide / 2.0, cy - side / 2.0, wide, side));
         // SAFETY: plain COM call on live objects.
         unsafe {
             if let Ok(bitmap) = bitmap.cast::<ID2D1Bitmap>() {

@@ -19,3 +19,10 @@
 - The button that leads to the gallery has an outline and a larger icon.
 - Settings: the version and a link to Icons8, whose icons are now part of the
   repository under their own licence.
+- New icons for home, more, zoom, sound, "Open with", closing, full screen,
+  playing, scanning text, information, slideshow, printing, search, one folder up
+  and the buttons above the gallery.
+- Gallery: the box for subfolders has three states: off, one level down (with
+  the folders that are left below it) and all the way down.
+- Filmstrip: its ends turn to frosted glass like that of the menus, instead of
+  only getting darker.

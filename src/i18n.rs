@@ -78,8 +78,12 @@ strings! {
     no_such_folder: "There is no such folder", "Такой папки нет";
     downloads: "Downloads", "Загрузки";
     desktop: "Desktop", "Рабочий стол";
-    subfolders: "With subfolders", "С подпапками";
-    subfolders_tip: "Also show what is in the folders inside", "Показать и то, что лежит во вложенных папках";
+    subfolders: "Subfolders", "Подпапки";
+    subfolders_one: "1 level down", "1 уровень ниже";
+    subfolders_all: "All subfolders", "Все подпапки";
+    subfolders_tip: "Add what is in the folders one level down", "Добавить фото из папок на уровень ниже";
+    subfolders_one_tip: "Add what is in all folders further down", "Добавить фото из всех вложенных папок";
+    subfolders_all_tip: "Show only this folder", "Показать только эту папку";
     search: "Search", "Поиск";
     clear_search: "Clear", "Очистить";
     found: "Found", "Найдено";

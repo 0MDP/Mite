@@ -140,7 +140,7 @@ impl App {
                 self.shortened(&whole, room - self.width_of(&o.label, Font::Body))
             };
             MenuItem {
-                icon: Some(o.icon),
+                icon: Some(o.icon.into()),
                 label: o.label,
                 keys,
                 action: Action::Offer(i),
