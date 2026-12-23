@@ -1,0 +1,945 @@
+//! The window: Mica, a title bar of our own, input, and the effects the
+//! application asks for.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{
+    ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+};
+use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
+
+use crate::app::{Action, App, Effect, Timer};
+use crate::field::Edit;
+use crate::gfx::{self, Composition, Fonts, Gfx, Kind};
+use crate::loader::WM_LOADED;
+use crate::settings::{Backdrop, Settings};
+use crate::ui::{self, Id};
+use crate::video::{Player, WM_VIDEO};
+use crate::{shell, trace};
+
+/// How long the window waits for its first picture before it appears without.
+const FIRST_PICTURE: Duration = Duration::from_millis(60);
+/// Height of the strip at the top edge that resizes the window.
+const RESIZE_EDGE: i32 = 5;
+
+/// Posted when the graphics card is ready; `lParam` owns the boxed device. Zero
+/// if there is none.
+const WM_DEVICE: u32 = WM_APP + 2;
+
+/// What outlives a renderer.
+struct Output {
+    composition: Composition,
+    fonts: Rc<Fonts>,
+}
+
+thread_local! {
+    static OUTPUT: RefCell<Option<Output>> = const { RefCell::new(None) };
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// Style and placement to go back to from full screen.
+    static WINDOWED: RefCell<Option<(isize, WINDOWPLACEMENT)>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` on the state, then carries out the effects it asked for.
+/// `None` if the state is in use, which means Windows called us from inside
+/// one of our own calls; such messages get the default treatment.
+fn with<R>(hwnd: HWND, f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    let (result, effects) = APP.with(|cell| {
+        let mut guard = cell.try_borrow_mut().ok()?;
+        let app = guard.as_mut()?;
+        let result = f(app);
+        if std::mem::take(&mut app.dirty) {
+            // SAFETY: only marks the window for repainting.
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+        }
+        Some((result, std::mem::take(&mut app.effects)))
+    })?;
+    for e in effects {
+        run(hwnd, e);
+    }
+    Some(result)
+}
+
+fn run(hwnd: HWND, effect: Effect) {
+    let mut ok = true;
+    // SAFETY: all calls are made on our own live window, from its thread.
+    unsafe {
+        match effect {
+            Effect::Close => {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            Effect::Minimize => {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            Effect::ToggleMaximize => {
+                let how = if IsZoomed(hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE };
+                let _ = ShowWindow(hwnd, how);
+            }
+            Effect::ToggleFullscreen => toggle_fullscreen(hwnd),
+            Effect::Title(t) => {
+                let _ = SetWindowTextW(hwnd, &HSTRING::from(t));
+            }
+            Effect::SetTimer(t, d) => {
+                SetTimer(Some(hwnd), t as usize, d.as_millis() as u32, None);
+            }
+            Effect::StopTimer(t) => {
+                let _ = KillTimer(Some(hwnd), t as usize);
+            }
+            Effect::Capture(true) => {
+                SetCapture(hwnd);
+            }
+            Effect::Capture(false) => {
+                let _ = ReleaseCapture();
+            }
+            Effect::ShowOpenDialog => {
+                let label = with(hwnd, |a| a.s.pictures).unwrap_or_default();
+                if let Some(p) = shell::open_dialog(hwnd, label) {
+                    with(hwnd, |a| a.open(p));
+                }
+            }
+            Effect::Recycle(p) => {
+                if shell::recycle(hwnd, &p) {
+                    with(hwnd, |a| a.on_deleted(&p));
+                }
+                with(hwnd, |a| a.resume_video());
+            }
+            Effect::Edit(p) => ok = shell::edit(hwnd, &p),
+            Effect::Print(p) => ok = shell::print(hwnd, &p),
+            Effect::Share(p) => ok = shell::share(hwnd, &p).is_ok(),
+            Effect::Reveal(p) => ok = shell::reveal(&p),
+            Effect::Properties(p) => ok = shell::properties(hwnd, &p),
+            Effect::Wallpaper(p) => {
+                ok = shell::set_wallpaper(&p);
+                if ok {
+                    with(hwnd, |a| a.notify(a.s.wallpaper_set));
+                }
+            }
+            Effect::ListHandlers(p) => {
+                let list = shell::handlers(&p);
+                with(hwnd, |a| a.show_handlers(list));
+            }
+            Effect::OpenWith(h, p) => ok = shell::open_with(&h, &p),
+            Effect::OpenWithDialog(p) => shell::open_with_dialog(hwnd, &p),
+            Effect::Backdrop(b) => {
+                ok = set_backdrop(hwnd, b);
+                if ok {
+                    with(hwnd, |a| a.set_backdrop(b));
+                    save_settings(hwnd);
+                }
+            }
+            Effect::CopyText(t, message) => {
+                ok = shell::copy_text(hwnd, &t);
+                if ok {
+                    with(hwnd, |a| a.notify(message));
+                }
+            }
+            Effect::Paste => {
+                if let Some(t) = shell::paste_text(hwnd) {
+                    with(hwnd, |a| a.type_text(&t));
+                }
+            }
+            Effect::CopyPicture(p, pixels) => {
+                ok = shell::copy_picture(hwnd, &p, pixels.as_ref());
+                if ok {
+                    with(hwnd, |a| a.notify(a.s.copied));
+                }
+            }
+            Effect::Play(p) => {
+                let device = |a: &mut App| {
+                    let g = a.gfx.as_ref().filter(|g| g.kind == Kind::Hardware);
+                    g.map(|g| g.device.clone())
+                };
+                let device = with(hwnd, device).flatten();
+                // Some videos can be decoded only without the graphics card.
+                let player = Player::new(hwnd, &p, device);
+                with(hwnd, |a| a.on_player(p, player));
+            }
+            Effect::KeepAwake => {
+                SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+            }
+        }
+    }
+    if !ok {
+        with(hwnd, |a| a.notify(a.s.failed));
+    }
+}
+
+unsafe fn toggle_fullscreen(hwnd: HWND) {
+    // SAFETY: called with our own live window.
+    unsafe {
+        let back = WINDOWED.with(|w| w.borrow_mut().take());
+        let on = back.is_none();
+        with(hwnd, |a| {
+            a.fullscreen = on;
+            a.menu = None;
+            a.controls = false;
+        });
+        let flags = SWP_NOOWNERZORDER | SWP_FRAMECHANGED;
+        if let Some((style, place)) = back {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+            let _ = SetWindowPlacement(hwnd, &place);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                flags | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            );
+        } else {
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            let mut place = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            let _ = GetWindowPlacement(hwnd, &mut place);
+            WINDOWED.with(|w| *w.borrow_mut() = Some((style, place)));
+            let frame = (WS_OVERLAPPEDWINDOW | WS_MAXIMIZE).0 as isize;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
+            let r = monitor(hwnd).rcMonitor;
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            let _ = SetWindowPos(hwnd, Some(HWND_TOP), r.left, r.top, w, h, flags);
+        }
+        with(hwnd, |a| {
+            a.maximized = IsZoomed(hwnd).as_bool();
+            a.relayout();
+        });
+    }
+}
+
+fn monitor(hwnd: HWND) -> MONITORINFO {
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: `info` is valid and carries its size.
+    unsafe {
+        let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
+    }
+    info
+}
+
+fn set_dwm<T>(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: T) -> bool {
+    // SAFETY: pointer and size describe `value`.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            attribute,
+            &value as *const T as *const _,
+            size_of::<T>() as u32,
+        )
+        .is_ok()
+    }
+}
+
+fn set_dark_frame(hwnd: HWND, dark: bool) {
+    set_dwm(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, BOOL::from(dark));
+}
+
+/// Asks DWM to paint the backdrop. Mica needs Windows 11 22H2 or later.
+pub fn set_backdrop(hwnd: HWND, b: Backdrop) -> bool {
+    let kind = match b {
+        Backdrop::Plain => DWMSBT_NONE,
+        Backdrop::Mica => DWMSBT_MAINWINDOW,
+        Backdrop::MicaAlt => DWMSBT_TABBEDWINDOW,
+    };
+    // Where DWM does not know the attribute, windows are plain anyway.
+    set_dwm(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, kind) || b == Backdrop::Plain
+}
+
+pub fn create(settings: &Settings, dark: bool) -> Result<HWND> {
+    // SAFETY: the class name and procedure stay valid for the whole process.
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        let class = w!("MiteWindow");
+        // Resource 1 is the application icon, see build.rs.
+        let icon = |side| {
+            LoadImageW(Some(instance), PCWSTR(1 as _), IMAGE_ICON, side, side, LR_SHARED)
+                .map(|h| HICON(h.0))
+                .unwrap_or_default()
+        };
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(procedure),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: icon(GetSystemMetrics(SM_CXICON)),
+            hIconSm: icon(GetSystemMetrics(SM_CXSMICON)),
+            lpszClassName: class,
+            ..Default::default()
+        });
+        let hwnd = CreateWindowExW(
+            // All drawing goes through DirectComposition; a GDI surface would
+            // only hide the backdrop.
+            WS_EX_NOREDIRECTIONBITMAP,
+            class,
+            &HSTRING::from(crate::APP_NAME),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            None,
+            None,
+            Some(instance),
+            None,
+        )?;
+        place(hwnd, settings);
+        set_dark_frame(hwnd, dark);
+        DragAcceptFiles(hwnd, true);
+        Ok(hwnd)
+    }
+}
+
+/// Restores the last size and position, unless that is off screen now.
+fn place(hwnd: HWND, s: &Settings) {
+    // SAFETY: called with our own live window.
+    unsafe {
+        let rect = s.window.map(|[left, top, right, bottom]| RECT { left, top, right, bottom });
+        let visible = rect.filter(|r| {
+            // The title bar has to be reachable.
+            let grip = POINT { x: (r.left + r.right) / 2, y: r.top + 20 };
+            !MonitorFromPoint(grip, MONITOR_DEFAULTTONULL).is_invalid()
+        });
+        let r = visible.unwrap_or_else(|| {
+            let area = monitor(hwnd).rcWork;
+            let k = GetDpiForWindow(hwnd) as f32 / 96.0;
+            let (aw, ah) = (area.right - area.left, area.bottom - area.top);
+            let w = ((1240.0 * k) as i32).min(aw * 9 / 10);
+            let h = ((820.0 * k) as i32).min(ah * 9 / 10);
+            let (left, top) = (area.left + (aw - w) / 2, area.top + (ah - h) / 2);
+            RECT { left, top, right: left + w, bottom: top + h }
+        });
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let _ = SetWindowPos(hwnd, None, r.left, r.top, w, h, flags);
+    }
+}
+
+/// Connects state and window, draws the first frame and shows the window.
+pub fn start(hwnd: HWND, app: App, maximized: bool) -> Result<()> {
+    app.loader.attach(hwnd);
+    APP.with(|a| *a.borrow_mut() = Some(app));
+    let output = Output { composition: Composition::new(hwnd)?, fonts: crate::fonts()? };
+    OUTPUT.with(|o| *o.borrow_mut() = Some(output));
+    use_renderer(hwnd, Kind::Software, &gfx::create_device(Kind::Software)?)?;
+    trace::mark("renderer ready");
+
+    let window = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        // Without a usable graphics card, drawing simply stays in software.
+        let device = gfx::create_device(Kind::Hardware);
+        let device = device.map_or(0, |d| Box::into_raw(Box::new(d)) as isize);
+        // SAFETY: the receiver takes ownership; if the window is gone, so is
+        // the process in a moment.
+        let _ =
+            unsafe { PostMessageW(Some(HWND(window as _)), WM_DEVICE, WPARAM(0), LPARAM(device)) };
+    });
+    measure(hwnd);
+
+    // Appearing with the picture looks better than appearing without it, and
+    // decoding has been running since before the window existed.
+    let begun = Instant::now();
+    while begun.elapsed() < FIRST_PICTURE {
+        with(hwnd, |a| a.on_loaded());
+        let ready = |a: &mut App| {
+            if a.browsing {
+                return a.gallery.loaded;
+            }
+            let poster = a.is_video() && a.current.as_ref().is_some_and(|p| a.thumb(p).is_some());
+            poster || a.picture().is_some() || a.error().is_some()
+        };
+        if with(hwnd, ready) == Some(true) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    render(hwnd);
+    // SAFETY: shows our own window.
+    unsafe {
+        let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
+        let _ = SetForegroundWindow(hwnd);
+    }
+    trace::mark("window shown");
+    Ok(())
+}
+
+pub fn message_loop() {
+    let mut msg = MSG::default();
+    // SAFETY: `msg` is valid; standard message loop.
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Takes over the current client size and DPI.
+fn measure(hwnd: HWND) {
+    let mut r = RECT::default();
+    // SAFETY: `r` is valid; the window is ours.
+    let (dpi, zoomed) = unsafe {
+        let _ = GetClientRect(hwnd, &mut r);
+        (GetDpiForWindow(hwnd), IsZoomed(hwnd).as_bool())
+    };
+    with(hwnd, |a| {
+        a.size = (r.right.max(1) as u32, r.bottom.max(1) as u32);
+        a.scale = dpi as f32 / 96.0;
+        a.maximized = zoomed;
+        a.relayout();
+    });
+}
+
+fn render(hwnd: HWND) {
+    if draw(hwnd).is_err() {
+        recover(hwnd);
+    }
+}
+
+/// Draws one frame. An error means the graphics device is lost.
+fn draw(hwnd: HWND) -> Result<()> {
+    let drawn = with(hwnd, |a| {
+        let moving = a.step();
+        // Taken out so that painting can borrow the rest.
+        let Some(mut g) = a.gfx.take() else { return Ok(()) };
+        let drawn = g.begin(a.size, a.scale * 96.0).and_then(|()| {
+            a.paint(&g);
+            g.end(moving)
+        });
+        a.gfx = Some(g);
+        a.dirty = moving;
+        if a.picture().is_some() {
+            trace::first_picture();
+        }
+        drawn
+    });
+    drawn.unwrap_or(Ok(()))
+}
+
+/// Draws a complete frame with a new renderer and only then puts it on
+/// screen, so that the change cannot be seen.
+fn use_renderer(hwnd: HWND, kind: Kind, device: &ID3D11Device) -> Result<()> {
+    let fonts = OUTPUT.with(|o| o.borrow().as_ref().map(|o| o.fonts.clone()));
+    let Some(fonts) = fonts else { return Ok(()) };
+    let g = Gfx::new(kind, device, fonts)?;
+    with(hwnd, |a| a.set_renderer(g));
+    measure(hwnd);
+    draw(hwnd)?;
+    let shown = with(hwnd, |a| {
+        OUTPUT.with(|o| match (o.borrow().as_ref(), &a.gfx) {
+            (Some(o), Some(g)) => o.composition.show(g),
+            _ => Ok(()),
+        })
+    });
+    shown.unwrap_or(Ok(()))
+}
+
+/// The graphics device disappears when its driver is updated or crashes.
+fn recover(hwnd: HWND) {
+    for kind in [Kind::Hardware, Kind::Software] {
+        std::thread::sleep(Duration::from_millis(100));
+        if gfx::create_device(kind).and_then(|d| use_renderer(hwnd, kind, &d)).is_ok() {
+            return;
+        }
+    }
+    crate::fatal(&windows::core::Error::from_hresult(DXGI_ERROR_DEVICE_REMOVED));
+}
+
+fn save_settings(hwnd: HWND) {
+    let mut place =
+        WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    // Closed from full screen: remember the window it was before.
+    let known = WINDOWED.with(|w| w.borrow().as_ref().map(|(_, p)| *p));
+    // SAFETY: `place` is valid and carries its size.
+    let known =
+        known.or_else(|| unsafe { GetWindowPlacement(hwnd, &mut place).ok().map(|()| place) });
+    let Some(p) = known else { return };
+    // Workspace coordinates exclude a taskbar at the top or left.
+    let m = monitor(hwnd);
+    let (dx, dy) = (m.rcWork.left - m.rcMonitor.left, m.rcWork.top - m.rcMonitor.top);
+    let r = p.rcNormalPosition;
+    let maximized = p.showCmd == SW_SHOWMAXIMIZED.0 as u32
+        || (p.showCmd == SW_SHOWMINIMIZED.0 as u32 && p.flags.contains(WPF_RESTORETOMAXIMIZED));
+    if let Some(settings) = with(hwnd, |a| a.settings()) {
+        let window = Some([r.left + dx, r.top + dy, r.right + dx, r.bottom + dy]);
+        Settings { window, maximized, ..settings }.save();
+    }
+}
+
+fn point(l: LPARAM) -> POINT {
+    POINT { x: l.0 as i16 as i32, y: (l.0 >> 16) as i16 as i32 }
+}
+
+/// Client pixels to layout units.
+fn units(hwnd: HWND, p: POINT) -> (f32, f32) {
+    // SAFETY: plain query on our own window.
+    let k = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
+    (p.x as f32 / k, p.y as f32 / k)
+}
+
+fn screen_units(hwnd: HWND, l: LPARAM) -> (f32, f32) {
+    let mut p = point(l);
+    // SAFETY: `p` is valid; the window is ours.
+    unsafe {
+        let _ = ScreenToClient(hwnd, &mut p);
+    }
+    units(hwnd, p)
+}
+
+fn track_leave(hwnd: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
+    let mut t = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: flags,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    // SAFETY: `t` is valid and carries its size.
+    unsafe {
+        let _ = TrackMouseEvent(&mut t);
+    }
+}
+
+fn caption_button(hit: WPARAM) -> Option<Id> {
+    match hit.0 as u32 {
+        HTMINBUTTON => Some(Id::Minimize),
+        HTMAXBUTTON => Some(Id::Maximize),
+        HTCLOSE => Some(Id::Close),
+        _ => None,
+    }
+}
+
+fn hit_test(hwnd: HWND, l: LPARAM) -> u32 {
+    let (x, y) = screen_units(hwnd, l);
+    with(hwnd, |a| {
+        if a.fullscreen {
+            return HTCLIENT;
+        }
+        if !a.maximized && y < RESIZE_EDGE as f32 {
+            return match x {
+                x if x < 10.0 => HTTOPLEFT,
+                x if x > a.width() - 10.0 => HTTOPRIGHT,
+                _ => HTTOP,
+            };
+        }
+        // On a maximised window the buttons reach the screen edges, where the
+        // pointer lands when it is simply pushed into the corner.
+        let edge = (a.width() - ui::GAP - 1.0, (ui::TITLE_H - ui::CAPTION) / 2.0);
+        let (x, y) = if a.maximized { (x.min(edge.0), y.max(edge.1)) } else { (x, y) };
+        match a.layout.hit(x, y) {
+            // These answers are what makes Windows offer its snap layouts.
+            Some(Id::Minimize) => HTMINBUTTON,
+            Some(Id::Maximize) => HTMAXBUTTON,
+            Some(Id::Close) => HTCLOSE,
+            None if y < ui::TITLE_H && a.menu.is_none() => HTCAPTION,
+            _ => HTCLIENT,
+        }
+    })
+    .unwrap_or(HTCLIENT)
+}
+
+fn key_action(key: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> Option<Action> {
+    Some(match (key, ctrl, shift, alt) {
+        (VK_LEFT | VK_PRIOR | VK_BACK, false, _, false) => Action::Go(-1),
+        (VK_RIGHT | VK_NEXT | VK_SPACE, false, _, false) => Action::Go(1),
+        (VK_HOME, false, _, false) => Action::First,
+        (VK_END, false, _, false) => Action::Last,
+        (VK_DELETE, false, false, false) => Action::Delete,
+        (VK_ESCAPE, ..) => Action::Escape,
+        (VK_F11, ..) | (VK_F, false, _, false) | (VK_RETURN, false, _, false) => Action::Fullscreen,
+        (VK_RETURN, false, _, true) => Action::Properties,
+        (VK_F5, ..) => Action::Slideshow,
+        (VK_OEM_PLUS | VK_ADD, _, _, false) => Action::ZoomStep(1.25),
+        (VK_OEM_MINUS | VK_SUBTRACT, _, _, false) => Action::ZoomStep(1.0 / 1.25),
+        (VK_0 | VK_NUMPAD0, _, _, false) => Action::Fit,
+        (VK_1 | VK_NUMPAD1, _, _, false) => Action::ZoomTo(1.0),
+        (VK_R, _, false, false) => Action::Rotate(1),
+        (VK_R, _, true, false) => Action::Rotate(3),
+        (VK_C, true, false, false) => Action::Copy,
+        (VK_C, true, true, false) => Action::CopyPath,
+        (VK_O, true, _, false) => Action::OpenFile,
+        (VK_F, true, _, false) => Action::Search,
+        (VK_P, true, _, false) => Action::Print,
+        (VK_E, true, _, false) => Action::Reveal,
+        (VK_B, true, _, false) => Action::Wallpaper,
+        (VK_OEM_COMMA, true, _, false) => Action::Settings,
+        (VK_W, true, _, false) => Action::Close,
+        (VK_E, false, _, false) => Action::Edit,
+        (VK_I, false, _, false) => Action::Info,
+        (VK_O, false, _, false) => Action::Ocr,
+        (VK_T, false, _, false) => Action::Filmstrip,
+        (VK_G, false, _, false) => Action::Gallery,
+        _ => return None,
+    })
+}
+
+/// Keys that mean something else in the gallery.
+fn gallery_key(key: VIRTUAL_KEY) -> Option<Action> {
+    Some(match key {
+        VK_UP => Action::Row(-1),
+        VK_DOWN => Action::Row(1),
+        VK_RETURN | VK_SPACE => Action::Open,
+        VK_BACK => Action::Up,
+        _ => return None,
+    })
+}
+
+/// Keys that mean something else for a video.
+fn video_key(key: VIRTUAL_KEY, shift: bool) -> Option<Action> {
+    Some(match key {
+        VK_SPACE => Action::PlayPause,
+        VK_LEFT if shift => Action::Skip(-5.0),
+        VK_RIGHT if shift => Action::Skip(5.0),
+        VK_UP => Action::Louder(0.05),
+        VK_DOWN => Action::Louder(-0.05),
+        VK_M => Action::Mute,
+        _ => return None,
+    })
+}
+
+/// What a key does while something is typed into the search field. `None` if it
+/// means the same as always; otherwise whether Windows is to ignore it.
+fn search_key(a: &mut App, key: VIRTUAL_KEY, ctrl: bool, alt: bool) -> Option<bool> {
+    let edit = match (key, ctrl) {
+        _ if alt => return Some(false),
+        (VK_LEFT, _) => Edit::Left,
+        (VK_RIGHT, _) => Edit::Right,
+        (VK_HOME, _) => Edit::Start,
+        (VK_END, _) => Edit::End,
+        (VK_BACK, word) => Edit::Back { word },
+        (VK_DELETE, _) => Edit::Delete,
+        (VK_A, true) => Edit::SelectAll,
+        (VK_V, true) => {
+            a.effects.push(Effect::Paste);
+            return Some(true);
+        }
+        (VK_ESCAPE, _) => {
+            match a.search.text().is_empty() {
+                true => a.leave_search(false),
+                false => a.act(Action::ClearSearch),
+            }
+            return Some(true);
+        }
+        (VK_RETURN | VK_DOWN | VK_TAB, _) => {
+            a.leave_search(true);
+            return Some(true);
+        }
+        (VK_PRIOR | VK_NEXT, _) | (_, true) => return None,
+        (k, _) if (VK_F1.0..=VK_F24.0).contains(&k.0) => return None,
+        // Arrives as text, in another message.
+        _ => return Some(false),
+    };
+    a.edit_search(edit);
+    Some(true)
+}
+
+fn on_key(hwnd: HWND, key: VIRTUAL_KEY) -> bool {
+    // SAFETY: plain query.
+    let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0.into()) } < 0;
+    let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
+    with(hwnd, |a| {
+        if a.search.active
+            && let Some(used) = search_key(a, key, ctrl, alt)
+        {
+            return used;
+        }
+        let (step, enter) = match key {
+            VK_UP => (-1, false),
+            VK_DOWN | VK_TAB => (1, false),
+            VK_RETURN => (0, true),
+            _ => (0, false),
+        };
+        if (step != 0 || enter) && a.menu_key(step, enter) {
+            return true;
+        }
+        let special = match () {
+            _ if ctrl || alt => None,
+            _ if a.browsing => gallery_key(key),
+            _ if a.is_video() => video_key(key, shift),
+            _ => None,
+        };
+        let action = match special.or_else(|| key_action(key, ctrl, shift, alt)) {
+            // Not a neighbour, but a screen further.
+            Some(Action::Go(_)) if a.browsing && matches!(key, VK_PRIOR | VK_NEXT) => {
+                a.page(if key == VK_NEXT { 1.0 } else { -1.0 });
+                return true;
+            }
+            Some(action) => action,
+            None => return false,
+        };
+        if action != Action::Escape {
+            a.menu = None;
+        }
+        a.act(action);
+        true
+    })
+    .unwrap_or(false)
+}
+
+fn dropped(drop: HDROP) -> Vec<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    // SAFETY: the handle came with WM_DROPFILES and is released here, once.
+    unsafe {
+        let count = DragQueryFileW(drop, u32::MAX, None);
+        let files = (0..count)
+            .map(|i| {
+                let mut buf = vec![0u16; DragQueryFileW(drop, i, None) as usize + 1];
+                let n = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
+                PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]))
+            })
+            .collect();
+        DragFinish(drop);
+        files
+    }
+}
+
+extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match handle(hwnd, msg, w, l) {
+        Some(r) => r,
+        // SAFETY: forwards the message unchanged.
+        None => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+    }
+}
+
+/// `None` leaves the message to Windows.
+fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+    const DONE: Option<LRESULT> = Some(LRESULT(0));
+    match msg {
+        WM_NCCALCSIZE if w.0 != 0 => {
+            // Keep the borders Windows needs for resizing and the shadow, but
+            // give the area of the title bar to the client.
+            // SAFETY: with a non-zero wParam, lParam points to this structure.
+            unsafe {
+                let params = &mut *(l.0 as *mut NCCALCSIZE_PARAMS);
+                let style = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32);
+                if !style.contains(WS_THICKFRAME) {
+                    return DONE; // Full screen: no frame at all.
+                }
+                let top = params.rgrc[0].top;
+                DefWindowProcW(hwnd, msg, w, l);
+                params.rgrc[0].top = top;
+                if IsZoomed(hwnd).as_bool() {
+                    // Maximised windows extend past the screen by their border.
+                    let dpi = GetDpiForWindow(hwnd);
+                    params.rgrc[0].top += GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi)
+                        + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                }
+            }
+            DONE
+        }
+        WM_NCHITTEST => {
+            // SAFETY: asks Windows about the borders it still owns.
+            let border = unsafe { DefWindowProcW(hwnd, msg, w, l) };
+            if border.0 as u32 != HTCLIENT {
+                return Some(border);
+            }
+            Some(LRESULT(hit_test(hwnd, l) as isize))
+        }
+        WM_NCMOUSEMOVE => {
+            track_leave(hwnd, TME_LEAVE | TME_NONCLIENT);
+            with(hwnd, |a| a.on_caption_hover(caption_button(w)));
+            None
+        }
+        WM_NCMOUSELEAVE => {
+            with(hwnd, |a| a.on_caption_hover(None));
+            None
+        }
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
+            with(hwnd, |a| {
+                a.menu = None;
+                a.dirty = true;
+            });
+            let id = caption_button(w)?;
+            with(hwnd, |a| a.pressed = Some(id));
+            DONE
+        }
+        WM_NCLBUTTONUP => {
+            let id = caption_button(w)?;
+            with(hwnd, |a| {
+                if a.pressed.take() == Some(id)
+                    && let Some(action) = a.button_action(id)
+                {
+                    a.act(action);
+                }
+            });
+            DONE
+        }
+        WM_GETMINMAXINFO => {
+            // SAFETY: lParam points to this structure.
+            unsafe {
+                let k = GetDpiForWindow(hwnd) as f32 / 96.0;
+                let info = &mut *(l.0 as *mut MINMAXINFO);
+                info.ptMinTrackSize =
+                    POINT { x: ((ui::MIN_W + 16.0) * k) as i32, y: ((ui::MIN_H + 8.0) * k) as i32 };
+            }
+            DONE
+        }
+        WM_SIZE => {
+            with(hwnd, |a| a.set_minimized(w.0 as u32 == SIZE_MINIMIZED));
+            if w.0 as u32 != SIZE_MINIMIZED {
+                measure(hwnd);
+                // At once: waiting for WM_PAINT would show stretched content.
+                render(hwnd);
+            }
+            DONE
+        }
+        WM_DPICHANGED => {
+            // SAFETY: lParam points to the suggested window rectangle.
+            unsafe {
+                let r = *(l.0 as *const RECT);
+                let (cx, cy) = (r.right - r.left, r.bottom - r.top);
+                let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, cx, cy, flags);
+            }
+            measure(hwnd);
+            DONE
+        }
+        WM_ERASEBKGND => Some(LRESULT(1)),
+        WM_PAINT => {
+            // SAFETY: tells Windows the area is up to date, before drawing it,
+            // so that an animation can ask for the next frame.
+            unsafe {
+                let _ = ValidateRect(Some(hwnd), None);
+            }
+            render(hwnd);
+            DONE
+        }
+        WM_DEVICE => {
+            if l.0 == 0 {
+                with(hwnd, |a| a.allow_video());
+                return DONE;
+            }
+            // SAFETY: boxed by the thread that posted the message.
+            let device = unsafe { Box::from_raw(l.0 as *mut ID3D11Device) };
+            trace::mark("graphics card ready");
+            if use_renderer(hwnd, Kind::Hardware, &device).is_err() {
+                recover(hwnd);
+            }
+            with(hwnd, |a| a.allow_video());
+            trace::mark("graphics card in use");
+            trace::finish();
+            DONE
+        }
+        WM_LOADED => {
+            with(hwnd, |a| a.on_loaded());
+            DONE
+        }
+        WM_VIDEO => {
+            // Drawing asks the player for news.
+            with(hwnd, |a| a.dirty |= a.video.is_some());
+            DONE
+        }
+        WM_TIMER => {
+            let t = Timer::ALL.into_iter().find(|t| *t as usize == w.0)?;
+            with(hwnd, |a| a.on_timer(t));
+            DONE
+        }
+        WM_MOUSEMOVE => {
+            track_leave(hwnd, TME_LEAVE);
+            let (x, y) = units(hwnd, point(l));
+            with(hwnd, |a| a.on_mouse_move(x, y));
+            DONE
+        }
+        WM_MOUSELEAVE => {
+            with(hwnd, |a| a.on_mouse_leave());
+            DONE
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            let (x, y) = units(hwnd, point(l));
+            with(hwnd, |a| match msg {
+                WM_LBUTTONDOWN => a.on_mouse_down(x, y),
+                _ => a.on_double_click(x, y),
+            });
+            DONE
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = units(hwnd, point(l));
+            with(hwnd, |a| a.on_mouse_up(x, y));
+            DONE
+        }
+        WM_CAPTURECHANGED => {
+            with(hwnd, |a| a.on_capture_lost());
+            DONE
+        }
+        WM_XBUTTONUP => {
+            let back = (w.0 >> 16) as u16 == XBUTTON1;
+            with(hwnd, |a| match back {
+                true if a.browsing => a.act(Action::Up),
+                _ => a.act(Action::Go(if back { -1 } else { 1 })),
+            });
+            Some(LRESULT(1))
+        }
+        WM_MOUSEWHEEL => {
+            let (x, y) = screen_units(hwnd, l);
+            let ticks = f32::from((w.0 >> 16) as i16) / WHEEL_DELTA as f32;
+            let shift = w.0 as u32 & MK_SHIFT.0 != 0;
+            let ctrl = w.0 as u32 & MK_CONTROL.0 != 0;
+            with(hwnd, |a| a.on_wheel(x, y, ticks, shift, ctrl));
+            DONE
+        }
+        WM_SETCURSOR if l.0 as u32 & 0xffff == HTCLIENT => {
+            let (hide, text) =
+                with(hwnd, |a| (a.fullscreen && !a.controls, a.hover == Some(Id::Search)))?;
+            // SAFETY: no cursor hides it; the class cursor is the default.
+            (hide || text).then(|| unsafe {
+                SetCursor(if hide { None } else { LoadCursorW(None, IDC_IBEAM).ok() });
+                LRESULT(1)
+            })
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => on_key(hwnd, VIRTUAL_KEY(w.0 as u16)).then_some(LRESULT(0)),
+        WM_CHAR => {
+            let c = char::from_u32(w.0 as u32).filter(|c| !c.is_control());
+            if let Some(c) = c {
+                with(hwnd, |a| a.type_text(c.encode_utf8(&mut [0; 4])));
+            }
+            DONE
+        }
+        // Without this, Alt+Enter beeps after it has been handled.
+        WM_SYSCHAR if w.0 == 13 => DONE,
+        WM_DROPFILES => {
+            let files = dropped(HDROP(w.0 as _));
+            with(hwnd, |a| a.on_drop(files));
+            DONE
+        }
+        WM_ACTIVATE => {
+            if w.0 & 0xffff != 0 {
+                with(hwnd, |a| a.refresh());
+            }
+            None
+        }
+        WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+            if let Some(dark) = with(hwnd, |a| {
+                a.set_theme();
+                a.theme.dark
+            }) {
+                set_dark_frame(hwnd, dark);
+            }
+            None
+        }
+        WM_CLOSE => {
+            save_settings(hwnd);
+            None
+        }
+        WM_DESTROY => {
+            APP.with(|a| a.borrow_mut().take());
+            OUTPUT.with(|o| o.borrow_mut().take());
+            // SAFETY: ends the message loop.
+            unsafe { PostQuitMessage(0) };
+            DONE
+        }
+        _ => None,
+    }
+}

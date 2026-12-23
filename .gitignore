@@ -1,0 +1,4 @@
+/target
+
+# Icons that may be used here but not handed on, see assets/icons/README.md.
+/assets/icons/*.png

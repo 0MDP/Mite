@@ -1,0 +1,521 @@
+//! Everything that involves other parts of Windows: dialogs, clipboard,
+//! Recycle Bin, sharing, other programs, the theme.
+//!
+//! Functions that show UI run a message loop of their own, so they must not
+//! be called while the application state is borrowed.
+
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+use windows::ApplicationModel::DataTransfer::{DataRequestedEventArgs, DataTransferManager};
+use windows::Foundation::TypedEventHandler;
+use windows::Storage::{IStorageItem, StorageFile};
+use windows::Win32::Foundation::{FILETIME, HANDLE, HGLOBAL, HWND, PROPERTYKEY, SIZE, SYSTEMTIME};
+use windows::Win32::Globalization::{
+    DATE_LONGDATE, GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS,
+};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IBindCtx, IDataObject,
+};
+use windows::Win32::System::DataExchange::*;
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
+use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_ANY, RegGetValueW};
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON, SW_SHOWNORMAL};
+use windows::core::{GUID, HSTRING, Interface, PCWSTR, PWSTR, Result, factory, w};
+use windows_collections::IIterable;
+
+use crate::decode::{self, Pixels};
+use crate::folder;
+
+fn hs(p: &Path) -> HSTRING {
+    HSTRING::from(p.as_os_str())
+}
+
+/// Takes ownership of a string the shell allocated.
+fn take(s: PWSTR) -> String {
+    // SAFETY: the caller got `s` from an API that returns CoTaskMem strings.
+    unsafe {
+        let text = s.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(s.0 as _));
+        text
+    }
+}
+
+fn item(path: &Path) -> Result<IShellItem> {
+    // SAFETY: the string outlives the call.
+    unsafe { SHCreateItemFromParsingName(&hs(path), None::<&IBindCtx>) }
+}
+
+/// The picture File Explorer shows, usually straight from its thumbnail cache.
+pub fn thumbnail(path: &Path, side: i32) -> Option<Pixels> {
+    // SAFETY: GDI handles are released on every path; the buffer matches the header.
+    unsafe {
+        let source: IShellItemImageFactory =
+            SHCreateItemFromParsingName(&hs(path), None::<&IBindCtx>).ok()?;
+        let bmp = source
+            .GetImage(SIZE { cx: side, cy: side }, SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT)
+            .ok()?;
+        let mut info = BITMAP::default();
+        let size = size_of::<BITMAP>() as i32;
+        GetObjectW(bmp.into(), size, Some(&mut info as *mut _ as *mut c_void));
+        let (w, h) = (info.bmWidth.max(0), info.bmHeight.max(0));
+        let mut data = vec![0u8; w as usize * h as usize * 4];
+        let mut header = BITMAPINFO { bmiHeader: dib_header(w, -h), ..Default::default() };
+        let dc = CreateCompatibleDC(None);
+        let rows = GetDIBits(
+            dc,
+            bmp,
+            0,
+            h as u32,
+            Some(data.as_mut_ptr() as *mut c_void),
+            &mut header,
+            DIB_RGB_COLORS,
+        );
+        let _ = DeleteDC(dc);
+        let _ = DeleteObject(bmp.into());
+        if rows != h || data.is_empty() {
+            return None;
+        }
+        // Some providers leave the alpha channel empty.
+        if data.iter().skip(3).step_by(4).all(|a| *a == 0) {
+            data.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
+        }
+        Some(Pixels { w: w as u32, h: h as u32, data })
+    }
+}
+
+/// Length of a video in seconds.
+pub fn duration(path: &Path) -> Option<f64> {
+    const MEDIA_DURATION: PROPERTYKEY =
+        PROPERTYKEY { fmtid: GUID::from_u128(0x64440490_4c8b_11d1_8b70_080036b11a03), pid: 3 };
+    // SAFETY: plain COM calls on live objects.
+    let ticks = unsafe { item(path).ok()?.cast::<IShellItem2>().ok()?.GetUInt64(&MEDIA_DURATION) };
+    ticks.ok().map(|t| t as f64 / 1e7)
+}
+
+fn dib_header(w: i32, h: i32) -> BITMAPINFOHEADER {
+    BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w,
+        biHeight: h,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        ..Default::default()
+    }
+}
+
+pub fn open_dialog(owner: HWND, label: &str) -> Option<PathBuf> {
+    let (label, pattern) = (HSTRING::from(label), HSTRING::from(folder::dialog_pattern()));
+    // SAFETY: the strings outlive the dialog.
+    unsafe {
+        let d: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        d.SetFileTypes(&[COMDLG_FILTERSPEC {
+            pszName: PCWSTR(label.as_ptr()),
+            pszSpec: PCWSTR(pattern.as_ptr()),
+        }])
+        .ok()?;
+        d.Show(Some(owner)).ok()?;
+        Some(PathBuf::from(take(d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?)))
+    }
+}
+
+/// Moves a file to the Recycle Bin. Windows itself warns when the file is on
+/// a drive without one. Returns whether the file is gone.
+pub fn recycle(owner: HWND, path: &Path) -> bool {
+    let run = || -> Result<bool> {
+        // SAFETY: plain COM calls on live objects.
+        unsafe {
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+            op.SetOwnerWindow(owner)?;
+            op.SetOperationFlags(
+                FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE,
+            )?;
+            op.DeleteItem(&item(path)?, None::<&IFileOperationProgressSink>)?;
+            op.PerformOperations()?;
+            Ok(!op.GetAnyOperationsAborted()?.as_bool())
+        }
+    };
+    run().unwrap_or(false) && !path.exists()
+}
+
+fn execute(owner: HWND, verb: PCWSTR, file: &HSTRING, args: &HSTRING) -> bool {
+    // SAFETY: the strings outlive the call.
+    let r = unsafe { ShellExecuteW(Some(owner), verb, file, args, PCWSTR::null(), SW_SHOWNORMAL) };
+    // Documented contract: values above 32 mean success.
+    r.0 as usize > 32
+}
+
+pub fn edit(owner: HWND, path: &Path) -> bool {
+    let paint = HSTRING::from("mspaint.exe");
+    let quoted = HSTRING::from(format!("\"{}\"", path.display()));
+    if folder::is_video(path) {
+        // Paint is no help here; its usual program may be.
+        return execute(owner, w!("edit"), &hs(path), &HSTRING::new())
+            || execute(owner, w!("open"), &hs(path), &HSTRING::new());
+    }
+    execute(owner, w!("edit"), &hs(path), &HSTRING::new())
+        || execute(owner, w!("open"), &paint, &quoted)
+}
+
+pub fn print(owner: HWND, path: &Path) -> bool {
+    execute(owner, w!("print"), &hs(path), &HSTRING::new())
+}
+
+pub fn properties(owner: HWND, path: &Path) -> bool {
+    // SAFETY: the string outlives the call.
+    unsafe { SHObjectProperties(Some(owner), SHOP_FILEPATH, &hs(path), PCWSTR::null()) }.as_bool()
+}
+
+pub fn reveal(path: &Path) -> bool {
+    // SAFETY: the item list is freed after use.
+    unsafe {
+        let mut pidl = std::ptr::null_mut();
+        if SHParseDisplayName(&hs(path), None::<&IBindCtx>, &mut pidl, 0, None).is_err() {
+            return false;
+        }
+        let ok = SHOpenFolderAndSelectItems(pidl, None, 0).is_ok();
+        ILFree(Some(pidl));
+        ok
+    }
+}
+
+pub fn set_wallpaper(path: &Path) -> bool {
+    // SAFETY: plain COM calls; the strings outlive them.
+    unsafe {
+        CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL)
+            .and_then(|d| d.SetWallpaper(PCWSTR::null(), &hs(path)))
+            .is_ok()
+    }
+}
+
+/// Where people keep pictures and videos.
+pub fn picture_roots() -> Vec<PathBuf> {
+    let folders = [FOLDERID_Pictures, FOLDERID_Videos, FOLDERID_Downloads, FOLDERID_Desktop];
+    // SAFETY: the returned strings are freed by `take`.
+    let path = |id| unsafe { SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None).ok().map(take) };
+    folders.into_iter().filter_map(path).map(PathBuf::from).collect()
+}
+
+/// A program that can open a file.
+pub struct Handler {
+    pub name: String,
+    pub icon: Option<Pixels>,
+    pub open: IAssocHandler,
+}
+
+/// Programs registered for this kind of file.
+pub fn handlers(path: &Path) -> Vec<Handler> {
+    let mut out: Vec<Handler> = Vec::new();
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else { return out };
+    // SAFETY: plain COM calls on live objects.
+    unsafe {
+        let ext = HSTRING::from(format!(".{ext}"));
+        let Ok(list) = SHAssocEnumHandlers(&ext, ASSOC_FILTER_RECOMMENDED) else { return out };
+        loop {
+            let mut next = [None];
+            if list.Next(&mut next, None).is_err() {
+                break;
+            }
+            let [Some(h)] = next else { break };
+            if let Ok(name) = h.GetUIName().map(take)
+                && !out.iter().any(|o| o.name == name)
+            {
+                out.push(Handler { name, icon: handler_icon(&h), open: h });
+            }
+        }
+    }
+    out
+}
+
+fn handler_icon(h: &IAssocHandler) -> Option<Pixels> {
+    const SIDE: u32 = 48;
+    let wic = decode::factory().ok()?;
+    let (mut path, mut index) = (PWSTR::null(), 0);
+    // SAFETY: the pointers are valid; the icon is destroyed after it was copied.
+    unsafe {
+        h.GetIconLocation(&mut path, &mut index).ok()?;
+        let place = take(path);
+        // Store apps name a picture among their resources, others an icon in a file.
+        if place.starts_with('@') {
+            let mut buf = [0u16; 1024];
+            SHLoadIndirectString(&HSTRING::from(place), &mut buf, None).ok()?;
+            let file = PCWSTR(buf.as_ptr()).to_string().ok()?;
+            let picture = decode::decode(&wic, Path::new(&file), Some((SIDE, SIDE))).ok()?;
+            return Some(picture.pixels.trimmed());
+        }
+        let mut icon = HICON::default();
+        SHDefExtractIconW(&HSTRING::from(place), index, 0, Some(&mut icon), None, SIDE)
+            .ok()
+            .ok()?;
+        let pixels = decode::from_icon(&wic, icon).ok();
+        let _ = DestroyIcon(icon);
+        pixels
+    }
+}
+
+pub fn open_with(handler: &IAssocHandler, path: &Path) -> bool {
+    // SAFETY: plain COM calls on live objects.
+    unsafe {
+        item(path)
+            .and_then(|i| i.BindToHandler::<_, IDataObject>(None::<&IBindCtx>, &BHID_DataObject))
+            .and_then(|data| handler.Invoke(&data))
+            .is_ok()
+    }
+}
+
+pub fn open_with_dialog(owner: HWND, path: &Path) {
+    let file = hs(path);
+    let info = OPENASINFO {
+        pcszFile: PCWSTR(file.as_ptr()),
+        pcszClass: PCWSTR::null(),
+        oaifInFlags: OAIF_EXEC | OAIF_HIDE_REGISTRATION,
+    };
+    // SAFETY: `file` outlives the dialog. Cancelling it is reported as an error.
+    let _ = unsafe { SHOpenWithDialog(Some(owner), &info) };
+}
+
+/// Opens the Windows share sheet.
+pub fn share(owner: HWND, path: &Path) -> Result<()> {
+    let interop = factory::<DataTransferManager, IDataTransferManagerInterop>()?;
+    // SAFETY: `owner` is our live top-level window.
+    let manager: DataTransferManager = unsafe { interop.GetForWindow(owner)? };
+    let path = path.to_owned();
+    let token = Arc::new(Mutex::new(None::<i64>));
+    let own = token.clone();
+    let handler = TypedEventHandler::<DataTransferManager, DataRequestedEventArgs>::new(
+        move |sender, args| {
+            // One request per click: otherwise the next one would share this file too.
+            if let (Some(m), Some(id)) = (sender.as_ref(), own.lock().unwrap().take()) {
+                m.RemoveDataRequested(id)?;
+            }
+            let Some(args) = args.as_ref() else { return Ok(()) };
+            let data = args.Request()?.Data()?;
+            data.Properties()?.SetTitle(&HSTRING::from(path.file_name().unwrap_or_default()))?;
+            let file: IStorageItem =
+                StorageFile::GetFileFromPathAsync(&hs(&path))?.join()?.cast()?;
+            let items = IIterable::<IStorageItem>::from_marshaled(vec![Some(file)])?;
+            data.SetStorageItemsReadOnly(&items)
+        },
+    );
+    *token.lock().unwrap() = Some(manager.DataRequested(&handler)?);
+    // SAFETY: as above.
+    unsafe { interop.ShowShareUIForWindow(owner) }
+}
+
+/// Holds the clipboard open; closes it on every way out.
+struct Clipboard;
+
+impl Clipboard {
+    fn open(owner: HWND) -> Result<Self> {
+        // SAFETY: closed again by Drop.
+        unsafe {
+            OpenClipboard(Some(owner))?;
+            let c = Self;
+            EmptyClipboard()?;
+            Ok(c)
+        }
+    }
+
+    fn put(&self, format: u32, parts: &[&[u8]]) -> Result<()> {
+        // SAFETY: the block is large enough for all parts and belongs to the
+        // clipboard once SetClipboardData succeeds.
+        unsafe {
+            let mem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, parts.iter().map(|p| p.len()).sum())?;
+            let mut to = GlobalLock(mem) as *mut u8;
+            if to.is_null() {
+                return Err(windows::core::Error::from_thread());
+            }
+            for p in parts {
+                std::ptr::copy_nonoverlapping(p.as_ptr(), to, p.len());
+                to = to.add(p.len());
+            }
+            let _ = GlobalUnlock(mem);
+            SetClipboardData(format, Some(HANDLE(mem.0))).map(|_| ())
+        }
+    }
+}
+
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        // SAFETY: opened in `open`.
+        let _ = unsafe { CloseClipboard() };
+    }
+}
+
+fn utf16_bytes(s: impl Iterator<Item = u16>) -> Vec<u8> {
+    s.flat_map(u16::to_le_bytes).collect()
+}
+
+/// The text on the clipboard.
+pub fn paste_text(owner: HWND) -> Option<String> {
+    // SAFETY: the clipboard is open while its block is read, which is a
+    // null-terminated string no longer than the block.
+    unsafe {
+        OpenClipboard(Some(owner)).ok()?;
+        let _close = Clipboard;
+        let mem = HGLOBAL(GetClipboardData(CF_UNICODETEXT.0.into()).ok()?.0);
+        let from = GlobalLock(mem) as *const u16;
+        if from.is_null() {
+            return None;
+        }
+        let all = std::slice::from_raw_parts(from, GlobalSize(mem) / 2);
+        let text = all.split(|c| *c == 0).next().map(String::from_utf16_lossy);
+        let _ = GlobalUnlock(mem);
+        text
+    }
+}
+
+pub fn copy_text(owner: HWND, text: &str) -> bool {
+    let bytes = utf16_bytes(text.encode_utf16().chain([0]));
+    Clipboard::open(owner).and_then(|c| c.put(CF_UNICODETEXT.0.into(), &[&bytes])).is_ok()
+}
+
+/// Offers the file (for folders and chats) and its pixels (for editors), which
+/// a video does not have.
+pub fn copy_picture(owner: HWND, path: &Path, picture: Option<&Pixels>) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let run = || -> Result<()> {
+        let c = Clipboard::open(owner)?;
+        // DROPFILES: offset of the list, point (2), non-client flag, wide characters.
+        let drop: Vec<u8> = [20u32, 0, 0, 0, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let list = utf16_bytes(path.as_os_str().encode_wide().chain([0, 0]));
+        c.put(CF_HDROP.0.into(), &[&drop, &list])?;
+
+        let Some(picture) = picture else { return Ok(()) };
+        let header = dib_header(picture.w as i32, picture.h as i32);
+        let len = size_of::<BITMAPINFOHEADER>();
+        // SAFETY: BITMAPINFOHEADER is plain data without padding.
+        let header = unsafe { std::slice::from_raw_parts(&header as *const _ as *const u8, len) };
+        c.put(CF_DIB.0.into(), &[header, &bottom_up_on_white(picture)])
+    };
+    run().is_ok()
+}
+
+/// Device-independent bitmaps start with the last row and have no transparency.
+fn bottom_up_on_white(p: &Pixels) -> Vec<u8> {
+    let mut out = Vec::with_capacity(p.data.len());
+    for row in p.data.chunks_exact((p.w as usize * 4).max(1)).rev() {
+        for c in row.as_chunks::<4>().0 {
+            let white = 255 - c[3];
+            out.extend([
+                c[0].saturating_add(white),
+                c[1].saturating_add(white),
+                c[2].saturating_add(white),
+                0,
+            ]);
+        }
+    }
+    out
+}
+
+fn reg_read(key: PCWSTR, name: PCWSTR, buf: &mut [u8]) -> Option<usize> {
+    let mut len = buf.len() as u32;
+    let data = Some(buf.as_mut_ptr() as *mut c_void);
+    // SAFETY: `len` holds the size of `buf`.
+    let r = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_ANY, None, data, Some(&mut len))
+    };
+    r.is_ok().then_some(len as usize)
+}
+
+pub fn dark_mode() -> bool {
+    let mut v = [0u8; 4];
+    let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    reg_read(key, w!("AppsUseLightTheme"), &mut v).is_some() && v == [0; 4]
+}
+
+/// The user's accent colour in the shade Windows uses on this theme.
+pub fn accent(dark: bool) -> [f32; 3] {
+    // Eight RGBA entries: three lighter shades, the colour, three darker ones, another.
+    let mut v = [0u8; 32];
+    let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent");
+    if reg_read(key, w!("AccentPalette"), &mut v) != Some(32) {
+        return if dark { [0.38, 0.80, 1.0] } else { [0.0, 0.40, 0.75] };
+    }
+    let at = if dark { 4 } else { 16 };
+    [v[at], v[at + 1], v[at + 2]].map(|c| f32::from(c) / 255.0)
+}
+
+pub fn format_size(bytes: u64) -> String {
+    let mut buf = [0u16; 64];
+    // SAFETY: the buffer's length is passed along.
+    unsafe { StrFormatByteSizeW(bytes as i64, &mut buf).to_string().unwrap_or_default() }
+}
+
+/// Date and time in the user's own regional format.
+pub fn format_date([y, m, d, h, min]: [u16; 5]) -> (String, String) {
+    let t =
+        SYSTEMTIME { wYear: y, wMonth: m, wDay: d, wHour: h, wMinute: min, ..Default::default() };
+    let text = |buf: &[u16], n: i32| String::from_utf16_lossy(&buf[..(n - 1).max(0) as usize]);
+    let (mut a, mut b) = ([0u16; 96], [0u16; 48]);
+    let null = PCWSTR::null();
+    // SAFETY: the buffers' lengths are passed along; a null locale means the user's.
+    unsafe {
+        let n = GetDateFormatEx(null, DATE_LONGDATE, Some(&t), null, Some(&mut a), null);
+        let k = GetTimeFormatEx(null, TIME_NOSECONDS, Some(&t), null, Some(&mut b));
+        (text(&a, n), text(&b, k))
+    }
+}
+
+/// "December 2026", in the user's language.
+pub fn format_month([y, m]: [u16; 2]) -> String {
+    let t = SYSTEMTIME { wYear: y, wMonth: m.max(1), wDay: 1, ..Default::default() };
+    let mut buf = [0u16; 64];
+    let null = PCWSTR::null();
+    // SAFETY: the buffer's length is passed along; a null locale means the user's.
+    let n = unsafe {
+        GetDateFormatEx(null, Default::default(), Some(&t), w!("MMMM yyyy"), Some(&mut buf), null)
+    };
+    let text = String::from_utf16_lossy(&buf[..(n - 1).max(0) as usize]);
+    let mut c = text.chars();
+    c.next().map(|first| first.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+pub fn local_time(t: SystemTime) -> Option<[u16; 5]> {
+    const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
+    let since = t.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    let ticks = UNIX_EPOCH_AS_FILETIME + (since.as_nanos() / 100) as u64;
+    let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    // SAFETY: all pointers are valid for the calls.
+    unsafe {
+        FileTimeToSystemTime(&ft, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+    }
+    Some([local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn programs_have_icons() {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        // SAFETY: first COM call of this thread.
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        for h in handlers(Path::new("x.png")) {
+            let size = h.icon.as_ref().map(|p| (p.w, p.h));
+            println!("{}: {size:?}", h.name);
+            assert!(h.icon.is_none_or(|p| p.data.iter().any(|b| *b != 0)));
+        }
+    }
+
+    #[test]
+    fn clipboard_bitmap_is_flipped_and_opaque() {
+        // A transparent pixel above a half-transparent (premultiplied) black one.
+        let p = Pixels { w: 1, h: 2, data: vec![0, 0, 0, 0, 0, 0, 0, 128] };
+        assert_eq!(bottom_up_on_white(&p), [127, 127, 127, 0, 255, 255, 255, 0]);
+    }
+}

@@ -1,0 +1,283 @@
+//! Plays videos with the media engine of Windows. It decodes on the graphics
+//! card and plays the sound; the pictures are fetched one by one and drawn
+//! like any other picture, so zooming and turning work as usual.
+//!
+//! Media Foundation is loaded when the first video is opened: it would slow
+//! down every start, and some editions of Windows come without it.
+
+use std::ffi::c_void;
+use std::path::Path;
+
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::core::{BSTR, HRESULT, HSTRING, Interface, PCSTR, PCWSTR, Result, implement, s, w};
+
+use crate::gfx::{Gfx, Texture};
+
+/// Posted when something about the video has changed.
+pub const WM_VIDEO: u32 = WM_APP + 3;
+
+/// The functions needed from `mfplat.dll`.
+struct Platform {
+    attributes: CreateAttributes,
+    manager: CreateManager,
+    file: CreateFile,
+}
+
+type Address = unsafe extern "system" fn() -> isize;
+type Startup = unsafe extern "system" fn(u32, u32) -> HRESULT;
+type CreateAttributes = unsafe extern "system" fn(*mut *mut c_void, u32) -> HRESULT;
+type CreateManager = unsafe extern "system" fn(*mut u32, *mut *mut c_void) -> HRESULT;
+type CreateFile = unsafe extern "system" fn(i32, i32, i32, PCWSTR, *mut *mut c_void) -> HRESULT;
+
+fn platform() -> Result<Platform> {
+    // SAFETY: the signatures are those of the Windows SDK. The library stays
+    // loaded, and starting it again only counts.
+    unsafe {
+        let dll = LoadLibraryW(w!("mfplat.dll"))?;
+        let get =
+            |name: PCSTR| GetProcAddress(dll, name).ok_or_else(windows::core::Error::from_thread);
+        let startup: Startup = std::mem::transmute::<Address, Startup>(get(s!("MFStartup"))?);
+        startup(MF_VERSION, MFSTARTUP_LITE).ok()?;
+        Ok(Platform {
+            attributes: std::mem::transmute::<Address, CreateAttributes>(get(s!(
+                "MFCreateAttributes"
+            ))?),
+            manager: std::mem::transmute::<Address, CreateManager>(get(s!(
+                "MFCreateDXGIDeviceManager"
+            ))?),
+            file: std::mem::transmute::<Address, CreateFile>(get(s!("MFCreateFile"))?),
+        })
+    }
+}
+
+/// Calls a function that returns a new object through a pointer.
+///
+/// # Safety
+/// `make` must return an object of type `T` if it succeeds.
+unsafe fn created<T: Interface>(make: impl FnOnce(*mut *mut c_void) -> HRESULT) -> Result<T> {
+    let mut out = std::ptr::null_mut();
+    make(&mut out).ok()?;
+    // SAFETY: promised by the caller.
+    Ok(unsafe { T::from_raw(out) })
+}
+
+#[implement(IMFMediaEngineNotify)]
+struct Events(isize);
+
+impl IMFMediaEngineNotify_Impl for Events_Impl {
+    fn EventNotify(&self, _: u32, _: usize, _: u32) -> Result<()> {
+        // SAFETY: posting to a window that is gone fails harmlessly.
+        let _ = unsafe { PostMessageW(Some(HWND(self.0 as _)), WM_VIDEO, WPARAM(0), LPARAM(0)) };
+        Ok(())
+    }
+}
+
+/// Where frames go.
+enum Screen {
+    None,
+    /// A texture Direct2D draws from.
+    Card(ID3D11Texture2D),
+    /// Without a graphics card: main memory, and the bitmap it is copied to.
+    Memory(IWICBitmap, ID2D1Bitmap1),
+}
+
+pub struct Player {
+    engine: IMFMediaEngine,
+    device: Option<ID3D11Device>,
+    screen: Screen,
+    size: (u32, u32),
+    last: i64,
+    /// Where to go once the engine has finished going somewhere else.
+    wanted: Option<f64>,
+}
+
+impl Player {
+    /// Opens a file and starts playing. `device` is the graphics card the
+    /// frames will be drawn with.
+    pub fn new(hwnd: HWND, path: &Path, device: Option<ID3D11Device>) -> Result<Self> {
+        let mf = platform()?;
+        // SAFETY: plain COM calls on live objects; `created` gets the
+        // interfaces the functions are documented to return.
+        unsafe {
+            let attributes: IMFAttributes = created(|p| (mf.attributes)(p, 3))?;
+            let events: IMFMediaEngineNotify = Events(hwnd.0 as isize).into();
+            attributes.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &events)?;
+            let format = DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32;
+            attributes.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, format)?;
+            if let Some(device) = &device {
+                let mut token = 0;
+                let manager: IMFDXGIDeviceManager = created(|p| (mf.manager)(&mut token, p))?;
+                manager.ResetDevice(device, token)?;
+                attributes.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &manager)?;
+            }
+            let factory: IMFMediaEngineClassFactory =
+                CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
+            let engine = factory.CreateInstance(0, &attributes)?;
+            let player =
+                Self { engine, device, screen: Screen::None, size: (0, 0), last: -1, wanted: None };
+            // Opened as a stream: in a URL, some characters of file names
+            // would mean something else.
+            let name = HSTRING::from(path.as_os_str());
+            let read = MF_ACCESSMODE_READ.0;
+            let exists = MF_OPENMODE_FAIL_IF_NOT_EXIST.0;
+            let stream: IMFByteStream =
+                created(|p| (mf.file)(read, exists, 0, PCWSTR(name.as_ptr()), p))?;
+            player.engine.SetAutoPlay(true)?;
+            let engine: IMFMediaEngineEx = player.engine.cast()?;
+            engine.SetSourceFromByteStream(&stream, &BSTR::from(name.to_string_lossy()))?;
+            Ok(player)
+        }
+    }
+
+    /// Fetches the next frame if there is one. Returns a texture whenever a new
+    /// one has been made; later frames appear in it by themselves.
+    pub fn update(&mut self, g: &Gfx) -> Result<Option<(Texture, (u32, u32))>> {
+        const HAS_FRAME: u16 = 2;
+        // SAFETY: plain COM calls on live objects.
+        unsafe {
+            if let Some(t) = self.wanted.filter(|_| !self.engine.IsSeeking().as_bool()) {
+                self.wanted = None;
+                self.engine.SetCurrentTime(t)?;
+            }
+            if self.engine.GetReadyState() < HAS_FRAME || !self.engine.HasVideo().as_bool() {
+                return Ok(None);
+            }
+            let (mut w, mut h) = (0, 0);
+            self.engine.GetNativeVideoSize(Some(&mut w), Some(&mut h))?;
+            if w == 0 || h == 0 {
+                return Ok(None);
+            }
+            let made = if self.size != (w, h) { Some(self.make_screen(g, w, h)?) } else { None };
+            // Reports the time of the frame that is due, also if it is no new one.
+            let time = self.engine.OnVideoStreamTick().unwrap_or(self.last);
+            if made.is_none() && time == self.last {
+                return Ok(None);
+            }
+            self.last = time;
+            let all = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
+            match &self.screen {
+                Screen::None => {}
+                Screen::Card(t) => self.engine.TransferVideoFrame(t, None, &all, None)?,
+                Screen::Memory(from, to) => {
+                    self.engine.TransferVideoFrame(from, None, &all, None)?;
+                    let lock = from.Lock(std::ptr::null(), WICBitmapLockRead.0 as u32)?;
+                    let (mut len, mut data) = (0, std::ptr::null_mut());
+                    lock.GetDataPointer(&mut len, &mut data)?;
+                    to.CopyFromMemory(None, data as *const c_void, lock.GetStride()?)?;
+                }
+            }
+            Ok(made.map(|t| (t, (w, h))))
+        }
+    }
+
+    fn make_screen(&mut self, g: &Gfx, w: u32, h: u32) -> Result<Texture> {
+        // SAFETY: plain COM calls on live objects.
+        unsafe {
+            let texture = if let Some(device) = &self.device {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                    ..Default::default()
+                };
+                let mut made = None;
+                device.CreateTexture2D(&desc, None, Some(&mut made))?;
+                let made: ID3D11Texture2D = made.ok_or_else(windows::core::Error::from_thread)?;
+                let texture = g.wrap(&made.cast()?)?;
+                self.screen = Screen::Card(made);
+                texture
+            } else {
+                let from = crate::decode::factory()?.CreateBitmap(
+                    w,
+                    h,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapCacheOnDemand,
+                )?;
+                let texture = g.blank(w, h)?;
+                self.screen = Screen::Memory(from, texture.bitmap.clone());
+                texture
+            };
+            self.size = (w, h);
+            Ok(texture)
+        }
+    }
+
+    pub fn failed(&self) -> bool {
+        // SAFETY: plain COM call on a live object. No error is a null pointer.
+        unsafe { self.engine.GetError().is_ok() }
+    }
+
+    fn is_paused(&self) -> bool {
+        // SAFETY: plain COM call on a live object.
+        unsafe { self.engine.IsPaused().as_bool() }
+    }
+
+    pub fn is_playing(&self) -> bool {
+        !self.is_paused() && !self.is_ended()
+    }
+
+    fn is_ended(&self) -> bool {
+        // SAFETY: as above.
+        unsafe { self.engine.IsEnded().as_bool() }
+    }
+
+    pub fn is_seeking(&self) -> bool {
+        // SAFETY: as above.
+        self.wanted.is_some() || unsafe { self.engine.IsSeeking().as_bool() }
+    }
+
+    /// Seconds since the beginning.
+    pub fn time(&self) -> f64 {
+        // SAFETY: as above.
+        self.wanted.unwrap_or_else(|| unsafe { self.engine.GetCurrentTime() })
+    }
+
+    /// Length in seconds, 0 while unknown.
+    pub fn duration(&self) -> f64 {
+        // SAFETY: as above.
+        let d = unsafe { self.engine.GetDuration() };
+        if d.is_finite() { d.max(0.0) } else { 0.0 }
+    }
+
+    /// Plays or pauses; starts over at the end.
+    pub fn play(&mut self, on: bool) {
+        if on && self.is_ended() {
+            self.wanted = Some(0.0);
+        }
+        // SAFETY: as above.
+        let _ = unsafe { if on { self.engine.Play() } else { self.engine.Pause() } };
+    }
+
+    pub fn seek(&mut self, time: f64) {
+        self.wanted = Some(time.clamp(0.0, self.duration()));
+    }
+
+    pub fn set_volume(&self, volume: f32, muted: bool) {
+        // SAFETY: as above.
+        unsafe {
+            // Ears hear ratios: half the way should sound half as loud.
+            let _ = self.engine.SetVolume(f64::from(volume * volume));
+            let _ = self.engine.SetMuted(muted);
+        }
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        // SAFETY: the engine is not used after this.
+        let _ = unsafe { self.engine.Shutdown() };
+    }
+}

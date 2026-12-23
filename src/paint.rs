@@ -1,0 +1,1269 @@
+//! Draws the application state. Reads everything, changes nothing.
+
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, ID2D1Bitmap, ID2D1Bitmap1,
+};
+use windows::core::Interface;
+use windows_numerics::Matrix3x2;
+
+use crate::app::{Action, App, Menu, Panel, TextScan};
+use crate::catalog::{Heading, Place};
+use crate::folder;
+use crate::gallery::PAD;
+use crate::gfx::{Align, Color, Font, Gfx, SOFT_REACH, Symbol, rect_f, rgba};
+use crate::settings::Backdrop;
+use crate::ui::{self, Id, Rect};
+use crate::{shell, view};
+
+/// From this zoom on, single pixels are what one wants to look at.
+const PIXEL_ZOOM: f32 = 6.0;
+const CARD_RADIUS: f32 = 8.0;
+/// Corners of the pictures in the gallery.
+const TILE_RADIUS: f32 = 4.0;
+/// Our own icons, in the title bar and on the round buttons.
+const SYMBOL: f32 = 18.0;
+/// How far the shadow behind the picture reaches.
+const SHADOW: f32 = 72.0;
+/// Width of the darkened ends of the filmstrip, and the part of it that is even:
+/// the arrow lies on that.
+const FILM_FADE: f32 = 150.0;
+const FILM_FADE_EVEN: f32 = 0.32;
+
+#[derive(Clone, Copy)]
+pub struct Theme {
+    pub dark: bool,
+    pub accent: [f32; 3],
+    /// Whether DWM paints Mica behind the window.
+    pub mica: bool,
+}
+
+impl Theme {
+    /// Black on light, white on dark, with the given opacity.
+    fn ink(&self, a: f32) -> Color {
+        let v = if self.dark { 1.0 } else { 0.0 };
+        rgba(v, v, v, a)
+    }
+    fn text(&self) -> Color {
+        self.ink(if self.dark { 0.95 } else { 0.89 })
+    }
+    fn dim(&self) -> Color {
+        self.ink(if self.dark { 0.62 } else { 0.60 })
+    }
+    fn faint(&self) -> Color {
+        self.ink(if self.dark { 0.10 } else { 0.09 })
+    }
+    fn card(&self) -> Color {
+        if self.dark { rgba(0.0, 0.0, 0.0, 0.22) } else { rgba(1.0, 1.0, 1.0, 0.55) }
+    }
+    fn flyout(&self) -> Color {
+        // Lets through enough to be tinted by what is below, but not so much
+        // that text on it would become hard to read.
+        if self.dark { rgba(0.115, 0.115, 0.12, 0.73) } else { rgba(0.98, 0.98, 0.98, 0.70) }
+    }
+    fn background(&self) -> Color {
+        let v = if self.dark { 0.125 } else { 0.953 };
+        rgba(v, v, v, 1.0)
+    }
+    /// Shadow behind the picture: barely there, but it lifts the picture off
+    /// the window without a frame. Next to a bright edge (0 to 1) the eye needs
+    /// much more of it to notice any.
+    fn shadow(&self, edge: f32) -> Color {
+        let k = ((edge - 0.45) / 0.45).clamp(0.0, 1.0);
+        let (least, most) = if self.dark { (0.30, 0.60) } else { (0.10, 0.26) };
+        rgba(0.0, 0.0, 0.0, least + (most - least) * k)
+    }
+    fn gallery_shadow(&self) -> Color {
+        rgba(0.0, 0.0, 0.0, if self.dark { 0.36 } else { 0.11 })
+    }
+    fn accent(&self, a: f32) -> Color {
+        let [r, g, b] = self.accent;
+        rgba(r, g, b, a)
+    }
+}
+
+/// One entry of the information panel.
+struct Row {
+    icon: char,
+    tint: [f32; 3],
+    label: &'static str,
+    value: String,
+    detail: String,
+}
+
+impl App {
+    pub fn paint(&self, g: &Gfx) {
+        let t = &self.theme;
+        g.transform(&Matrix3x2::identity());
+        if self.fullscreen {
+            g.clear(rgba(0.0, 0.0, 0.0, 1.0));
+            self.canvas(g);
+            if self.controls {
+                self.side_buttons(g);
+                self.fullscreen_bar(g);
+            }
+            self.video_bar(g);
+        } else {
+            g.clear(if t.mica { rgba(0.0, 0.0, 0.0, 0.0) } else { t.background() });
+            if self.browsing {
+                // Not cut off where the pictures are: that would show an edge.
+                g.soft_shadow(&self.gallery.shapes(SOFT_REACH), t.gallery_shadow());
+                self.gallery_view(g);
+                self.gallery_bar(g);
+                self.gallery_header(g);
+                self.timeline(g);
+                self.time_bubble(g);
+                self.panel(g);
+                self.toast(g);
+                if let Some(m) = &self.menu {
+                    self.menu(g, m);
+                }
+                return self.tooltip(g);
+            }
+            // May reach below the bars; ending at them would show an edge.
+            self.picture_shadow(g);
+            self.title_bar(g);
+            self.canvas(g);
+            self.side_buttons(g);
+            self.video_bar(g);
+            self.film(g);
+            self.panel(g);
+            self.status_bar(g);
+        }
+        self.toast(g);
+        if let Some(m) = &self.menu {
+            self.menu(g, m);
+        }
+        self.tooltip(g);
+    }
+
+    fn glow_of(&self, id: Id) -> f32 {
+        self.glow.get(&id).copied().unwrap_or(0.0)
+    }
+
+    /// Background of a button; returns the colour for what goes on it.
+    fn button(&self, g: &Gfx, id: Id, r: Rect, on: bool) -> Color {
+        self.button_in(g, id, r, on, 6.0)
+    }
+
+    fn button_in(&self, g: &Gfx, id: Id, r: Rect, on: bool, radius: f32) -> Color {
+        let t = &self.theme;
+        if on {
+            g.fill(r, radius, t.accent(0.17));
+        }
+        let glow = self.glow_of(id);
+        let open = self.menu.as_ref().is_some_and(|m| m.owner == id);
+        let pressed = self.pressed == Some(id) && self.hover == Some(id);
+        let a = if pressed { 0.045 } else { 0.075 * glow.max(if open { 1.0 } else { 0.0 }) };
+        if a > 0.0 {
+            g.fill(r, radius, t.ink(a));
+        }
+        match (on, pressed) {
+            (true, _) => t.accent(1.0),
+            (false, true) => t.dim(),
+            (false, false) => t.text(),
+        }
+    }
+
+    fn icon_button(&self, g: &Gfx, id: Id, icon: char, on: bool) {
+        if let Some(r) = self.layout.rect(id) {
+            let c = self.button(g, id, r, on);
+            g.icon(icon, Font::Icon, r, c);
+        }
+    }
+
+    fn symbol_button(&self, g: &Gfx, id: Id, symbol: Symbol) {
+        if let Some(r) = self.layout.rect(id) {
+            let c = self.button(g, id, r, false);
+            g.symbol(symbol, SYMBOL, r, c);
+        }
+    }
+
+    // ---- Bars ----
+
+    fn title_bar(&self, g: &Gfx) {
+        let t = &self.theme;
+        self.icon_button(g, Id::Gallery, '\u{E80F}', false);
+        if let Some(r) = self.layout.rect(Id::Edit) {
+            g.fill(r, 6.0, t.ink(0.055));
+            let c = self.button(g, Id::Edit, r, false);
+            g.stroke(r, 6.0, 1.0, t.faint());
+            if self.layout.compact {
+                g.symbol(Symbol::Edit, SYMBOL, r, c);
+            } else {
+                g.symbol(Symbol::Edit, SYMBOL, Rect::new(r.x + 8.0, r.y, 24.0, r.h), c);
+                let label = Rect::new(r.x + 37.0, r.y, r.w - 41.0, r.h);
+                g.text(self.s.edit, Font::Body, label, Align::Left, c);
+            }
+        }
+        self.symbol_button(g, Id::Rotate, Symbol::Rotate);
+        self.symbol_button(g, Id::Delete, Symbol::Delete);
+        self.icon_button(g, Id::Print, '\u{E749}', false);
+        self.symbol_button(g, Id::Share, Symbol::Share);
+        self.icon_button(g, Id::More, '\u{E712}', false);
+
+        if let Some(r) = self.layout.rect(Id::OpenWith) {
+            g.fill(r, 6.0, t.ink(0.055));
+            let c = self.button(g, Id::OpenWith, r, false);
+            g.stroke(r, 6.0, 1.0, t.faint());
+            if self.layout.compact {
+                g.icon('\u{E7AC}', Font::Icon, r, c);
+            } else {
+                let label = Rect::new(r.x + 13.0, r.y, r.w - 42.0, r.h);
+                g.text(self.s.open_with, Font::Body, label, Align::Left, c);
+                let arrow = Rect::new(r.right() - 29.0, r.y + 1.0, 20.0, r.h);
+                g.icon('\u{E70D}', Font::IconCaption, arrow, t.dim());
+            }
+        }
+
+        self.caption_buttons(g);
+        self.title(g);
+    }
+
+    /// A line as thin as the screen allows, across the whole window.
+    fn hairline(&self, g: &Gfx, y: f32) {
+        let y = (y * self.scale).round() / self.scale;
+        let h = self.scale.floor().max(1.0) / self.scale;
+        g.fill(Rect::new(0.0, y, self.width(), h), 0.0, self.theme.ink(0.085));
+    }
+
+    /// Title bar of the gallery: home, up, and the way to the folder.
+    fn gallery_bar(&self, g: &Gfx) {
+        let t = &self.theme;
+        self.icon_button(g, Id::Home, '\u{E80F}', false);
+        self.icon_button(g, Id::More, '\u{E712}', false);
+        if let Some(r) = self.layout.rect(Id::Up) {
+            if self.crumbs.len() > 1 {
+                self.icon_button(g, Id::Up, '\u{E74A}', false);
+            } else {
+                g.icon('\u{E74A}', Font::Icon, r, t.ink(0.25));
+            }
+        }
+        let field = self.layout.path;
+        g.fill(field, 7.0, t.ink(if t.dark { 0.06 } else { 0.045 }));
+        g.stroke(field, 7.0, 1.0, t.ink(0.05));
+        let hidden = self.layout.hidden_crumbs;
+        for (n, crumb) in self.crumbs.iter().enumerate() {
+            let id = Id::Crumb(n as u8);
+            let Some(r) = self.layout.rect(id) else { continue };
+            if n + 1 > hidden.max(1) {
+                let gap = Rect::new(r.x - ui::CRUMB_GAP, r.y + 1.0, ui::CRUMB_GAP, r.h);
+                g.icon('\u{E76C}', Font::IconCaption, gap, t.ink(0.4));
+            }
+            let last = n + 1 == self.crumbs.len();
+            let c = self.button_in(g, id, r.inset_xy(0.0, 3.0), false, 5.0);
+            let font = if last { Font::Strong } else { Font::Body };
+            let c = if last { c } else { t.dim() };
+            // Stands for all parts there is no room for.
+            let label = if n + 1 == hidden { "…" } else { &crumb.label };
+            g.text(label, font, r.inset_xy(4.0, 0.0), Align::Center, c);
+        }
+        self.caption_buttons(g);
+    }
+
+    /// Name and numbers of what is shown, and the choices about how.
+    fn gallery_header(&self, g: &Gfx) {
+        let (t, s) = (&self.theme, self.s);
+        let head = self.layout.header;
+        let name = match (&self.gallery.place, self.crumbs.last()) {
+            (Place::Folder(_) | Place::Tree(_), Some(c)) => c.label.as_str(),
+            _ => s.gallery,
+        };
+        let title = Rect::new(head.x, head.y + 7.0, head.w, 40.0);
+        g.text(name, Font::Headline, title, Align::Left, t.text());
+        let (photos, videos, hidden) = self.counts;
+        if self.gallery.loaded {
+            let searching = !self.how.search.is_empty();
+            let photos_name = if searching { s.found } else { s.count_photos };
+            let photos = if searching { photos + videos } else { photos };
+            let mut line = format!("{photos_name}: {photos}");
+            let more = [(s.count_videos, videos), (s.count_hidden, hidden)];
+            for (name, n) in more.into_iter().filter(|_| !searching) {
+                if n > 0 {
+                    line += &format!(", {name}: {n}");
+                }
+            }
+            let r = Rect::new(head.x, head.y + 48.0, head.w, 22.0);
+            g.text(&line, Font::Note, r, Align::Left, t.dim());
+        }
+        self.subfolders_switch(g);
+        self.search_field(g);
+        let look = if self.look.river { '\u{E8A9}' } else { '\u{E80A}' };
+        for (id, icon) in [
+            (Id::Formats, '\u{E71C}'),
+            (Id::Sort, '\u{E8CB}'),
+            (Id::Group, '\u{F168}'),
+            (Id::Look, look),
+        ] {
+            let Some(r) = self.layout.rect(id) else { continue };
+            let c = self.button(g, id, r, false);
+            if self.layout.header_compact {
+                g.icon(icon, Font::Icon, r, c);
+                continue;
+            }
+            g.icon(icon, Font::Icon, Rect::new(r.x + 7.0, r.y, 24.0, r.h), c);
+            let arrow = Rect::new(r.right() - 22.0, r.y + 1.0, 16.0, r.h);
+            g.icon('\u{E70D}', Font::IconCaption, arrow, t.dim());
+        }
+        if self.gallery.scroll > 0.5 {
+            let c = self.layout.canvas;
+            g.fill(Rect::new(c.x + PAD, c.y - 1.0, c.w - 2.0 * PAD, 1.0), 0.0, t.ink(0.085));
+        }
+    }
+
+    /// Whether the folders inside are included: a box to tick, with its label.
+    fn subfolders_switch(&self, g: &Gfx) {
+        let (Some(r), t) = (self.layout.rect(Id::Subfolders), &self.theme) else { return };
+        let on = matches!(self.gallery.place, Place::Tree(_));
+        g.fill(r, 6.0, t.ink(0.055));
+        let c = self.button(g, Id::Subfolders, r, false);
+        g.stroke(r, 6.0, 1.0, if on { t.accent(0.7) } else { t.faint() });
+        if r.w < 60.0 {
+            return g.icon('\u{E8B7}', Font::Icon, r, if on { t.accent(1.0) } else { c });
+        }
+        let y = r.center().1;
+        let tick = Rect::new(r.x + 11.0, y - 8.5, 17.0, 17.0);
+        if on {
+            let ink = if t.dark { rgba(0.0, 0.0, 0.0, 0.9) } else { rgba(1.0, 1.0, 1.0, 1.0) };
+            g.fill(tick, 4.5, t.accent(1.0));
+            let (x, y) = tick.center();
+            g.lines(&[(x - 3.8, y + 0.2), (x - 1.1, y + 2.9), (x + 4.0, y - 2.7)], 1.7, ink);
+        } else {
+            g.stroke(tick, 4.5, 1.3, t.ink(0.55));
+        }
+        let label = Rect::new(r.x + 37.0, r.y, r.w - 41.0, r.h);
+        g.text(self.s.subfolders, Font::Body, label, Align::Left, c);
+    }
+
+    fn search_field(&self, g: &Gfx) {
+        let (Some(r), t) = (self.layout.rect(Id::Search), &self.theme) else { return };
+        let active = self.search.active;
+        g.fill(r, 6.0, t.ink(0.055 + 0.03 * self.glow_of(Id::Search)));
+        if active {
+            g.stroke(r, 6.0, 1.5, t.accent(0.9));
+        } else {
+            g.stroke(r, 6.0, 1.0, t.faint());
+        }
+        let Some((area, moved)) = self.search_area() else {
+            return g.icon('\u{E721}', Font::Icon, r, t.text());
+        };
+        g.icon('\u{E721}', Font::Icon, Rect::new(r.x + 5.0, r.y, 24.0, r.h), t.dim());
+        let text = self.search.text();
+        if text.is_empty() {
+            g.text(self.s.search, Font::Body, area, Align::Left, t.dim());
+        }
+        g.clipped(Rect { x: area.x - 1.0, w: area.w + 2.0, ..area }, 0.0, || {
+            let line = Rect { x: area.x - moved, w: 10_000.0, ..area };
+            let (_, y) = area.center();
+            if self.search.all {
+                let w = g.text_width(text, Font::Body);
+                g.fill(Rect::new(line.x, y - 10.0, w, 20.0), 2.0, t.accent(0.35));
+            }
+            g.text(text, Font::Body, line, Align::Left, t.text());
+            if active && self.caret && !self.search.all {
+                let x = line.x + g.text_width(self.search.before_caret(), Font::Body);
+                g.fill(Rect::new(x, y - 9.0, 1.3, 18.0), 0.0, t.text());
+            }
+        });
+        self.icon_small(g, Id::SearchClear, '\u{E711}');
+    }
+
+    fn icon_small(&self, g: &Gfx, id: Id, icon: char) {
+        if let Some(r) = self.layout.rect(id) {
+            let c = self.button_in(g, id, r, false, 5.0);
+            g.icon(icon, Font::IconCaption, r, c);
+        }
+    }
+
+    /// Years and months at the left edge, and where one is among them.
+    fn timeline(&self, g: &Gfx) {
+        let (Some(rail), t) = (self.rail(), &self.theme) else { return };
+        // The months are on a line; the years are written beside it.
+        const LINE: f32 = 56.0;
+        let near = self.glow_of(Id::Timeline).max(if self.in_time() { 1.0 } else { 0.0 });
+        let mouse = self.mouse.filter(|_| near > 0.0).map(|(_, y)| y.clamp(rail.y, rail.bottom()));
+        let x = rail.x + LINE;
+        let line = Rect::new(x - 0.5, rail.y, 1.0, rail.h);
+        g.fill(line, 0.0, t.ink(0.07 + 0.05 * near));
+
+        let (mut dot, mut label, mut year) = (f32::MIN, f32::MIN, 0);
+        for m in &self.gallery.marks {
+            let y = rail.y + m.t * rail.h;
+            // Those around the pointer grow.
+            let d = mouse.map_or(0.0, |my| (1.0 - (y - my).abs() / 46.0).max(0.0)) * near;
+            let new_year = m.date[0] != year;
+            year = m.date[0];
+            if new_year && y - label >= 19.0 {
+                (label, dot) = (y, y);
+                let r = Rect::new(rail.x + 6.0, y - 9.0, LINE - 15.0, 18.0);
+                g.text(&year.to_string(), Font::Digits, r, Align::Right, t.ink(0.62 + 0.3 * d));
+                g.circle((x, y), 2.8 + 1.6 * d, t.ink(0.75));
+            } else if y - dot >= 6.0 {
+                dot = y;
+                g.circle((x, y), 1.6 + 1.8 * d, t.ink(0.34 + 0.4 * d));
+            }
+        }
+
+        let y = match (self.in_time(), mouse) {
+            (true, Some(y)) => y,
+            _ => rail.y + self.gallery.now() * rail.h,
+        };
+        let (w, h) = (16.0 + 4.0 * near, 5.0);
+        // To the right, where no year is written.
+        g.fill(Rect::new(x - 4.0, y - h / 2.0, w, h), h / 2.0, t.accent(1.0));
+    }
+
+    /// The month under the pointer on the timeline.
+    fn time_bubble(&self, g: &Gfx) {
+        let (Some(rail), Some((_, y))) = (self.rail(), self.mouse) else { return };
+        if !self.in_time() && self.hover != Some(Id::Timeline) {
+            return;
+        }
+        let y = y.clamp(rail.y, rail.bottom());
+        let Some(date) = self.gallery.month_at((y - rail.y) / rail.h) else { return };
+        let name = match date {
+            [year, 0] => year.to_string(),
+            date => shell::format_month(date),
+        };
+        let w = g.text_width(&name, Font::Strong) + 26.0;
+        let r = Rect::new(rail.right(), y - 17.0, w, 34.0);
+        self.flyout(g, r, 17.0);
+        g.text(&name, Font::Strong, r, Align::Center, self.theme.text());
+    }
+
+    /// Minimize, maximize, close: each lights up in a colour of its own.
+    fn caption_buttons(&self, g: &Gfx) {
+        const WIDTH: f32 = 1.7;
+        let t = &self.theme;
+        for (id, [red, green, blue]) in [
+            (Id::Minimize, [0.86, 0.63, 0.17]),
+            (Id::Maximize, [0.16, 0.63, 0.25]),
+            (Id::Close, [1.0, 0.37, 0.34]),
+        ] {
+            let Some(r) = self.layout.rect(id) else { continue };
+            let glow = self.glow_of(id);
+            let k = if self.pressed == Some(id) && self.hover == Some(id) { 0.82 } else { 1.0 };
+            g.fill(r, 7.0, t.ink(0.055 * (1.0 - glow)));
+            g.fill(r, 7.0, rgba(red * k, green * k, blue * k, glow));
+            // The icon turns dark on the colour.
+            let v = if t.dark { 1.0 - glow } else { 0.0 };
+            let c = rgba(v, v, v, 0.92 - 0.2 * glow);
+
+            let (x, y) = r.center();
+            match id {
+                Id::Minimize => g.lines(&[(x - 5.0, y), (x + 5.0, y)], WIDTH, c),
+                Id::Maximize if self.maximized => {
+                    g.stroke(Rect::new(x - 5.5, y - 2.5, 8.0, 8.0), 2.6, WIDTH, c);
+                    let (right, top) = (x + 4.7, y - 4.7);
+                    let back = [
+                        (x - 1.6, top),
+                        (right - 2.0, top),
+                        (right - 0.6, top + 0.6),
+                        (right, top + 2.0),
+                        (right, y + 1.6),
+                    ];
+                    g.lines(&back, WIDTH, c);
+                }
+                Id::Maximize => g.stroke(Rect::new(x - 5.5, y - 5.5, 11.0, 11.0), 3.2, WIDTH, c),
+                _ => {
+                    let d = 4.3;
+                    g.lines(&[(x - d, y - d), (x + d, y + d)], WIDTH, c);
+                    g.lines(&[(x + d, y - d), (x - d, y + d)], WIDTH, c);
+                }
+            }
+        }
+    }
+
+    /// File name and position in the folder, centred together.
+    fn title(&self, g: &Gfx) {
+        let t = &self.theme;
+        let area = self.layout.title;
+        let Some(path) = &self.current else {
+            return g.text(crate::APP_NAME, Font::Body, area, Align::Center, t.dim());
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let position = match self.index() {
+            Some(i) if self.files.len() > 1 => {
+                format!("{} {} {}", i + 1, self.s.of, self.files.len())
+            }
+            _ => String::new(),
+        };
+        let mut side = 0.0;
+        if !position.is_empty() {
+            side = g.text_width(&position, Font::Caption) + 12.0;
+        }
+        if area.w < side + 60.0 {
+            side = 0.0;
+        }
+        let name_w = g.text_width(&name, Font::Body).min(area.w - side);
+        let x = area.x + (area.w - name_w - side) / 2.0;
+        g.text(&name, Font::Body, Rect::new(x, area.y, name_w, area.h), Align::Left, t.text());
+        if side > 0.0 {
+            // Half a unit lower: on the same line as the larger name.
+            let r = Rect::new(x + name_w + 12.0, area.y + 0.5, side, area.h);
+            g.text(&position, Font::Caption, r, Align::Left, t.dim());
+        }
+    }
+
+    fn status_bar(&self, g: &Gfx) {
+        if self.current.is_none() {
+            return;
+        }
+        let t = &self.theme;
+        self.hairline(g, self.height() - ui::STATUS_H);
+        self.icon_button(g, Id::Filmstrip, '\u{E8B9}', self.filmstrip && self.files.len() > 1);
+        self.icon_button(g, Id::Slideshow, '\u{E786}', false);
+        self.icon_button(g, Id::Info, '\u{E946}', self.panel == Some(Panel::Info));
+        self.icon_button(g, Id::Ocr, '\u{E8FE}', self.panel == Some(Panel::Text));
+        match self.layout.rect(Id::Fit) {
+            Some(r) if self.view.fit => {
+                let c = self.button(g, Id::Fit, r, false);
+                g.text("1:1", Font::Digits, r, Align::Center, c);
+            }
+            _ => self.icon_button(g, Id::Fit, '\u{E9A6}', false),
+        }
+        self.icon_button(g, Id::Fullscreen, '\u{E740}', false);
+
+        // Format, size in pixels, size on disk: as many as there is room for.
+        if let (Some(p), Some((w, h))) = (self.picture(), self.shown_size()) {
+            let mut x = self.layout.status.x;
+            let texts = [p.format.to_owned(), format!("{w} × {h}"), shell::format_size(p.bytes)];
+            for (n, s) in texts.iter().enumerate() {
+                let width = g.text_width(s, Font::Digits);
+                let line = if n > 0 { 19.0 } else { 0.0 };
+                if x + line + width > self.layout.status.right() {
+                    break;
+                }
+                let bar = self.layout.status;
+                if n > 0 {
+                    g.fill(Rect::new(x + 9.0, bar.y + 10.0, 1.0, bar.h - 20.0), 0.0, t.faint());
+                }
+                let r = Rect::new(x + line, bar.y, width + 1.0, bar.h);
+                g.text(s, Font::Digits, r, Align::Left, t.dim());
+                x += line + width;
+            }
+        }
+
+        if let Some(r) = self.layout.zoom_group {
+            g.fill(r, 6.0, t.ink(0.035));
+            g.stroke(r, 6.0, 1.0, t.faint());
+        }
+        if let Some(r) = self.layout.rect(Id::ZoomLabel) {
+            let c = self.button(g, Id::ZoomLabel, r, false);
+            let p = self.percent();
+            let digits = if p < 10.0 { 1 } else { 0 };
+            let s = match self.picture() {
+                Some(_) => format!("{} %", self.s.number(p.into(), digits)),
+                None => "—".to_owned(),
+            };
+            let label = Rect::new(r.x + 4.0, r.y, r.w - 24.0, r.h);
+            g.text(&s, Font::Digits, label, Align::Center, c);
+            let arrow = Rect::new(r.right() - 22.0, r.y + 1.0, 16.0, r.h);
+            g.icon('\u{E70D}', Font::IconCaption, arrow, t.dim());
+        }
+        self.icon_button(g, Id::ZoomOut, '\u{E71F}', false);
+        self.icon_button(g, Id::ZoomIn, '\u{E8A3}', false);
+        if let (Some(r), Some(stage)) = (self.layout.rect(Id::Slider), self.stage()) {
+            let (left, width) = (r.x + 10.0, r.w - 20.0);
+            let y = r.center().1;
+            let x = left
+                + width * view::slider_from_scale(stage.scale_range(), self.view.target_scale());
+            g.fill(Rect::new(left, y - 2.0, width, 4.0), 2.0, t.ink(0.22));
+            g.fill(Rect::new(left, y - 2.0, x - left, 4.0), 2.0, t.accent(1.0));
+            let knob = if t.dark { rgba(0.27, 0.27, 0.27, 1.0) } else { rgba(1.0, 1.0, 1.0, 1.0) };
+            g.circle((x, y), 10.0, t.faint());
+            g.circle((x, y), 9.0, knob);
+            g.circle((x, y), 5.0 + 1.2 * self.glow_of(Id::Slider), t.accent(1.0));
+        }
+    }
+
+    // ---- Picture ----
+
+    /// Follows the shape and size of the visible part of the picture.
+    fn picture_shadow(&self, g: &Gfx) {
+        let area = self.layout.canvas;
+        let r = match (self.stage(), self.error()) {
+            (Some(stage), _) => self.view.image_rect(&stage),
+            (None, None) => match self.current.as_ref().and_then(|p| self.thumb(p)) {
+                Some(thumb) => stand_in(thumb, area),
+                None => return,
+            },
+            _ => return,
+        };
+        let (x, y) = (r.x.max(area.x), r.y.max(area.y));
+        let (right, bottom) = (r.right().min(area.right()), r.bottom().min(area.bottom()));
+        if right > x && bottom > y {
+            // A small picture gets a small shadow.
+            let spread = SHADOW.min((right - x).min(bottom - y) * 0.6);
+            g.shadow(
+                Rect::new(x, y, right - x, bottom - y),
+                spread,
+                self.theme.shadow(self.edge_brightness()),
+            );
+        }
+    }
+
+    fn canvas(&self, g: &Gfx) {
+        let area = self.layout.canvas;
+        if self.picture().is_some() {
+            self.draw_picture(g);
+        } else if self.error().is_some() {
+            self.failure(g);
+        } else if let Some(thumb) = self.current.as_ref().and_then(|p| self.thumb(p)) {
+            // Stand-in until the picture is decoded.
+            let radius = if self.fullscreen { 0.0 } else { CARD_RADIUS };
+            g.clipped(area, radius, || g.picture_tile(thumb, stand_in(thumb, area), 0.1));
+        }
+    }
+
+    fn draw_picture(&self, g: &Gfx) {
+        let (Some(p), Some(stage)) = (self.picture(), self.stage()) else { return };
+        let (w, h) = (p.size.0 as f32, p.size.1 as f32);
+        let scale = self.view.scale();
+        let r = self.view.image_rect(&stage);
+
+        // Whole device pixels keep the picture crisp at 100 %.
+        let snap = |v: f32| (v * self.scale).round() / self.scale;
+        let (cx, cy) = (snap(r.x) + r.w / 2.0, snap(r.y) + r.h / 2.0);
+
+        let o = self.orientation();
+        let mirror = if o.mirror { -1.0 } else { 1.0 };
+        let matrix = Matrix3x2::translation(-w / 2.0, -h / 2.0)
+            * Matrix3x2::scale(mirror * scale, scale)
+            * quarter_turns(o.turns)
+            * Matrix3x2::translation(cx, cy);
+
+        // Shrinking needs a filter that looks at every source pixel.
+        let per_texel = scale * self.scale / p.detail;
+        let mode = if scale * self.scale >= PIXEL_ZOOM {
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+        } else if (per_texel - 1.0).abs() < 1e-4 {
+            D2D1_INTERPOLATION_MODE_LINEAR
+        } else {
+            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
+        };
+
+        let area = self.layout.canvas;
+        // Rounded clipping costs a layer: only when the picture reaches a corner.
+        let reaches = r.w > area.w - 2.0 * CARD_RADIUS && r.h > area.h - 2.0 * CARD_RADIUS;
+        let radius = if reaches && !self.fullscreen { CARD_RADIUS } else { 0.0 };
+        g.clipped(area, radius, || {
+            g.transform(&matrix);
+            if let Ok(bitmap) = p.texture.bitmap.cast::<ID2D1Bitmap>() {
+                let to = rect_f(Rect::new(0.0, 0.0, w, h));
+                // SAFETY: plain COM call on live objects, inside a frame.
+                unsafe { g.ctx.DrawBitmap(&bitmap, Some(&to), 1.0, mode, None, None) };
+            }
+            g.transform(&Matrix3x2::identity());
+            self.text_marks(g);
+        });
+    }
+
+    /// Highlights recognised lines on the picture.
+    fn text_marks(&self, g: &Gfx) {
+        let TextScan::Done(lines) = &self.text else { return };
+        let over = match (self.hover, self.mouse) {
+            (Some(Id::Canvas), Some((x, y))) => self.text_line_at(x, y),
+            (Some(Id::Panel), Some((x, y))) => self.panel_line_at(x, y),
+            _ => None,
+        };
+        for (i, line) in lines.iter().enumerate() {
+            let Some(r) = self.text_rect(line) else { continue };
+            let strong = over == Some(i);
+            g.fill(r, 4.0, self.theme.accent(if strong { 0.34 } else { 0.14 }));
+            g.stroke(r, 4.0, 1.0, self.theme.accent(if strong { 1.0 } else { 0.55 }));
+        }
+    }
+
+    fn welcome(&self, g: &Gfx) {
+        let t = &self.theme;
+        let c = self.layout.canvas;
+        let (cx, cy) = c.center();
+        if self.gallery.loaded || self.slow {
+            g.icon(
+                '\u{E8B9}',
+                Font::IconHuge,
+                Rect::new(cx - 40.0, cy - 100.0, 80.0, 60.0),
+                t.dim(),
+            );
+        }
+        let line = Rect::new(c.x + 16.0, cy - 10.0, c.w - 32.0, 26.0);
+        if !self.gallery.loaded && !self.slow {
+            return;
+        }
+        if !self.gallery.loaded {
+            return g.text(self.s.searching, Font::Body, line, Align::Center, t.dim());
+        }
+        if !self.how.search.is_empty() {
+            return g.text(self.s.nothing_found, Font::Strong, line, Align::Center, t.text());
+        }
+        let note = Rect { y: line.y - 20.0, ..line };
+        g.text(self.s.no_pictures, Font::Strong, note, Align::Center, t.text());
+        g.text(self.s.drop_hint, Font::Body, line, Align::Center, t.dim());
+        if let Some(r) = self.layout.rect(Id::OpenFile) {
+            // Text on the accent colour is black on dark themes, as in Windows.
+            let ink = if t.dark { rgba(0.0, 0.0, 0.0, 0.9) } else { rgba(1.0, 1.0, 1.0, 1.0) };
+            g.fill(r, 6.0, t.accent(1.0 - 0.12 * self.glow_of(Id::OpenFile)));
+            g.icon('\u{E8E5}', Font::Icon, Rect::new(r.x + 12.0, r.y, 24.0, r.h), ink);
+            let label = Rect::new(r.x + 41.0, r.y, r.w - 45.0, r.h);
+            g.text(self.s.open_file, Font::Body, label, Align::Left, ink);
+        }
+    }
+
+    fn failure(&self, g: &Gfx) {
+        let t = if self.fullscreen { &Theme { dark: true, ..self.theme } } else { &self.theme };
+        let c = self.layout.canvas;
+        let (cx, cy) = c.center();
+        let line = |y: f32, h: f32| Rect::new(c.x + 72.0, cy + y, c.w - 144.0, h);
+        g.icon('\u{E7BA}', Font::IconHuge, Rect::new(cx - 40.0, cy - 88.0, 80.0, 60.0), t.dim());
+        let title = if self.is_video() { self.s.cannot_play } else { self.s.cannot_open };
+        g.text(title, Font::Strong, line(-14.0, 26.0), Align::Center, t.text());
+        let reason = self.error().unwrap_or_default().trim();
+        g.text(reason, Font::Caption, line(14.0, 22.0), Align::Center, t.dim());
+        let ext = self.current.as_ref().and_then(|p| p.extension()).unwrap_or_default();
+        let ext = ext.to_string_lossy().to_lowercase();
+        let built_in = ["jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "ico"];
+        if !built_in.contains(&ext.as_str()) {
+            g.text(self.s.codec_hint, Font::Caption, line(36.0, 22.0), Align::Center, t.dim());
+        }
+    }
+
+    fn side_buttons(&self, g: &Gfx) {
+        let Some((mx, _)) = self.mouse else { return };
+        let area = self.layout.canvas;
+        let over = matches!(self.hover, Some(Id::Canvas | Id::Prev | Id::Next));
+        let index = self.index().unwrap_or(0);
+        let zone = ui::side_zone(area);
+        for (id, icon, exists, near) in [
+            (Id::Prev, Symbol::Previous, index > 0, mx < area.x + zone),
+            (Id::Next, Symbol::Next, index + 1 < self.files.len(), mx > area.right() - zone),
+        ] {
+            let Some(r) = self.layout.rect(id) else { continue };
+            if !over || !near || !exists {
+                continue;
+            }
+            self.glass_button(g, id, icon, r, 1.0);
+        }
+    }
+
+    /// Round button that may lie on anything. `a` lets it grow out of its middle.
+    fn glass_button(&self, g: &Gfx, id: Id, icon: Symbol, r: Rect, a: f32) {
+        let t = &self.theme;
+        let pressed = self.pressed == Some(id) && self.hover == Some(id);
+        let shrink = (r.w / 2.0) * 0.6 * (1.0 - a) + if pressed { 1.0 } else { 0.0 };
+        let disc = r.inset(shrink);
+        self.flyout(g, disc, disc.w / 2.0);
+        g.circle(disc.center(), disc.w / 2.0, t.ink(0.075 * self.glow_of(id) * a));
+        let c = t.text();
+        g.symbol(icon, SYMBOL, r, Color { a: c.a * a, ..c });
+    }
+
+    /// Controls of the video, at the bottom of the picture.
+    fn video_bar(&self, g: &Gfx) {
+        let (Some(v), Some(bar)) = (&self.video, self.layout.rect(Id::VideoBar)) else { return };
+        if !self.video_controls() {
+            return;
+        }
+        let t = &self.theme;
+        self.flyout(g, bar, 10.0);
+        let icon = if v.is_playing() { '\u{E769}' } else { '\u{E768}' };
+        self.icon_button(g, Id::Play, icon, false);
+        let silent = self.muted || self.volume == 0.0;
+        self.icon_button(g, Id::Mute, if silent { '\u{E74F}' } else { '\u{E767}' }, false);
+
+        let (time, length) = (v.time(), v.duration());
+        if let Some(r) = self.layout.rect(Id::Seek) {
+            let left = Rect::new(r.x - ui::TIME_W, r.y, ui::TIME_W, r.h);
+            g.text(&clock(time), Font::Digits, left, Align::Center, t.text());
+            let right = Rect::new(r.right(), r.y, ui::TIME_W, r.h);
+            g.text(&clock(length), Font::Digits, right, Align::Center, t.dim());
+            let at = if length > 0.0 { (time / length).clamp(0.0, 1.0) as f32 } else { 0.0 };
+            self.track(g, Id::Seek, r, at);
+        }
+        if let Some(r) = self.layout.rect(Id::Volume) {
+            let volume = if self.muted { 0.0 } else { self.volume };
+            self.track(g, Id::Volume, r.inset_xy(10.0, 0.0), volume);
+        }
+    }
+
+    /// A line filled up to `at`, with a knob.
+    fn track(&self, g: &Gfx, id: Id, r: Rect, at: f32) {
+        let t = &self.theme;
+        let wide = if self.pressed == Some(id) { 1.0 } else { self.glow_of(id) };
+        let (h, y, x) = (4.0 + 1.5 * wide, r.center().1, r.x + r.w * at);
+        g.fill(Rect::new(r.x, y - h / 2.0, r.w, h), h / 2.0, t.ink(0.22));
+        g.fill(Rect::new(r.x, y - h / 2.0, x - r.x, h), h / 2.0, t.accent(1.0));
+        g.circle((x, y), 5.0 + 2.0 * wide, t.accent(1.0));
+    }
+
+    fn fullscreen_bar(&self, g: &Gfx) {
+        let (Some(a), Some(b)) =
+            (self.layout.rect(Id::Slideshow), self.layout.rect(Id::Fullscreen))
+        else {
+            return;
+        };
+        let t = &self.theme;
+        let bar = Rect::new(a.x - 5.0, a.y - 5.0, b.right() - a.x + 10.0, a.h + 10.0);
+        g.frosted(bar, 10.0, t.flyout());
+        g.stroke(bar, 10.0, 1.0, t.faint());
+        let play = if self.slideshow { '\u{E769}' } else { '\u{E768}' };
+        self.icon_button(g, Id::Slideshow, play, false);
+        self.icon_button(g, Id::Fullscreen, '\u{E73F}', false);
+    }
+
+    // ---- Gallery ----
+
+    fn gallery_view(&self, g: &Gfx) {
+        let (t, gallery, area) = (&self.theme, &self.gallery, self.layout.canvas);
+        if gallery.is_empty() {
+            return self.welcome(g);
+        }
+        // Items react only while nothing lies on top of them.
+        let mouse = self.mouse.filter(|_| self.hover == Some(Id::Canvas));
+        let over_folder = mouse.and_then(|(x, y)| gallery.folder_at(x, y));
+        let over = mouse.and_then(|(x, y)| gallery.picture_at(x, y));
+        g.clipped(area, 0.0, || {
+            for (i, dir) in gallery.folders().iter().enumerate() {
+                let r = gallery.folder(i);
+                if r.bottom() <= area.y || r.y >= area.bottom() {
+                    continue;
+                }
+                g.fill(r, 7.0, t.ink(if over_folder == Some(i) { 0.09 } else { 0.045 }));
+                g.stroke(r, 7.0, 1.0, t.faint());
+                let icon = Rect::new(r.x + 10.0, r.y, 24.0, r.h);
+                g.icon('\u{E8B7}', Font::Icon, icon, t.accent(1.0));
+                let name = dir.file_name().unwrap_or_default().to_string_lossy();
+                let label = Rect::new(r.x + 42.0, r.y, r.w - 52.0, r.h);
+                g.text(&name, Font::Body, label, Align::Left, t.text());
+            }
+            for (heading, count, r) in gallery.headings() {
+                let name = match heading {
+                    Heading::Day([y, m, d]) => shell::format_date([*y, *m, *d, 0, 0]).0,
+                    Heading::Month(date) => shell::format_month(*date),
+                    Heading::Year(y) => y.to_string(),
+                    Heading::Format(ext) => ext.to_uppercase(),
+                    Heading::NoDate => self.s.no_date.to_owned(),
+                };
+                let line = Rect { y: r.y + 6.0, h: r.h - 6.0, ..r };
+                g.text(&name, Font::Section, line, Align::Left, t.text());
+                let x = line.x + g.text_width(&name, Font::Section) + 10.0;
+                // On the same line as the larger name.
+                let rest = Rect::new(x, line.y - 0.8, 80.0, line.h);
+                g.text(&count.to_string(), Font::Note, rest, Align::Left, t.dim());
+            }
+            for i in gallery.visible(gallery.scroll) {
+                let r = gallery.cell(i);
+                match self.tile(&gallery.files()[i].path) {
+                    Some(b) => g.picture_tile(b, r, TILE_RADIUS),
+                    None => {
+                        g.fill(r, TILE_RADIUS, t.ink(0.045));
+                        g.icon('\u{E8B9}', Font::Icon, r, t.ink(0.22));
+                    }
+                }
+                self.badge(g, &gallery.files()[i].path, r);
+                if gallery.selected == Some(i) {
+                    g.stroke(r, TILE_RADIUS, 2.5, t.accent(1.0));
+                } else if over == Some(i) {
+                    g.stroke(r, TILE_RADIUS, 2.0, t.ink(0.55));
+                }
+            }
+        });
+        if let Some((bar, thumb)) = gallery.bar() {
+            let held = self.pressed == Some(Id::GalleryBar);
+            let wide = if held { 1.0 } else { self.glow_of(Id::GalleryBar) };
+            let w = 3.0 + 3.0 * wide;
+            let line = |r: Rect| Rect::new(r.center().0 - w / 2.0, r.y, w, r.h);
+            g.fill(line(bar), w / 2.0, t.ink(0.07 * wide));
+            g.fill(line(thumb), w / 2.0, t.ink(0.38 + 0.17 * wide));
+        }
+    }
+
+    /// Marks videos and moving pictures.
+    fn badge(&self, g: &Gfx, path: &std::path::Path, r: Rect) {
+        let video = folder::is_video(path);
+        let text = if video {
+            self.length(path).map(clock).unwrap_or_default()
+        } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif")) {
+            "GIF".to_owned()
+        } else {
+            return;
+        };
+        let white = rgba(1.0, 1.0, 1.0, 0.95);
+        let icon = if video { 17.0 } else { 0.0 };
+        let words = if text.is_empty() { 0.0 } else { g.text_width(&text, Font::Digits) + 5.0 };
+        let w = icon + words + 9.0;
+        if w > r.w - 12.0 {
+            return;
+        }
+        let b = Rect::new(r.x + 7.0, r.bottom() - 28.0, w, 21.0);
+        g.fill(b, 5.0, rgba(0.0, 0.0, 0.0, 0.58));
+        if video {
+            let at = Rect::new(b.x + 5.0, b.y, 14.0, b.h);
+            g.icon('\u{F5B0}', Font::IconCaption, at, white);
+        }
+        let rest = Rect::new(b.x + icon + 7.0, b.y, words, b.h);
+        g.text(&text, Font::Digits, rest, Align::Left, white);
+    }
+
+    // ---- Filmstrip and panel ----
+
+    fn film(&self, g: &Gfx) {
+        let Some(film) = self.layout.film else { return };
+        let t = &self.theme;
+        g.fill(film, CARD_RADIUS, t.card());
+        let current = self.index();
+        let over = match (self.hover, self.mouse) {
+            (Some(Id::Film), Some((x, y))) => self.film_index_at(x, y),
+            _ => None,
+        };
+        let (before, after) = self.film_room();
+        // The ends darken as soon as there is something beyond them.
+        let (before, after) = ((before / 48.0).min(1.0), (after / 48.0).min(1.0));
+        g.clipped(film.inset(1.0), CARD_RADIUS - 1.0, || {
+            for i in ui::film_visible(film, self.files.len(), self.film_scroll) {
+                let cell = ui::film_cell(film, self.film_scroll, i);
+                match self.thumb(&self.files[i].path) {
+                    Some(b) => g.picture_tile(b, cell, 5.0),
+                    None => {
+                        g.fill(cell, 5.0, t.ink(0.05));
+                        g.icon('\u{E8B9}', Font::Icon, cell, t.ink(0.25));
+                    }
+                }
+                if folder::is_video(&self.files[i].path) {
+                    let (x, y) = cell.center();
+                    g.circle((x, y), 12.0, rgba(0.0, 0.0, 0.0, 0.55));
+                    let at = Rect::new(x - 9.0, y - 10.0, 20.0, 20.0);
+                    g.icon('\u{F5B0}', Font::IconCaption, at, rgba(1.0, 1.0, 1.0, 0.95));
+                }
+                if current == Some(i) {
+                    g.stroke(cell.inset(-3.0), 8.0, 2.0, t.accent(1.0));
+                } else if over == Some(i) {
+                    g.stroke(cell.inset(-2.0), 7.0, 1.5, t.ink(0.45));
+                }
+            }
+            let shade = |k: f32| rgba(0.0, 0.0, 0.0, k * if t.dark { 0.62 } else { 0.24 });
+            let end = Rect::new(film.x, film.y, FILM_FADE.min(film.w / 2.0), film.h);
+            g.fade(end, true, FILM_FADE_EVEN, shade(before));
+            g.fade(Rect { x: film.right() - end.w, ..end }, false, FILM_FADE_EVEN, shade(after));
+        });
+        g.stroke(film, CARD_RADIUS, 1.0, t.faint());
+
+        if let Some(bar) = self.layout.film_bar {
+            let held = self.pressed == Some(Id::FilmBar);
+            let wide = if held { 1.0 } else { self.glow_of(Id::FilmBar) };
+            let thumb = ui::film_thumb(bar, self.files.len(), self.film_scroll);
+            let h = 3.0 + 3.0 * wide;
+            let line = |r: Rect| Rect::new(r.x, r.center().1 - h / 2.0, r.w, h);
+            g.fill(line(bar), h / 2.0, t.ink(0.07 * wide));
+            g.fill(line(thumb), h / 2.0, t.ink(0.38 + 0.17 * wide));
+        }
+        for (id, icon, a) in
+            [(Id::FilmPrev, Symbol::Previous, before), (Id::FilmNext, Symbol::Next, after)]
+        {
+            if let Some(r) = self.layout.rect(id).filter(|_| a > 0.02) {
+                self.glass_button(g, id, icon, r, a);
+            }
+        }
+    }
+
+    fn panel(&self, g: &Gfx) {
+        let (Some(r), Some(kind)) = (self.layout.panel, self.panel) else { return };
+        let t = &self.theme;
+        g.fill(r, CARD_RADIUS, t.card());
+        g.stroke(r, CARD_RADIUS, 1.0, t.faint());
+        let title = match kind {
+            Panel::Info => self.s.info,
+            Panel::Text => self.s.text_title,
+            Panel::Settings => self.s.settings,
+        };
+        let head = Rect::new(r.x + 18.0, r.y + 6.0, r.w - 100.0, 36.0);
+        g.text(title, Font::Title, head, Align::Left, t.text());
+        self.icon_button(g, Id::PanelClose, '\u{E711}', false);
+        g.clipped(r.inset(1.0), 0.0, || match kind {
+            Panel::Info => self.info_panel(g, r),
+            Panel::Text => self.text_panel(g, r),
+            Panel::Settings => self.settings_panel(g, r),
+        });
+    }
+
+    fn settings_panel(&self, g: &Gfx, panel: Rect) {
+        let (t, s) = (&self.theme, self.s);
+        self.wheel_switch(g);
+        let head = Rect::new(panel.x + 18.0, panel.y + 51.0, panel.w - 36.0, 22.0);
+        g.text(s.backdrop, Font::Caption, head, Align::Left, t.dim());
+        for b in Backdrop::ALL {
+            let Some(r) = self.layout.rect(Id::Backdrop(b)) else { continue };
+            let chosen = self.backdrop == b;
+            // How dense the backdrop is, and how much of the wallpaper it shows.
+            let (name, note, dark, light, tint) = match b {
+                Backdrop::Plain => (s.plain, s.plain_note, 0.17, 0.95, 0.0),
+                Backdrop::Mica => (s.mica, s.mica_note, 0.15, 0.94, 0.10),
+                Backdrop::MicaAlt => (s.mica_alt, s.mica_alt_note, 0.03, 0.86, 0.06),
+            };
+            g.fill(r, 7.0, t.ink(0.035 + 0.04 * self.glow_of(Id::Backdrop(b))));
+            if chosen {
+                g.stroke(r, 7.0, 1.5, t.accent(1.0));
+            } else {
+                g.stroke(r, 7.0, 1.0, t.faint());
+            }
+
+            // A window in miniature.
+            let mini = Rect::new(r.x + 10.0, r.y + 11.0, 52.0, r.h - 22.0);
+            let v = if t.dark { dark } else { light };
+            g.fill(mini, 5.0, rgba(v, v, v, 1.0));
+            g.fill(mini, 5.0, t.accent(tint));
+            g.stroke(mini, 5.0, 1.0, t.ink(0.20));
+            let bar = Rect::new(mini.x + 6.0, mini.y + 6.0, 14.0, 3.0);
+            g.fill(bar, 1.5, t.ink(0.35));
+            g.fill(Rect { x: mini.right() - 14.0, w: 8.0, ..bar }, 1.5, t.ink(0.35));
+
+            let x = mini.right() + 12.0;
+            let line = |y: f32, h: f32| Rect::new(x, r.y + y, r.right() - x - 36.0, h);
+            g.text(name, Font::Strong, line(8.0, 20.0), Align::Left, t.text());
+            g.text(note, Font::Caption, line(29.0, 18.0), Align::Left, t.dim());
+            if chosen {
+                let mark = Rect::new(r.right() - 34.0, r.y, 24.0, r.h);
+                g.icon('\u{E73E}', Font::Icon, mark, t.accent(1.0));
+            }
+        }
+    }
+
+    /// Whether the mouse wheel leafs through the pictures.
+    fn wheel_switch(&self, g: &Gfx) {
+        let (Some(r), t, s) = (self.layout.rect(Id::Wheel), &self.theme, self.s) else { return };
+        let on = self.wheel_leafs;
+        g.fill(r, 7.0, t.ink(0.035 + 0.04 * self.glow_of(Id::Wheel)));
+        g.stroke(r, 7.0, 1.0, t.faint());
+        let line = |y: f32, h: f32| Rect::new(r.x + 13.0, r.y + y, r.w - 72.0, h);
+        g.text(s.wheel_leafs, Font::Strong, line(6.0, 20.0), Align::Left, t.text());
+        let note = if on { s.wheel_leafs_note } else { s.wheel_zooms_note };
+        g.text(note, Font::Caption, line(26.0, 18.0), Align::Left, t.dim());
+
+        let track = Rect::new(r.right() - 52.0, r.center().1 - 10.0, 40.0, 20.0);
+        if on {
+            let knob = if t.dark { rgba(0.0, 0.0, 0.0, 0.9) } else { rgba(1.0, 1.0, 1.0, 1.0) };
+            g.fill(track, 10.0, t.accent(1.0));
+            g.circle((track.right() - 10.0, track.center().1), 6.5, knob);
+        } else {
+            g.stroke(track, 10.0, 1.2, t.ink(0.5));
+            g.circle((track.x + 10.0, track.center().1), 5.8, t.ink(0.65));
+        }
+    }
+
+    fn info_panel(&self, g: &Gfx, r: Rect) {
+        let t = &self.theme;
+        let mut y = r.y + 56.0;
+        for row in self.info_rows() {
+            let tile = Rect::new(r.x + 16.0, y + 5.0, 40.0, 40.0);
+            // Pastel on dark themes, a deeper shade of the same hue on light ones.
+            let [cr, cg, cb] = row.tint.map(|c| if t.dark { c } else { c * 0.62 });
+            g.fill(tile, 8.0, rgba(cr, cg, cb, 0.17));
+            g.icon(row.icon, Font::Icon, tile, rgba(cr, cg, cb, 1.0));
+            let line = |dy: f32, h: f32| Rect::new(r.x + 70.0, y + dy, r.w - 84.0, h);
+            g.text(row.label, Font::Caption, line(-4.0, 18.0), Align::Left, t.dim());
+            g.text(&row.value, Font::Strong, line(14.0, 20.0), Align::Left, t.text());
+            g.text(&row.detail, Font::Caption, line(34.0, 18.0), Align::Left, t.dim());
+            y += if row.detail.is_empty() { 58.0 } else { 70.0 };
+        }
+    }
+
+    fn info_rows(&self) -> Vec<Row> {
+        const CYAN: [f32; 3] = [0.45, 0.83, 0.93];
+        const VIOLET: [f32; 3] = [0.70, 0.62, 0.98];
+        const AMBER: [f32; 3] = [0.95, 0.75, 0.42];
+        const GREEN: [f32; 3] = [0.45, 0.85, 0.60];
+        const PINK: [f32; 3] = [0.96, 0.58, 0.72];
+        const BLUE: [f32; 3] = [0.50, 0.70, 0.98];
+        let s = self.s;
+        let mut rows = Vec::new();
+        let (Some(path), Some(p), Some((w, h))) =
+            (&self.current, self.picture(), self.shown_size())
+        else {
+            return rows;
+        };
+        let mut add = |icon, tint, label, value: String, detail: String| {
+            rows.push(Row { icon, tint, label, value, detail });
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let kind = format!("{} · {}", p.format, shell::format_size(p.bytes));
+        let video = self.is_video();
+        add(if video { '\u{E714}' } else { '\u{E8B9}' }, CYAN, s.file, name, kind);
+
+        let exif = self.exif.as_ref().filter(|(of, _)| of == path).map(|(_, e)| e.clone());
+        let exif = exif.unwrap_or_default();
+        let modified = || p.modified.and_then(shell::local_time).map(|d| (s.modified, d));
+        if let Some((label, date)) = exif.taken.map(|d| (s.taken, d)).or_else(modified) {
+            let (date, time) = shell::format_date(date);
+            add('\u{E787}', VIOLET, label, date, time);
+        }
+        let mp = f64::from(w) * f64::from(h) / 1e6;
+        let mp = format!("{} {}", s.number(mp, if mp < 10.0 { 1 } else { 0 }), s.megapixels);
+        let mp = if video { String::new() } else { mp };
+        add('\u{E799}', AMBER, s.dimensions, format!("{w} × {h}"), mp);
+        if let Some(v) = &self.video {
+            add('\u{E916}', GREEN, s.length, clock(v.duration()), String::new());
+        }
+
+        if let Some(camera) = exif.camera {
+            add('\u{E722}', PINK, s.camera, camera, exif.lens.unwrap_or_default());
+        }
+        let mut value = Vec::new();
+        value.extend(exif.aperture.map(|v| format!("f/{}", s.number(v, 1))));
+        value.extend(exif.exposure.map(|v| {
+            let time = if v < 0.4 { format!("1/{:.0}", 1.0 / v) } else { s.number(v, 1) };
+            format!("{time} {}", s.seconds)
+        }));
+        let mut detail = Vec::new();
+        detail.extend(exif.iso.map(|v| format!("ISO {v}")));
+        detail.extend(exif.focal.map(|v| format!("{} {}", s.number(v, 1), s.millimetres)));
+        if value.is_empty() {
+            value = std::mem::take(&mut detail);
+        }
+        if !value.is_empty() {
+            add('\u{E706}', GREEN, s.exposure, value.join("  ·  "), detail.join("  ·  "));
+        }
+        if let Some(dir) = path.parent() {
+            let name = dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy().into_owned();
+            add('\u{E8B7}', BLUE, s.folder, name, dir.display().to_string());
+        }
+        rows
+    }
+
+    fn text_panel(&self, g: &Gfx, r: Rect) {
+        let t = &self.theme;
+        let note = Rect::new(r.x + 18.0, r.y + 44.0, r.w - 36.0, 22.0);
+        let lines = match &self.text {
+            TextScan::Done(lines) if !lines.is_empty() => lines,
+            TextScan::Running => {
+                return g.text(self.s.reading_text, Font::Caption, note, Align::Left, t.dim());
+            }
+            TextScan::Failed => {
+                return g.text(self.s.failed, Font::Caption, note, Align::Left, t.dim());
+            }
+            _ => return g.text(self.s.no_text, Font::Caption, note, Align::Left, t.dim()),
+        };
+        g.text(self.s.text_hint, Font::Caption, note, Align::Left, t.dim());
+        self.icon_button(g, Id::PanelCopy, '\u{E8C8}', false);
+        let over = self.mouse.and_then(|(x, y)| match self.hover {
+            Some(Id::Panel) => self.panel_line_at(x, y),
+            Some(Id::Canvas) => self.text_line_at(x, y),
+            _ => None,
+        });
+        let list = Rect::new(r.x, r.y + 74.0, r.w, r.h - 82.0);
+        g.clipped(list, 0.0, || {
+            for (i, line) in lines.iter().enumerate() {
+                let row = self.panel_row(i);
+                if row.bottom() < list.y || row.y > list.bottom() {
+                    continue;
+                }
+                if over == Some(i) {
+                    g.fill(row, 5.0, t.ink(0.075));
+                }
+                g.text(&line.text, Font::Body, row.inset_xy(8.0, 0.0), Align::Left, t.text());
+            }
+        });
+    }
+
+    // ---- Overlays ----
+
+    /// Card for things that float above the window.
+    fn flyout(&self, g: &Gfx, r: Rect, radius: f32) {
+        g.frosted(r, radius, self.theme.flyout());
+        g.stroke(r, radius, 1.0, self.theme.faint());
+    }
+
+    fn menu(&self, g: &Gfx, m: &Menu) {
+        self.flyout(g, m.rect, 8.0);
+        g.clipped(m.rect.inset(1.0), 0.0, || self.menu_items(g, m));
+    }
+
+    fn menu_items(&self, g: &Gfx, m: &Menu) {
+        let t = &self.theme;
+        for (i, item) in m.items.iter().enumerate() {
+            let r = m.row(i);
+            if r.bottom() < m.rect.y || r.y > m.rect.bottom() {
+                continue;
+            }
+            if item.line_above {
+                let y = r.y - crate::app::MENU_LINE / 2.0;
+                g.fill(Rect::new(m.rect.x + 1.0, y, m.rect.w - 2.0, 1.0), 0.0, t.faint());
+            }
+            if m.selected == Some(i) {
+                g.fill(r.inset_xy(0.0, 1.0), 5.0, t.ink(0.075));
+            }
+            let mut x = r.x + 12.0;
+            if let Some(icon) = item.icon {
+                let at = Rect::new(r.x + 9.0, r.y, 22.0, r.h);
+                let program = match item.action {
+                    Action::OpenWith(i) => self.program_icon(i),
+                    _ => None,
+                };
+                match program {
+                    Some(b) => g.image(b, at.inset_xy(1.0, 8.0)),
+                    None => g.icon(icon, Font::Icon, at, t.text()),
+                }
+                x = r.x + 41.0;
+            }
+            if let Some(on) = item.checked {
+                if on {
+                    let at = Rect::new(r.x + 9.0, r.y, 22.0, r.h);
+                    g.icon('\u{E73E}', Font::Icon, at, t.accent(1.0));
+                }
+                x = r.x + 41.0;
+            }
+            let label = Rect::new(x, r.y, r.right() - x - 10.0, r.h);
+            g.text(&item.label, Font::Body, label, Align::Left, t.text());
+            g.text(&item.keys, Font::Caption, label, Align::Right, t.dim());
+        }
+    }
+
+    fn toast(&self, g: &Gfx) {
+        let Some(s) = &self.toast else { return };
+        let w = (g.text_width(s, Font::Body) + 36.0).min(self.width() - 32.0);
+        let c = self.layout.canvas;
+        let r = Rect::new(c.center().0 - w / 2.0, c.bottom() - 56.0, w, 36.0);
+        self.flyout(g, r, 18.0);
+        g.text(s, Font::Body, r, Align::Center, self.theme.text());
+    }
+
+    fn tooltip(&self, g: &Gfx) {
+        let Some(id) = self.tip.filter(|id| self.hover == Some(*id) && self.menu.is_none()) else {
+            return;
+        };
+        let (Some(at), Some(s)) = (self.layout.rect(id), self.tip_text(id)) else { return };
+        let (w, h) = (g.text_width(&s, Font::Caption) + 20.0, 28.0);
+        let x = (at.center().0 - w / 2.0).clamp(6.0, (self.width() - w - 6.0).max(6.0));
+        let below = at.y < self.height() / 2.0;
+        let y = if below { at.bottom() + 8.0 } else { at.y - h - 8.0 };
+        let r = Rect::new(x, y, w, h);
+        self.flyout(g, r, 5.0);
+        g.text(&s, Font::Caption, r, Align::Center, self.theme.text());
+    }
+}
+
+/// "1:02:03"
+fn clock(seconds: f64) -> String {
+    let s = seconds.max(0.0) as u64;
+    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+/// Where a thumbnail takes the place of its picture.
+fn stand_in(thumb: &ID2D1Bitmap1, area: Rect) -> Rect {
+    // SAFETY: plain COM call on a live object.
+    let s = unsafe { thumb.GetSize() };
+    let k = (area.w / s.width).min(area.h / s.height);
+    let ((cx, cy), w, h) = (area.center(), s.width * k, s.height * k);
+    Rect::new(cx - w / 2.0, cy - h / 2.0, w, h)
+}
+
+/// Exact clockwise rotation; sines of floating-point angles would blur edges.
+fn quarter_turns(n: u8) -> Matrix3x2 {
+    let (m11, m12, m21, m22) = match n % 4 {
+        0 => (1.0, 0.0, 0.0, 1.0),
+        1 => (0.0, 1.0, -1.0, 0.0),
+        2 => (-1.0, 0.0, 0.0, -1.0),
+        _ => (0.0, -1.0, 1.0, 0.0),
+    };
+    Matrix3x2 { m11, m12, m21, m22, m31: 0.0, m32: 0.0 }
+}

@@ -1,0 +1,48 @@
+<p align="center"><img src="assets/app.svg" width="112" alt=""></p>
+<h1 align="center">Mite</h1>
+<p align="center">A small, fast viewer for pictures, GIFs and videos on Windows 11, written in Rust.</p>
+
+![A picture with the filmstrip](docs/viewer.png)
+
+- **Native.** Direct2D, DirectComposition and Mica. No web view, no framework.
+- **Viewer.** Zoom, filmstrip, slideshow, information about the picture, text recognition.
+- **Gallery.** All pictures by date or a single folder, in rows that keep the
+  shape of every picture or in squares; sorting, grouping, filters and search.
+- **GIFs and videos** play in place.
+- English and Russian.
+
+Mite is young. Expect rough edges.
+
+## Building
+
+You need Windows, [Rust](https://rustup.rs) 1.88 or newer and the Visual Studio
+Build Tools with a Windows SDK.
+
+```powershell
+cargo build --release
+.\target\release\mite.exe "C:\path\to\picture.jpg"
+```
+
+Without a path Mite opens the gallery. Pictures are decoded by Windows, so HEIC,
+AVIF, RAW and some videos may need an extension from the Microsoft Store.
+
+## Keys
+
+| Key | |
+| --- | --- |
+| `←` `→` | previous, next |
+| Wheel, `Ctrl`+wheel | zoom, leaf through (can be swapped in the settings) |
+| `0`, `1` | fit, actual size |
+| `R`, `Shift+R` | rotate |
+| `F`, `F5` | full screen, slideshow |
+| `G`, `Ctrl+F` | gallery, search |
+| `T`, `I`, `O` | filmstrip, information, text in the picture |
+| `Ctrl+,` | settings |
+
+## Licence
+
+[AGPL-3.0](LICENSE): you may use, change and share Mite, as long as whatever you
+make of it comes with its source code under the same licence.
+
+Mite is an independent project, not affiliated with or endorsed
+by Microsoft. Windows is a trademark of the Microsoft group of companies.

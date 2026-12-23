@@ -1,0 +1,133 @@
+//! A fast photo viewer for Windows 11.
+//!
+//! `window` owns the window and feeds input to `app`, which holds the state.
+//! `ui` and `view` compute where things go, `paint` draws them with `gfx`.
+//! `loader` runs `decode`, `ocr` and `folder` on background threads, and
+//! `shell` talks to the rest of Windows.
+
+#![windows_subsystem = "windows"]
+
+mod app;
+mod catalog;
+mod decode;
+mod field;
+mod folder;
+mod gallery;
+mod gfx;
+mod i18n;
+mod loader;
+mod ocr;
+mod paint;
+#[cfg(test)]
+mod scenes;
+mod settings;
+mod shell;
+mod sizes;
+mod trace;
+mod ui;
+mod video;
+mod view;
+mod window;
+
+use std::path::PathBuf;
+
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, MB_ICONERROR, MessageBoxW, SM_CXSCREEN, SM_CYSCREEN,
+};
+use windows::core::{HSTRING, Result, w};
+
+use catalog::{Place, Query};
+use loader::{Job, Loader};
+
+/// Shown to people.
+pub const APP_NAME: &str = "Mite";
+/// Names the settings folder.
+pub const APP_ID: &str = "mite";
+
+fn main() {
+    let mut path = None;
+    for arg in std::env::args_os().skip(1) {
+        // Prints how long starting took, then exits.
+        if arg == "--bench" {
+            trace::enable();
+        } else {
+            path = Some(PathBuf::from(arg));
+        }
+    }
+    if let Err(e) = run(path) {
+        fatal(&e);
+    }
+}
+
+fn run(path: Option<PathBuf>) -> Result<()> {
+    trace::mark("main");
+    // SAFETY: first COM call of this thread; plain queries.
+    let screen = unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        (GetSystemMetrics(SM_CXSCREEN) as u32, GetSystemMetrics(SM_CYSCREEN) as u32)
+    };
+
+    // Decoding starts before there is even a window.
+    let loader = Loader::new(screen);
+    let path = path.map(|p| std::path::absolute(&p).unwrap_or(p));
+    let settings = settings::Settings::load();
+    let gallery = |place| Job::Gallery(Query { place, how: settings.how.clone(), known: None });
+    let first = match &path {
+        Some(p) if p.is_dir() => gallery(Place::Folder(p.clone())),
+        Some(p) if folder::is_video(p) => Job::Thumb(p.clone(), loader::THUMBS[0]),
+        Some(p) => Job::Preview(p.clone()),
+        None => gallery(Place::Home),
+    };
+    loader.urgent(first.clone());
+    let dark = shell::dark_mode();
+    let hwnd = window::create(&settings, dark)?;
+    let painted = window::set_backdrop(hwnd, settings.backdrop);
+    let mica = painted && settings.backdrop != settings::Backdrop::Plain;
+    trace::mark("window created");
+
+    let theme = paint::Theme { dark, accent: shell::accent(dark), mica };
+    let maximized = settings.maximized;
+    let mut app = app::App::new(loader, i18n::strings(), theme, settings);
+    app.expect(first);
+    match path {
+        Some(p) => app.open(p),
+        None => app.open_gallery(Place::Home),
+    }
+    window::start(hwnd, app, maximized)?;
+    window::message_loop();
+    Ok(())
+}
+
+pub fn fonts() -> Result<std::rc::Rc<gfx::Fonts>> {
+    gfx::Fonts::new(is_windows_11()).map(std::rc::Rc::new)
+}
+
+fn is_windows_11() -> bool {
+    let mut buf = [0u16; 16];
+    let mut len = size_of_val(&buf) as u32;
+    // SAFETY: `len` holds the size of `buf` in bytes.
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
+            w!("CurrentBuildNumber"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut len),
+        )
+    };
+    let text = String::from_utf16_lossy(&buf);
+    r.is_ok() && text.trim_end_matches('\0').parse::<u32>().is_ok_and(|build| build >= 22000)
+}
+
+/// Reports an error there is no way to continue from.
+pub fn fatal(e: &windows::core::Error) -> ! {
+    // SAFETY: the strings outlive the call.
+    unsafe {
+        MessageBoxW(None, &HSTRING::from(e.message()), &HSTRING::from(APP_NAME), MB_ICONERROR);
+    }
+    std::process::exit(1)
+}
