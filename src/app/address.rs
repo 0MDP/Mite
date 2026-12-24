@@ -4,9 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use super::{Action, App, Crumb, Effect, MenuItem, Timer};
-use crate::catalog::Place;
+use crate::catalog::{Place, within};
 use crate::field::Edit;
-use crate::gfx::Font;
+use crate::gfx::{Font, Icon, Symbol};
 use crate::loader::Job;
 use crate::ui::{Id, Rect};
 use crate::{folder, shell};
@@ -20,14 +20,16 @@ const MAX_OFFERS: usize = 12;
 pub struct Usual {
     dir: PathBuf,
     label: String,
-    icon: char,
+    icon: Symbol,
+    /// Listed below the path.
+    offered: bool,
 }
 
 /// Something to choose from the list below the path.
 struct Offer {
     dir: PathBuf,
     label: String,
-    icon: char,
+    icon: Icon,
     /// Starts another part of the list.
     line_above: bool,
 }
@@ -36,25 +38,43 @@ impl App {
     fn usual(&self) -> &[Usual] {
         self.usual.get_or_init(|| {
             let s = self.s;
-            let kinds = [
-                (s.pictures, '\u{E8B9}'),
-                (s.all_videos, '\u{E714}'),
-                (s.downloads, '\u{E896}'),
-                (s.desktop, '\u{E7F4}'),
+            let known = [
+                (s.pictures, Symbol::FolderPictures),
+                (s.all_videos, Symbol::FolderVideos),
+                (s.downloads, Symbol::FolderDownloads),
+                (s.desktop, Symbol::Desktop),
+                (s.documents, Symbol::FolderDocuments),
+                (s.music, Symbol::FolderMusic),
+                // These go by their own names.
+                ("", Symbol::FolderUser),
+                ("", Symbol::FolderCloud),
             ];
-            let all = shell::usual_folders().into_iter().zip(kinds);
-            all.filter_map(|(dir, (label, icon))| {
-                Some(Usual { dir: dir?, label: label.to_owned(), icon })
+            let offered = shell::usual_folders().map(|dir| (dir, true));
+            let others = shell::other_folders().map(|dir| (dir, false));
+            let all = offered.into_iter().chain(others).zip(known);
+            all.filter_map(|((dir, offered), (label, icon))| {
+                let dir = dir?;
+                let label = if label.is_empty() { name(&dir) } else { label.to_owned() };
+                Some(Usual { dir, label, icon, offered })
             })
             .collect()
         })
     }
 
     /// Name and icon of a folder inside a gallery.
-    pub fn folder_label(&self, dir: &Path) -> (String, char) {
+    pub fn folder_label(&self, dir: &Path) -> (String, Symbol) {
         match self.usual().iter().find(|u| u.dir == dir) {
             Some(u) => (u.label.clone(), u.icon),
-            None => (name(dir), '\u{E8B7}'),
+            None => {
+                let name = name(dir);
+                let icon = match () {
+                    _ if dir.parent().is_none() && shell::is_removable(dir) => Symbol::Usb,
+                    _ if dir.parent().is_none() => Symbol::Drive,
+                    _ if is_cloud(&name) => Symbol::FolderCloud,
+                    _ => Symbol::Folder,
+                };
+                (name, icon)
+            }
         }
     }
 
@@ -111,6 +131,7 @@ impl App {
                     Some((of, folders)) if *of == dir => folders
                         .iter()
                         .filter(|f| name(f).to_lowercase().starts_with(&start))
+                        .filter(|f| !self.is_excluded(f))
                         .take(MAX_OFFERS)
                         .map(|f| self.offer_of(f))
                         .collect(),
@@ -137,10 +158,11 @@ impl App {
             let keys = if typed.contains(['\\', '/']) || o.dir.parent().is_none() {
                 String::new()
             } else {
-                self.shortened(&whole, room - self.width_of(&o.label, Font::Body))
+                let room = room - self.width_of(&o.label, Font::Body);
+                shortened(&whole, room, |s| self.width_of(s, Font::Caption))
             };
             MenuItem {
-                icon: Some(o.icon.into()),
+                icon: Some(o.icon),
                 label: o.label,
                 keys,
                 action: Action::Offer(i),
@@ -152,24 +174,29 @@ impl App {
         self.open_menu(Id::Path, items);
     }
 
+    /// Not to be mentioned to somebody who looks for folders.
+    fn is_excluded(&self, dir: &Path) -> bool {
+        self.excluded.iter().any(|e| within(dir, e))
+    }
+
     fn offer_of(&self, dir: &Path) -> Offer {
         let (label, icon) = self.folder_label(dir);
-        Offer { dir: dir.to_owned(), label, icon, line_above: false }
+        Offer { dir: dir.to_owned(), label, icon: icon.into(), line_above: false }
     }
 
     /// Recent folders, the usual ones and the drives.
     fn first_offers(&self, typed: &str) -> Vec<Offer> {
-        let recent = self.recent.iter().map(|d| Offer { icon: '\u{E81C}', ..self.offer_of(d) });
-        let usual = self.usual().iter().map(|u| self.offer_of(&u.dir));
-        let drives =
-            shell::drives().into_iter().map(|d| Offer { icon: '\u{EDA2}', ..self.offer_of(&d) });
+        let recent =
+            self.recent.iter().map(|d| Offer { icon: '\u{E81C}'.into(), ..self.offer_of(d) });
+        let usual = self.usual().iter().filter(|u| u.offered).map(|u| self.offer_of(&u.dir));
+        let drives = shell::drives().into_iter().map(|d| self.offer_of(&d));
         let mut out: Vec<Offer> = Vec::new();
         for part in [recent.collect(), usual.collect(), drives.collect::<Vec<_>>()] {
             let begins = out.len();
             for o in part {
                 let fits = o.label.to_lowercase().contains(typed)
                     || o.dir.to_string_lossy().to_lowercase().contains(typed);
-                if fits && out.iter().all(|known| known.dir != o.dir) {
+                if fits && !self.is_excluded(&o.dir) && out.iter().all(|known| known.dir != o.dir) {
                     out.push(Offer { line_above: begins > 0 && out.len() == begins, ..o });
                 }
             }
@@ -179,17 +206,6 @@ impl App {
 
     fn width_of(&self, s: &str, font: Font) -> f32 {
         self.gfx.as_ref().map_or(0.0, |g| g.text_width(s, font))
-    }
-
-    /// The end of a path, as much of it as there is room for.
-    fn shortened(&self, path: &str, room: f32) -> String {
-        if self.width_of(path, Font::Caption) <= room {
-            return path.to_owned();
-        }
-        let ends = path.char_indices().filter(|(_, c)| *c == '\\').map(|(i, _)| i);
-        ends.map(|i| format!("…{}", &path[i..]))
-            .find(|s| self.width_of(s, Font::Caption) <= room)
-            .unwrap_or_default()
     }
 
     /// The folders inside another one have been found.
@@ -237,8 +253,8 @@ impl App {
     }
 
     fn go_to(&mut self, dir: PathBuf) {
-        let usual = self.usual().iter().any(|u| u.dir == dir);
-        if !usual && dir.parent().is_some() {
+        let usual = self.usual().iter().any(|u| u.offered && u.dir == dir);
+        if !usual && !self.is_excluded(&dir) && dir.parent().is_some() {
             self.recent.retain(|d| *d != dir);
             self.recent.insert(0, dir.clone());
             self.recent.truncate(MAX_RECENT);
@@ -269,6 +285,32 @@ fn name(dir: &Path) -> String {
         Some(n) => n.to_string_lossy().into_owned(),
         None => dir.display().to_string().trim_end_matches('\\').to_owned(),
     }
+}
+
+/// The end of a path, as much of it as there is room for.
+pub fn shortened(path: &str, room: f32, width: impl Fn(&str) -> f32) -> String {
+    if width(path) <= room {
+        return path.to_owned();
+    }
+    let ends = path.char_indices().filter(|(_, c)| *c == '\\').map(|(i, _)| i);
+    ends.map(|i| format!("…{}", &path[i..])).find(|s| width(s) <= room).unwrap_or_default()
+}
+
+/// Whether a folder with this name is kept in step with one on the internet.
+fn is_cloud(name: &str) -> bool {
+    const NAMES: [&str; 9] = [
+        "dropbox",
+        "google drive",
+        "googledrive",
+        "icloud drive",
+        "iclouddrive",
+        "icloud photos",
+        "icloudphotos",
+        "yandexdisk",
+        "yandex.disk",
+    ];
+    let name = name.to_lowercase();
+    name.starts_with("onedrive") || name == "яндекс.диск" || NAMES.contains(&name.as_str())
 }
 
 /// "Copy as path" in File Explorer adds quotation marks.

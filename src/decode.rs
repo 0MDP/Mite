@@ -139,7 +139,7 @@ fn read(src: &IWICBitmapSource) -> Result<Pixels> {
     Ok(Pixels { w, h, data })
 }
 
-fn convert(
+pub fn convert(
     f: &IWICImagingFactory,
     src: &IWICBitmapSource,
     format: &GUID,
@@ -159,6 +159,20 @@ fn convert(
     }
 }
 
+/// A copy that is no longer than `side`.
+pub fn shrunk(f: &IWICImagingFactory, p: &Pixels, side: u32) -> Result<Pixels> {
+    if p.w.max(p.h) <= side {
+        return Ok(p.clone());
+    }
+    let (w, h) = fit((p.w, p.h), (side, side));
+    // SAFETY: plain COM calls on live objects; the data matches the size.
+    unsafe {
+        let format = &GUID_WICPixelFormat32bppPBGRA;
+        let all = f.CreateBitmapFromMemory(p.w, p.h, format, p.w * 4, &p.data)?;
+        read(&scale(f, &all.cast()?, (w, h))?)
+    }
+}
+
 pub fn from_icon(f: &IWICImagingFactory, icon: HICON) -> Result<Pixels> {
     // SAFETY: the caller owns the icon, which is only read.
     let src: IWICBitmapSource = unsafe { f.CreateBitmapFromHICON(icon)?.cast()? };
@@ -173,19 +187,25 @@ fn scale(
     // SAFETY: plain COM calls on live objects.
     unsafe {
         let s = f.CreateBitmapScaler()?;
-        s.Initialize(src, w, h, WICBitmapInterpolationModeFant)?;
+        let larger = size_of(src)?.0 < w;
+        let mode = if larger {
+            WICBitmapInterpolationModeHighQualityCubic
+        } else {
+            WICBitmapInterpolationModeFant
+        };
+        s.Initialize(src, w, h, mode)?;
         s.cast()
     }
 }
 
-fn metadata(reader: &IWICMetadataQueryReader, name: PCWSTR) -> Option<PROPVARIANT> {
+pub fn metadata(reader: &IWICMetadataQueryReader, name: PCWSTR) -> Option<PROPVARIANT> {
     let mut v = PROPVARIANT::default();
     // SAFETY: `v` is a valid, initialised PROPVARIANT.
     unsafe { reader.GetMetadataByName(name, &mut v).ok()? };
     Some(v)
 }
 
-fn open(f: &IWICImagingFactory, path: &Path) -> Result<IWICBitmapDecoder> {
+pub fn open(f: &IWICImagingFactory, path: &Path) -> Result<IWICBitmapDecoder> {
     // SAFETY: the string outlives the call.
     unsafe {
         f.CreateDecoderFromFilename(
@@ -198,7 +218,7 @@ fn open(f: &IWICImagingFactory, path: &Path) -> Result<IWICBitmapDecoder> {
 }
 
 /// The frame to show: icons hold several sizes, of which the largest is wanted.
-fn main_frame(d: &IWICBitmapDecoder, container: &GUID) -> Result<IWICBitmapFrameDecode> {
+pub fn main_frame(d: &IWICBitmapDecoder, container: &GUID) -> Result<IWICBitmapFrameDecode> {
     // SAFETY: plain COM calls on live objects.
     unsafe {
         if *container != GUID_ContainerFormatIco {
@@ -215,7 +235,7 @@ fn main_frame(d: &IWICBitmapDecoder, container: &GUID) -> Result<IWICBitmapFrame
     }
 }
 
-fn orientation(frame: &IWICBitmapFrameDecode, container: &GUID) -> Orientation {
+pub fn orientation(frame: &IWICBitmapFrameDecode, container: &GUID) -> Orientation {
     // The HEIF decoder returns upright pixels already; the EXIF value next to
     // them is informative only and applying it would turn them twice.
     if *container == GUID_ContainerFormatHeif {
@@ -232,7 +252,7 @@ fn orientation(frame: &IWICBitmapFrameDecode, container: &GUID) -> Orientation {
 }
 
 /// The embedded RGB profile, if it says anything else than sRGB.
-fn profile(f: &IWICImagingFactory, frame: &IWICBitmapFrameDecode) -> Option<Vec<u8>> {
+pub fn profile(f: &IWICImagingFactory, frame: &IWICBitmapFrameDecode) -> Option<Vec<u8>> {
     // SAFETY: the slices describe valid memory for each call.
     unsafe {
         let mut contexts = [f.CreateColorContext().ok(), f.CreateColorContext().ok()];
@@ -260,6 +280,45 @@ fn profile(f: &IWICImagingFactory, frame: &IWICBitmapFrameDecode) -> Option<Vec<
 /// Whether the profile calls itself sRGB, in ASCII or UTF-16.
 fn names_srgb(icc: &[u8]) -> bool {
     icc.windows(4).any(|w| w == b"sRGB") || icc.windows(8).any(|w| w == b"\0s\0R\0G\0B")
+}
+
+/// The pixels of a picture in another size, or in its own.
+pub fn resized(f: &IWICImagingFactory, src: &IWICBitmapSource, want: (u32, u32)) -> Result<Pixels> {
+    let bgra = &GUID_WICPixelFormat32bppPBGRA;
+    if want == size_of(src)? {
+        return read(&convert(f, src, bgra)?);
+    }
+    // SAFETY: plain COM call on a live object.
+    let format = unsafe { src.GetPixelFormat()? };
+    let opaque =
+        [GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat8bppGray, GUID_WICPixelFormat32bppCMYK]
+            .contains(&format);
+    if opaque {
+        // Scaling the decoder's own output lets JPEG skip most of the work.
+        read(&convert(f, &scale(f, src, want)?, bgra)?)
+    } else {
+        // Transparent edges only average correctly once premultiplied.
+        read(&scale(f, &convert(f, src, bgra)?, want)?)
+    }
+}
+
+/// A picture from the contents of a file, with its longer side at most `side`.
+pub fn from_memory(
+    f: &IWICImagingFactory,
+    data: &[u8],
+    side: u32,
+) -> Result<(Pixels, Option<Vec<u8>>)> {
+    // SAFETY: the stream only reads, and is gone before the data is.
+    unsafe {
+        let stream = f.CreateStream()?;
+        stream.InitializeFromMemory(data)?;
+        let d =
+            f.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        let frame = d.GetFrame(0)?;
+        let src: IWICBitmapSource = frame.cast()?;
+        let size = fit(size_of(&src)?, (side, side));
+        Ok((resized(f, &src, size)?, profile(f, &frame)))
+    }
 }
 
 /// Decodes a picture, no larger than `bound` if one is given.
@@ -290,27 +349,7 @@ fn decode_inner(f: &IWICImagingFactory, path: &Path, bound: Option<(u32, u32)>) 
         Pixels { w: size.0, h: size.1, data: Vec::new() }
     } else {
         let bound = bound.map_or((MAX_SIDE, MAX_SIDE), |b| orientation.apply_size(b));
-        let want = fit(size, bound);
-        let bgra = &GUID_WICPixelFormat32bppPBGRA;
-        if want == size {
-            read(&convert(f, &src, bgra)?)?
-        } else {
-            // SAFETY: plain COM call on a live object.
-            let format = unsafe { src.GetPixelFormat()? };
-            let opaque = [
-                GUID_WICPixelFormat24bppBGR,
-                GUID_WICPixelFormat8bppGray,
-                GUID_WICPixelFormat32bppCMYK,
-            ]
-            .contains(&format);
-            if opaque {
-                // Scaling the decoder's own output lets JPEG skip most of the work.
-                read(&convert(f, &scale(f, &src, want)?, bgra)?)?
-            } else {
-                // Transparent edges only average correctly once premultiplied.
-                read(&scale(f, &convert(f, &src, bgra)?, want)?)?
-            }
-        }
+        resized(f, &src, fit(size, bound))?
     };
     Ok(Decoded {
         size,

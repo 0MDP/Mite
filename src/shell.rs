@@ -5,6 +5,9 @@
 //! be called while the application state is borrowed.
 
 use std::ffi::c_void;
+use std::fs::{File, FileTimes};
+use std::io::Write;
+use std::os::windows::fs::FileTimesExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -17,24 +20,29 @@ use windows::Win32::Globalization::{
     DATE_LONGDATE, GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS,
 };
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::Storage::FileSystem::GetLogicalDrives;
+use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IBindCtx, IDataObject,
 };
 use windows::Win32::System::DataExchange::*;
+use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::System::Ole::{
+    CF_DIB, CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_LINK, IDropSource, OleInitialize,
+    OleUninitialize,
+};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_ANY, RegGetValueW};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::Common::{COMDLG_FILTERSPEC, ITEMIDLIST};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON, SW_SHOWNORMAL};
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, PWSTR, Result, factory, w};
 use windows_collections::IIterable;
 
 use crate::decode::{self, Pixels};
+use crate::export::{self, Format};
 use crate::folder;
 
 fn hs(p: &Path) -> HSTRING {
@@ -94,6 +102,14 @@ pub fn thumbnail(path: &Path, side: i32) -> Option<Pixels> {
     }
 }
 
+/// Has Windows load what its thumbnails need: the first one takes far longer
+/// than the others. Any file will do.
+pub fn prepare_thumbnails() {
+    if let Ok(own) = std::env::current_exe() {
+        thumbnail(&own, 16);
+    }
+}
+
 /// Length of a video in seconds.
 pub fn duration(path: &Path) -> Option<f64> {
     const MEDIA_DURATION: PROPERTYKEY =
@@ -131,10 +147,22 @@ pub fn open_dialog(owner: HWND, label: &str) -> Option<PathBuf> {
     }
 }
 
-/// Moves a file to the Recycle Bin. Windows itself warns when the file is on
-/// a drive without one. Returns whether the file is gone.
-pub fn recycle(owner: HWND, path: &Path) -> bool {
-    let run = || -> Result<bool> {
+/// Lets the user choose a folder.
+pub fn folder_dialog(owner: HWND) -> Option<PathBuf> {
+    // SAFETY: plain COM calls on a live object.
+    unsafe {
+        let d: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        d.SetOptions(d.GetOptions().ok()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+        d.Show(Some(owner)).ok()?;
+        Some(PathBuf::from(take(d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?)))
+    }
+}
+
+/// Moves files to the Recycle Bin. Windows itself warns when a file is on a
+/// drive without one. Some may still be there afterwards.
+pub fn recycle(owner: HWND, paths: &[PathBuf]) {
+    let run = || -> Result<()> {
         // SAFETY: plain COM calls on live objects.
         unsafe {
             let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
@@ -142,12 +170,94 @@ pub fn recycle(owner: HWND, path: &Path) -> bool {
             op.SetOperationFlags(
                 FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE,
             )?;
-            op.DeleteItem(&item(path)?, None::<&IFileOperationProgressSink>)?;
-            op.PerformOperations()?;
-            Ok(!op.GetAnyOperationsAborted()?.as_bool())
+            for file in paths.iter().flat_map(|p| item(p)) {
+                op.DeleteItem(&file, None::<&IFileOperationProgressSink>)?;
+            }
+            op.PerformOperations()
         }
     };
-    run().unwrap_or(false) && !path.exists()
+    let _ = run();
+}
+
+/// A finished file that only has to be written.
+pub struct Save {
+    pub data: Arc<Vec<u8>>,
+    /// The picture it was made from.
+    pub path: PathBuf,
+    pub format: Format,
+    /// Takes the place of that picture, which goes to the Recycle Bin.
+    pub replace: bool,
+}
+
+/// Returns where the file is now; `None` if the user would not let the old one go.
+pub fn save(owner: HWND, s: &Save) -> std::io::Result<Option<PathBuf>> {
+    let write = |to: &Path| {
+        // Never over something that is there.
+        let mut file = File::options().write(true).create_new(true).open(to)?;
+        let written = file.write_all(&s.data).and_then(|()| file.sync_all());
+        drop(file);
+        if written.is_err() {
+            let _ = std::fs::remove_file(to);
+        }
+        written
+    };
+    if !s.replace {
+        let to = export::free_name(&s.path, s.format);
+        return write(&to).map(|()| Some(to));
+    }
+    let mut name = s.path.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let new = s.path.with_file_name(name);
+    let created = std::fs::metadata(&s.path)?.created();
+    write(&new)?;
+    recycle(owner, std::slice::from_ref(&s.path));
+    if s.path.exists() {
+        std::fs::remove_file(&new)?;
+        return Ok(None);
+    }
+    let mut to = s.path.clone();
+    if std::fs::rename(&new, &to).is_err() {
+        // Something else has taken the name; what was made must not get lost.
+        to = export::free_name(&s.path, s.format);
+        std::fs::rename(&new, &to)?;
+    }
+    if let (Ok(created), Ok(file)) = (created, File::options().write(true).open(&to)) {
+        let _ = file.set_times(FileTimes::new().set_created(created));
+    }
+    Ok(Some(to))
+}
+
+/// What File Explorer hands over when these files are dragged.
+fn data_object(paths: &[PathBuf]) -> Result<IDataObject> {
+    // SAFETY: plain COM calls; the item lists are freed after use.
+    unsafe {
+        let mut lists: Vec<*const ITEMIDLIST> = Vec::new();
+        for p in paths {
+            let mut list = std::ptr::null_mut();
+            if SHParseDisplayName(&hs(p), None::<&IBindCtx>, &mut list, 0, None).is_ok() {
+                lists.push(list);
+            }
+        }
+        let made = SHCreateShellItemArrayFromIDLists(&lists)
+            .and_then(|all| all.BindToHandler(None::<&IBindCtx>, &BHID_DataObject));
+        lists.into_iter().for_each(|list| ILFree(Some(list)));
+        made
+    }
+}
+
+/// Lets the user drop files on another program. Returns when that is done.
+pub fn drag(owner: HWND, paths: &[PathBuf]) -> Result<()> {
+    // SAFETY: called on the thread of the window, with a button held down.
+    unsafe {
+        // Only needed for this; costs nothing the second time.
+        OleInitialize(None)?;
+        let data = data_object(paths);
+        // Never moved: whoever looks at pictures does not mean to lose them.
+        let allowed = DROPEFFECT_COPY | DROPEFFECT_LINK;
+        let done = data.and_then(|d| SHDoDragDrop(Some(owner), &d, None::<&IDropSource>, allowed));
+        OleUninitialize();
+        done.map(|_| ())
+    }
 }
 
 fn execute(owner: HWND, verb: PCWSTR, file: &HSTRING, args: &HSTRING) -> bool {
@@ -211,10 +321,18 @@ pub fn picture_roots() -> Vec<PathBuf> {
 
 /// Pictures, videos, downloads and the desktop, wherever the user keeps them.
 pub fn usual_folders() -> [Option<PathBuf>; 4] {
-    let folders = [FOLDERID_Pictures, FOLDERID_Videos, FOLDERID_Downloads, FOLDERID_Desktop];
-    // SAFETY: the returned strings are freed by `take`.
-    let path = |id| unsafe { SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None).ok().map(take) };
-    folders.map(|id| path(id).map(PathBuf::from))
+    [FOLDERID_Pictures, FOLDERID_Videos, FOLDERID_Downloads, FOLDERID_Desktop].map(known_folder)
+}
+
+/// Documents, music, the user's own folder and OneDrive.
+pub fn other_folders() -> [Option<PathBuf>; 4] {
+    [FOLDERID_Documents, FOLDERID_Music, FOLDERID_Profile, FOLDERID_SkyDrive].map(known_folder)
+}
+
+fn known_folder(id: GUID) -> Option<PathBuf> {
+    // SAFETY: the returned string is freed by `take`.
+    let path = unsafe { SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None).ok().map(take) };
+    path.map(PathBuf::from)
 }
 
 /// The roots of all drives.
@@ -223,6 +341,59 @@ pub fn drives() -> Vec<PathBuf> {
     let there = unsafe { GetLogicalDrives() };
     let letters = ('A'..='Z').enumerate().filter(|(n, _)| there >> n & 1 == 1);
     letters.map(|(_, c)| PathBuf::from(format!("{c}:\\"))).collect()
+}
+
+/// Something with a letter of its own.
+pub struct Drive {
+    pub root: PathBuf,
+    /// What its owner calls it; may be empty.
+    pub name: String,
+    pub removable: bool,
+}
+
+fn drive_type(root: &Path) -> u32 {
+    // SAFETY: the string outlives the call.
+    unsafe { GetDriveTypeW(&hs(root)) }
+}
+
+/// Whether this is a USB stick or a memory card.
+pub fn is_removable(root: &Path) -> bool {
+    const REMOVABLE: u32 = 2;
+    drive_type(root) == REMOVABLE
+}
+
+/// Drives with something in them. May have to wait for one to wake up.
+pub fn ready_drives() -> Vec<Drive> {
+    const REMOTE: u32 = 4;
+    // SAFETY: only keeps Windows from asking for a disk, on this thread.
+    let _ = unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, None) };
+    let ready = |root: PathBuf| {
+        let mut name = [0u16; 261];
+        // A server that is gone would keep us waiting for its name.
+        let name = if drive_type(&root) == REMOTE {
+            String::new()
+        } else {
+            // SAFETY: string and buffer outlive the call.
+            unsafe {
+                GetVolumeInformationW(&hs(&root), Some(&mut name), None, None, None, None).ok()?;
+            }
+            let end = name.iter().position(|c| *c == 0).unwrap_or(0);
+            String::from_utf16_lossy(&name[..end])
+        };
+        Some(Drive { removable: is_removable(&root), name, root })
+    };
+    drives().into_iter().filter_map(ready).collect()
+}
+
+/// Whether this is the folder of the user, with everything else in it.
+pub fn is_own_folder(dir: &Path) -> bool {
+    known_folder(FOLDERID_Profile).is_some_and(|own| own == dir)
+}
+
+/// What a user would look for in there.
+pub fn usual_in_own() -> Vec<PathBuf> {
+    let others = [FOLDERID_Documents, FOLDERID_Music].map(known_folder);
+    usual_folders().into_iter().chain(others).flatten().filter(|dir| dir.is_dir()).collect()
 }
 
 /// A program that can open a file.
@@ -399,15 +570,15 @@ pub fn copy_text(owner: HWND, text: &str) -> bool {
     Clipboard::open(owner).and_then(|c| c.put(CF_UNICODETEXT.0.into(), &[&bytes])).is_ok()
 }
 
-/// Offers the file (for folders and chats) and its pixels (for editors), which
-/// a video does not have.
-pub fn copy_picture(owner: HWND, path: &Path, picture: Option<&Pixels>) -> bool {
+/// Offers files (for folders and chats) and the pixels of a picture (for editors).
+pub fn copy_picture(owner: HWND, paths: &[PathBuf], picture: Option<&Pixels>) -> bool {
     use std::os::windows::ffi::OsStrExt;
     let run = || -> Result<()> {
         let c = Clipboard::open(owner)?;
         // DROPFILES: offset of the list, point (2), non-client flag, wide characters.
         let drop: Vec<u8> = [20u32, 0, 0, 0, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let list = utf16_bytes(path.as_os_str().encode_wide().chain([0, 0]));
+        let names = paths.iter().flat_map(|p| p.as_os_str().encode_wide().chain([0]));
+        let list = utf16_bytes(names.chain([0]));
         c.put(CF_HDROP.0.into(), &[&drop, &list])?;
 
         let Some(picture) = picture else { return Ok(()) };

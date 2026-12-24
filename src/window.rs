@@ -24,7 +24,7 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
 
-use crate::app::{Action, App, Effect, Timer};
+use crate::app::{Action, App, Effect, Step, Timer};
 use crate::field::Edit;
 use crate::gfx::{self, Composition, Fonts, Gfx, Kind};
 use crate::loader::WM_LOADED;
@@ -51,6 +51,9 @@ struct Output {
 thread_local! {
     static OUTPUT: RefCell<Option<Output>> = const { RefCell::new(None) };
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// When each timer is due. Windows only delivers its own timers while there is
+    /// nothing to draw, so while a video plays they are looked after here.
+    static DUE: RefCell<Vec<(Timer, Instant)>> = const { RefCell::new(Vec::new()) };
     /// Style and placement to go back to from full screen.
     static WINDOWED: RefCell<Option<(isize, WINDOWPLACEMENT)>> = const { RefCell::new(None) };
 }
@@ -96,9 +99,11 @@ fn run(hwnd: HWND, effect: Effect) {
             }
             Effect::SetTimer(t, d) => {
                 SetTimer(Some(hwnd), t as usize, d.as_millis() as u32, None);
+                set_due(t, Some(Instant::now() + d));
             }
             Effect::StopTimer(t) => {
                 let _ = KillTimer(Some(hwnd), t as usize);
+                set_due(t, None);
             }
             Effect::Capture(true) => {
                 SetCapture(hwnd);
@@ -112,9 +117,21 @@ fn run(hwnd: HWND, effect: Effect) {
                     with(hwnd, |a| a.open(p));
                 }
             }
-            Effect::Recycle(p) => {
-                if shell::recycle(hwnd, &p) {
-                    with(hwnd, |a| a.on_deleted(&p));
+            Effect::AskFolder => {
+                if let Some(dir) = shell::folder_dialog(hwnd) {
+                    with(hwnd, |a| a.exclude(dir));
+                }
+            }
+            Effect::SaveSettings => save_settings(hwnd),
+            Effect::Save(s) => {
+                let saved = shell::save(hwnd, &s);
+                ok = saved.is_ok();
+                with(hwnd, |a| a.on_saved(s.path, saved.ok().flatten()));
+            }
+            Effect::Recycle(files) => {
+                shell::recycle(hwnd, &files);
+                for p in files.iter().filter(|p| !p.exists()) {
+                    with(hwnd, |a| a.on_deleted(p));
                 }
                 with(hwnd, |a| a.resume_video());
             }
@@ -154,8 +171,16 @@ fn run(hwnd: HWND, effect: Effect) {
                     with(hwnd, |a| a.type_text(&t));
                 }
             }
-            Effect::CopyPicture(p, pixels) => {
-                ok = shell::copy_picture(hwnd, &p, pixels.as_ref());
+            Effect::DragOut(files) => {
+                // Dropped here again, they would be opened.
+                DragAcceptFiles(hwnd, false);
+                ok = shell::drag(hwnd, &files).is_ok();
+                DragAcceptFiles(hwnd, true);
+                // Where the pointer is now, nobody has told us.
+                with(hwnd, |a| a.on_mouse_leave());
+            }
+            Effect::CopyFiles(files, pixels) => {
+                ok = shell::copy_picture(hwnd, &files, pixels.as_ref());
                 if ok {
                     with(hwnd, |a| a.notify(a.s.copied));
                 }
@@ -183,11 +208,11 @@ fn run(hwnd: HWND, effect: Effect) {
             Effect::Play(p) => {
                 let device = |a: &mut App| {
                     let g = a.gfx.as_ref().filter(|g| g.kind == Kind::Hardware);
-                    g.map(|g| g.device.clone())
+                    (g.map(|g| g.device.clone()), a.autoplay)
                 };
-                let device = with(hwnd, device).flatten();
+                let (device, start) = with(hwnd, device).unwrap_or_default();
                 // Some videos can be decoded only without the graphics card.
-                let player = Player::new(hwnd, &p, device, true);
+                let player = Player::new(hwnd, &p, device, start);
                 with(hwnd, |a| a.on_player(p, player));
             }
             Effect::KeepAwake => {
@@ -198,6 +223,19 @@ fn run(hwnd: HWND, effect: Effect) {
     if !ok {
         with(hwnd, |a| a.notify(a.s.failed));
     }
+}
+
+fn set_due(t: Timer, at: Option<Instant>) {
+    DUE.with_borrow_mut(|due| {
+        due.retain(|(other, _)| *other != t);
+        due.extend(at.map(|at| (t, at)));
+    });
+}
+
+/// Timers whose message has not come although it is time.
+fn overdue() -> Vec<Timer> {
+    let now = Instant::now();
+    DUE.with_borrow(|due| due.iter().filter(|(_, at)| *at <= now).map(|(t, _)| *t).collect())
 }
 
 unsafe fn toggle_fullscreen(hwnd: HWND) {
@@ -351,15 +389,9 @@ fn place(hwnd: HWND, s: &Settings) {
     }
 }
 
-/// Connects state and window, draws the first frame and shows the window.
-pub fn start(hwnd: HWND, app: App, maximized: bool) -> Result<()> {
-    app.loader.attach(hwnd);
-    APP.with(|a| *a.borrow_mut() = Some(app));
-    let output = Output { composition: Composition::new(hwnd)?, fonts: crate::fonts()? };
-    OUTPUT.with(|o| *o.borrow_mut() = Some(output));
-    use_renderer(hwnd, Kind::Software, &gfx::create_device(Kind::Software)?)?;
-    trace::mark("renderer ready");
-
+/// Gets the graphics card ready, which can take longer than everything else.
+/// Until it is done, Windows makes others wait who want to draw something.
+fn prepare_device(hwnd: HWND) {
     let window = hwnd.0 as isize;
     std::thread::spawn(move || {
         // Without a usable graphics card, drawing simply stays in software.
@@ -370,6 +402,21 @@ pub fn start(hwnd: HWND, app: App, maximized: bool) -> Result<()> {
         let _ =
             unsafe { PostMessageW(Some(HWND(window as _)), WM_DEVICE, WPARAM(0), LPARAM(device)) };
     });
+}
+
+/// Connects state and window, draws the first frame and shows the window.
+pub fn start(hwnd: HWND, app: App, maximized: bool) -> Result<()> {
+    app.loader.attach(hwnd);
+    APP.with(|a| *a.borrow_mut() = Some(app));
+    let output = Output { composition: Composition::new(hwnd)?, fonts: crate::fonts()? };
+    OUTPUT.with(|o| *o.borrow_mut() = Some(output));
+    use_renderer(hwnd, Kind::Software, &gfx::create_device(Kind::Software)?)?;
+    trace::mark("renderer ready");
+    // Many thumbnails arrive much sooner if this does not get in their way.
+    let gallery = with(hwnd, |a| a.browsing) == Some(true);
+    if !gallery {
+        prepare_device(hwnd);
+    }
     measure(hwnd);
 
     // Appearing with the picture looks better than appearing without it, and
@@ -379,7 +426,7 @@ pub fn start(hwnd: HWND, app: App, maximized: bool) -> Result<()> {
         with(hwnd, |a| a.on_loaded());
         let ready = |a: &mut App| {
             if a.browsing {
-                return a.gallery.loaded;
+                return a.gallery.loaded && a.thumbs_ready();
             }
             let poster = a.is_video() && a.current.as_ref().is_some_and(|p| a.thumb(p).is_some());
             poster || a.picture().is_some() || a.error().is_some()
@@ -390,6 +437,9 @@ pub fn start(hwnd: HWND, app: App, maximized: bool) -> Result<()> {
         std::thread::sleep(Duration::from_millis(1));
     }
     render(hwnd);
+    if gallery {
+        prepare_device(hwnd);
+    }
     // SAFETY: shows our own window.
     unsafe {
         let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
@@ -598,6 +648,7 @@ fn key_action(key: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> Option<Ac
         (VK_L, true, _, false) => Action::EditPath,
         (VK_P, true, _, false) => Action::Print,
         (VK_E, true, _, false) => Action::Reveal,
+        (VK_S, true, _, false) => Action::SaveAs,
         (VK_B, true, _, false) => Action::Wallpaper,
         (VK_OEM_COMMA, true, _, false) => Action::Settings,
         (VK_W, true, _, false) => Action::Close,
@@ -688,11 +739,33 @@ fn search_key(a: &mut App, key: VIRTUAL_KEY, ctrl: bool, alt: bool) -> Option<bo
     Some(true)
 }
 
+/// What a key does while the window for saving is open.
+fn export_key(a: &mut App, key: VIRTUAL_KEY, ctrl: bool) {
+    let step = match key {
+        VK_UP => -1,
+        VK_DOWN => 1,
+        _ => 0,
+    };
+    match key {
+        VK_ESCAPE => a.act(Action::Escape),
+        VK_UP | VK_DOWN | VK_RETURN if a.menu_key(step, key == VK_RETURN) => {}
+        VK_RETURN => a.act(Action::Export(Step::Save { copy: false })),
+        VK_TAB => a.next_side(),
+        VK_UP | VK_DOWN => {}
+        _ if a.typing() => drop(search_key(a, key, ctrl, false)),
+        _ => {}
+    }
+}
+
 fn on_key(hwnd: HWND, key: VIRTUAL_KEY) -> bool {
     // SAFETY: plain query.
     let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0.into()) } < 0;
     let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
     with(hwnd, |a| {
+        if a.export.is_some() && !alt {
+            export_key(a, key, ctrl);
+            return true;
+        }
         if a.path.active && !alt && path_key(a, key, ctrl) {
             return true;
         }
@@ -864,6 +937,9 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
                 let _ = ValidateRect(Some(hwnd), None);
             }
             render(hwnd);
+            for t in overdue() {
+                with(hwnd, |a| a.on_timer(t));
+            }
             DONE
         }
         WM_DEVICE => {
@@ -914,9 +990,12 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let (x, y) = units(hwnd, point(l));
-            with(hwnd, |a| match msg {
-                WM_LBUTTONDOWN => a.on_mouse_down(x, y),
-                _ => a.on_double_click(x, y),
+            with(hwnd, |a| {
+                a.ctrl = w.0 as u32 & MK_CONTROL.0 != 0;
+                match msg {
+                    WM_LBUTTONDOWN => a.on_mouse_down(x, y),
+                    _ => a.on_double_click(x, y),
+                }
             });
             DONE
         }
@@ -984,6 +1063,11 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         WM_ACTIVATE => {
             let active = w.0 & 0xffff != 0;
             with(hwnd, |a| if active { a.refresh() } else { a.forget_prepared() });
+            None
+        }
+        WM_DEVICECHANGE if matches!(w.0 as u32, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE) => {
+            // Perhaps a USB stick.
+            with(hwnd, |a| a.browsing.then(|| a.refresh()));
             None
         }
         WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {

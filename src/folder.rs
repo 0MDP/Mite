@@ -136,13 +136,43 @@ pub fn list(dir: &Path) -> Vec<Entry> {
     found.into_iter().map(|(_, e)| e).collect()
 }
 
+/// A folder that a gallery leads to.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Folder {
+    pub entry: Entry,
+    pub kind: Kind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    /// One of those everybody has, which keep their places.
+    Usual,
+    Drive {
+        name: String,
+        removable: bool,
+    },
+    /// Stands above the others.
+    Suggested,
+    Plain,
+}
+
+impl Folder {
+    pub fn new(path: PathBuf, kind: Kind) -> Self {
+        let meta = std::fs::metadata(&path).ok().filter(|_| kind == Kind::Suggested);
+        let entry = meta.map(|m| Entry::with(path.clone(), &m));
+        Self { entry: entry.unwrap_or_else(|| Entry::new(path)), kind }
+    }
+}
+
 /// The folders inside a folder, except hidden ones, sorted like its pictures.
-pub fn subfolders(dir: &Path) -> Vec<PathBuf> {
+pub fn subfolders(dir: &Path) -> Vec<Entry> {
     let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut found: Vec<(Vec<u16>, PathBuf)> = read
+    let mut found: Vec<(Vec<u16>, Entry)> = read
         .flatten()
-        .filter(|e| e.metadata().is_ok_and(|m| m.is_dir() && !is_hidden(&m)))
-        .map(|e| (wide(&e.file_name()), e.path()))
+        .filter_map(|e| {
+            let meta = e.metadata().ok().filter(|m| m.is_dir() && !is_hidden(m))?;
+            Some((wide(&e.file_name()), Entry::with(e.path(), &meta)))
+        })
         .collect();
     found.sort_by(|a, b| natural(&a.0, &b.0));
     found.into_iter().map(|(_, p)| p).collect()

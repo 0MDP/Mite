@@ -4,7 +4,8 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::catalog::{Heading, Known, Listing, Place};
-use crate::folder::Entry;
+use crate::folder::{Entry, Kind};
+use crate::sizes;
 use crate::ui::Rect;
 
 /// Between pictures.
@@ -69,7 +70,10 @@ pub struct Gallery {
     pub target: f32,
     pub marks: Vec<Mark>,
     area: Rect,
-    folder_columns: usize,
+    /// Of the folders, and of the headings above them. These tell whether the
+    /// folders below are suggested, and how many they are.
+    folder_cells: Vec<Rect>,
+    folder_heads: Vec<(bool, usize, f32)>,
     /// Relative to the top of the contents.
     cells: Vec<Rect>,
     /// Tops of the headings.
@@ -90,7 +94,8 @@ impl Gallery {
             target: 0.0,
             marks: Vec::new(),
             area: Rect::default(),
-            folder_columns: 1,
+            folder_cells: Vec::new(),
+            folder_heads: Vec::new(),
             cells: Vec::new(),
             heads: Vec::new(),
             height: 0.0,
@@ -110,11 +115,7 @@ impl Gallery {
     }
 
     fn aspect(&self, index: usize) -> f32 {
-        match self.aspects.get(index) {
-            Some(a) if *a > 0.0 => a.clamp(0.25, 6.0),
-            _ if self.files()[index].is_video() => 16.0 / 9.0,
-            _ => 4.0 / 3.0,
-        }
+        sizes::or_usual(self.aspects.get(index).copied(), &self.files()[index])
     }
 
     /// Lays everything out again. What was at the top stays at the top, or
@@ -129,11 +130,10 @@ impl Gallery {
 
         self.area = area;
         let width = (area.w - 2.0 * PAD).max(1.0);
-        self.folder_columns = ((width + GAP) / (FOLDER_W + GAP)).floor().max(1.0) as usize;
         let grouped = !self.list.groups.is_empty();
-        let mut y = if grouped && self.folders().is_empty() { 0.0 } else { 8.0 };
-        if !self.folders().is_empty() {
-            y += self.folders().len().div_ceil(self.folder_columns) as f32 * (FOLDER_H + GAP);
+        let mut y = self.place_folders(width);
+        if y == 0.0 && !grouped {
+            y = 8.0;
         }
 
         self.cells.clear();
@@ -166,6 +166,37 @@ impl Gallery {
         // A scroll that is under way goes on.
         self.target = self.clamp(self.target);
         self.scroll = self.clamp(self.target + rest);
+    }
+
+    /// Puts the folders above everything else; returns where they end.
+    fn place_folders(&mut self, width: f32) -> f32 {
+        let columns = ((width + GAP) / (FOLDER_W + GAP)).floor().max(1.0);
+        let whole = (width - (columns - 1.0) * GAP) / columns;
+        self.folder_cells.clear();
+        self.folder_heads.clear();
+        let kinds = &self.list.kinds;
+        let suggested = kinds.iter().filter(|k| **k == Kind::Suggested).count();
+        let (mut x, mut y) = (PAD, 8.0);
+        for (i, kind) in kinds.iter().enumerate() {
+            let head = match kind {
+                Kind::Suggested if i == 0 => Some((true, suggested)),
+                Kind::Plain if suggested > 0 && i == suggested => Some((false, kinds.len() - i)),
+                _ => None,
+            };
+            if let Some((first, count)) = head {
+                y = if i == 0 { 0.0 } else { y + FOLDER_H + GAP };
+                self.folder_heads.push((first, count, y));
+                (x, y) = (PAD, y + HEADING);
+            }
+            // The letter of a drive says enough.
+            let w = if matches!(kind, Kind::Drive { .. }) { (whole - GAP) / 2.0 } else { whole };
+            if x + w > PAD + width + 0.5 {
+                (x, y) = (PAD, y + FOLDER_H + GAP);
+            }
+            self.folder_cells.push(Rect::new(x, y, w, FOLDER_H));
+            x += w + GAP;
+        }
+        if kinds.is_empty() { 0.0 } else { y + FOLDER_H + GAP }
     }
 
     fn squares(&mut self, end: usize, mut y: f32, width: f32, size: f32) -> f32 {
@@ -336,11 +367,17 @@ impl Gallery {
     }
 
     pub fn folder(&self, index: usize) -> Rect {
-        let (row, column) = (index / self.folder_columns, index % self.folder_columns);
-        let n = self.folder_columns as f32;
-        let w = (self.area.w - 2.0 * PAD - (n - 1.0) * GAP) / n;
-        let x = PAD + column as f32 * (w + GAP);
-        self.on_screen(Rect::new(x, 8.0 + row as f32 * (FOLDER_H + GAP), w, FOLDER_H))
+        self.on_screen(self.folder_cells[index])
+    }
+
+    /// The headings above the folders: whether they are about suggested ones,
+    /// how many these are, and where the heading is on screen.
+    pub fn folder_headings(&self) -> impl Iterator<Item = (bool, usize, Rect)> + '_ {
+        let w = self.area.w - 2.0 * PAD;
+        let head = move |(first, count, y): &(bool, usize, f32)| {
+            (*first, *count, self.on_screen(Rect::new(PAD, *y, w, HEADING)))
+        };
+        self.folder_heads.iter().map(head)
     }
 
     /// Visible headings, where they are on screen.
@@ -487,6 +524,9 @@ mod tests {
     fn gallery(folders: usize, months: &[usize], look: Look) -> Gallery {
         let mut g = Gallery::new(Place::Home);
         g.list.folders = (0..folders).map(|n| PathBuf::from(format!("{n}"))).collect();
+        let drive = Kind::Drive { name: String::new(), removable: false };
+        let kinds = [Kind::Suggested, Kind::Suggested, Kind::Plain, Kind::Plain, drive];
+        g.list.kinds = (0..folders).map(|n| kinds[n.min(4)].clone()).collect();
         let count = months.iter().sum::<usize>();
         g.list.files = (0..count).map(|n| Entry::new(format!("{n}.png").into())).collect();
         g.aspects = (0..count).map(|n| [0.0, 0.66, 1.0, 1.5, 9.0, -1.0, 0.1][n % 7]).collect();
@@ -505,6 +545,14 @@ mod tests {
     fn cells_stay_inside_and_apart() {
         for look in [RIVER, SQUARES, Look { size: 90.0, ..RIVER }, Look { size: 560.0, ..RIVER }] {
             let g = gallery(7, &[3, 11, 1, 40], look);
+            for i in 1..7 {
+                let (p, r) = (g.folder(i - 1), g.folder(i));
+                assert!(r.x >= p.right() + GAP - 0.1 || r.y >= p.bottom() + GAP - 0.1);
+                assert!(r.right() <= AREA.right() - PAD + 0.1);
+            }
+            let heads: Vec<_> = g.folder_headings().collect();
+            assert_eq!((heads.len(), heads[0].0, heads[0].1, heads[1].1), (2, true, 2, 5));
+            assert!(heads[1].2.y >= g.folder(1).bottom() && heads[1].2.bottom() <= g.folder(2).y);
             for i in 0..g.files().len() {
                 let r = g.cell(i);
                 assert!(r.x >= AREA.x + PAD - 0.1 && r.right() <= AREA.right() - PAD + 0.1);

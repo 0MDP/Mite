@@ -9,10 +9,22 @@ macro_rules! strings {
         pub struct Strings {
             $(pub $name: &'static str,)*
             pub decimal: char,
+            /// Which of the forms of a word goes with a number.
+            form: fn(usize) -> usize,
         }
-        static EN: Strings = Strings { $($name: $en,)* decimal: '.' };
-        static RU: Strings = Strings { $($name: $ru,)* decimal: ',' };
+        static EN: Strings = Strings { $($name: $en,)* decimal: '.', form: |n| usize::from(n != 1) };
+        static RU: Strings = Strings { $($name: $ru,)* decimal: ',', form: russian };
     };
+}
+
+/// "1 файл, 2 файла, 5 файлов", but "11 файлов".
+fn russian(n: usize) -> usize {
+    match (n % 10, n % 100) {
+        (_, 11..=14) => 2,
+        (1, _) => 0,
+        (2..=4, _) => 1,
+        _ => 2,
+    }
 }
 
 strings! {
@@ -43,7 +55,26 @@ strings! {
     copy_path: "Copy as path", "Копировать как путь";
     open: "Open", "Открыть";
     reveal: "Show in File Explorer", "Показать в проводнике";
-    wallpaper: "Set as background", "Сделать фоном рабочего стола";
+    wallpaper: "Set as background", "Установить как фон";
+    save_as: "Save in another format", "Сохранить в другом формате";
+    resize: "Resize", "Изменить размер";
+    format: "Format", "Формат";
+    quality: "Quality", "Качество";
+    lossless: "Nothing is lost in this format", "Сохраняется без потерь";
+    size_title: "Size in pixels", "Размер в пикселях";
+    keep_exif: "Camera data", "Данные о съёмке";
+    keep_exif_note: "Date, camera and place", "Дата, камера и место";
+    no_exif_note: "Not kept in this format", "В этом формате не сохраняются";
+    before: "Now", "Сейчас";
+    after: "Afterwards", "Станет";
+    counting: "Working it out…", "Считаю…";
+    save: "Save", "Сохранить";
+    save_copy: "Save a copy", "Сохранить копию";
+    more_ways: "Other ways to save", "Другие варианты";
+    cancel: "Cancel", "Отмена";
+    original_goes: "The original goes to the Recycle Bin", "Исходный файл попадёт в корзину";
+    original_stays: "The original stays", "Исходный файл останется";
+    saved: "Saved", "Сохранено";
     properties: "Properties", "Свойства";
     choose_app: "Choose another app…", "Выбрать другое приложение…";
     drop_hint: "Drop a picture here or open one", "Перетащите изображение сюда или откройте файл";
@@ -113,6 +144,24 @@ strings! {
     count_photos: "Photos", "Фотографий";
     count_videos: "videos", "видео";
     count_hidden: "hidden", "скрыто";
+    chosen: "selected", "выбрано";
+    files: "file|files", "файл|файла|файлов";
+    folders: "folder|folders", "папка|папки|папок";
+    and: "and", "и";
+    suggested: "Suggested", "Рекомендуем";
+    other_folders: "Other folders", "Остальные папки";
+    documents: "Documents", "Документы";
+    music: "Music", "Музыка";
+    hide_folder: "Hide from the gallery", "Скрыть из галереи";
+    folder_hidden: "Hidden from the gallery", "Папка скрыта из галереи";
+    hidden_folders: "Folders hidden from the gallery", "Папки, скрытые из галереи";
+    add_folder: "Add a folder…", "Добавить папку…";
+    show_again: "Show it again", "Показывать снова";
+    viewing: "Viewing", "Просмотр";
+    video: "Video", "Видео";
+    autoplay: "Play at once", "Автовоспроизведение";
+    autoplay_note: "As soon as a video is opened", "Сразу при открытии видео";
+    default_volume: "Default volume", "Громкость по умолчанию";
     play: "Play", "Воспроизвести";
     pause: "Pause", "Пауза";
     mute: "Mute", "Выключить звук";
@@ -158,6 +207,11 @@ pub fn strings() -> &'static Strings {
 }
 
 impl Strings {
+    /// "3 files", from one of the texts with several forms.
+    pub fn count(&self, n: usize, forms: &str) -> String {
+        format!("{n} {}", forms.split('|').nth((self.form)(n)).unwrap_or_default())
+    }
+
     /// Formats with at most `digits` decimals and no trailing zeros.
     pub fn number(&self, v: f64, digits: usize) -> String {
         let s = format!("{v:.digits$}");
@@ -169,6 +223,17 @@ impl Strings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts() {
+        let files = [1, 2, 5, 11, 21, 112].map(|n| RU.count(n, RU.files));
+        let expected = ["1 файл", "2 файла", "5 файлов", "11 файлов", "21 файл", "112 файлов"];
+        assert_eq!(files, expected);
+        assert_eq!(
+            [0, 1, 21].map(|n| EN.count(n, EN.folders)),
+            ["0 folders", "1 folder", "21 folders"]
+        );
+    }
 
     #[test]
     fn numbers() {

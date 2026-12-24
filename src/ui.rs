@@ -1,5 +1,6 @@
 //! Window layout and hit testing. Pure code: no Win32, no drawing.
 
+use crate::export::Format;
 use crate::gallery::PAD;
 use crate::settings::{Backdrop, Bars};
 
@@ -111,6 +112,13 @@ pub enum Id {
     Rounded,
     /// Where the buttons around a picture are.
     Bars(Bars),
+    /// Whether videos start at once.
+    Autoplay,
+    DefaultVolume,
+    /// Brings one of the excluded folders back.
+    Include(u8),
+    /// Asks for a folder to leave out of the gallery.
+    Exclude,
     /// Where the icons come from.
     Credit,
     Canvas,
@@ -119,18 +127,35 @@ pub enum Id {
     FilmPrev,
     FilmNext,
     Panel,
+    /// The window for saving in another format or size, and what is around it.
+    Dialog,
+    Around,
+    Format(Format),
+    Quality,
+    /// Width (0) or height (1).
+    Side(u8),
+    Percent(u8),
+    KeepExif,
+    Save,
+    SaveMenu,
+    Cancel,
 }
 
 pub const TITLE_H: f32 = 48.0;
 /// Includes the line on top of it.
 pub const STATUS_H: f32 = 49.0;
+/// Height of the filmstrip, which the user can change.
 pub const FILM_H: f32 = 76.0;
+pub const FILM_HS: std::ops::RangeInclusive<f32> = 52.0..=180.0;
 /// Room for the scroll bar below the pictures of the filmstrip.
 pub const FILM_BAR_H: f32 = 12.0;
 pub const PANEL_W: f32 = 308.0;
 /// Minimize, maximize and close are squares of this size, clear of the edge.
 pub const CAPTION: f32 = 32.0;
 pub const GAP: f32 = 8.0;
+/// From the sides of the window to what is beside them: as far as the plates in
+/// the title bar are from the top.
+pub const EDGE: f32 = (TITLE_H - PLATE_H) / 2.0;
 pub const MIN_W: f32 = 580.0;
 pub const MIN_H: f32 = 420.0;
 const BTN_W: f32 = 36.0;
@@ -159,11 +184,16 @@ pub struct Input {
     /// Pictures in the folder.
     pub count: usize,
     pub filmstrip: bool,
+    /// Its height, and the width of everything in it.
+    pub film_h: f32,
+    pub film_length: f32,
     pub panel: bool,
     /// The panel shows the settings.
     pub settings: bool,
     /// How far the settings are scrolled.
     pub settings_scroll: f32,
+    /// Number of folders that are left out of the gallery.
+    pub excluded: usize,
     pub fullscreen: bool,
     /// The buttons float on the picture, or are put away.
     pub floating: bool,
@@ -180,6 +210,8 @@ pub struct Input {
     /// What is shown is a video, and whether it can be controlled already.
     pub video: bool,
     pub player: bool,
+    /// Of the video, in seconds.
+    pub length: f32,
     /// Offers to open a file, because there is nothing else to click on.
     pub empty: bool,
     /// Width of the "Edit" button with its label.
@@ -211,12 +243,26 @@ pub struct Layout {
     pub tray_lines: Vec<Rect>,
     /// The part of the panel the settings scroll in, and how far they can.
     pub settings: Option<Rect>,
+    pub sections: Vec<(Section, Rect)>,
     pub settings_room: f32,
     /// Too narrow for button labels.
     pub compact: bool,
     /// The same for the buttons above a gallery, and for its search field.
     pub header_compact: bool,
     pub search_compact: bool,
+    pub dialog: Option<Dialog>,
+}
+
+/// The window for saving a picture in another format or size.
+#[derive(Clone, Copy, Debug)]
+pub struct Dialog {
+    pub card: Rect,
+    pub preview: Rect,
+    /// Two lines below the picture.
+    pub sizes: Rect,
+    /// Where the labels of format, quality and size are.
+    pub labels: [Rect; 3],
+    pub note: Rect,
 }
 
 impl Layout {
@@ -233,6 +279,20 @@ impl Layout {
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Id> {
+        if self.dialog.is_some() {
+            let there = |(id, r): &&(Id, Rect)| r.contains(x, y) && in_dialog(*id);
+            let found = self.items.iter().rev().find(there).map(|(i, _)| *i);
+            // The window itself can still be moved and closed.
+            return found.or_else(|| match self.hit_below(x, y) {
+                caption @ Some(Id::Minimize | Id::Maximize | Id::Close) => caption,
+                None if y < TITLE_H => None,
+                _ => Some(Id::Around),
+            });
+        }
+        self.hit_below(x, y)
+    }
+
+    fn hit_below(&self, x: f32, y: f32) -> Option<Id> {
         let hidden = self.settings.is_some_and(|area| !area.contains(x, y));
         let there = |(id, r): &&(Id, Rect)| r.contains(x, y) && !(hidden && is_setting(*id));
         self.items.iter().rev().find(there).map(|(i, _)| *i)
@@ -267,6 +327,64 @@ impl Layout {
     }
 }
 
+fn in_dialog(id: Id) -> bool {
+    matches!(id, Id::Dialog | Id::Format(_) | Id::Quality | Id::Side(_) | Id::Percent(_))
+        || matches!(id, Id::KeepExif | Id::Save | Id::SaveMenu | Id::Cancel)
+}
+
+/// Puts the window for saving in the middle of everything else.
+pub fn dialog(l: &mut Layout, w: f32, h: f32, format: Format, percents: &[u8]) {
+    const PAD: f32 = 18.0;
+    const COLUMN: f32 = 276.0;
+    let size = ((w - 32.0).min(880.0), (h - 32.0).min(540.0));
+    let card = Rect::new((w - size.0) / 2.0, (h - size.1) / 2.0, size.0, size.1);
+    l.items.push((Id::Dialog, card));
+    let top = card.y + 58.0;
+    let left = card.w - COLUMN - 3.0 * PAD;
+    let sizes = Rect::new(card.x + PAD, card.bottom() - PAD - 36.0, left, 36.0);
+    let preview = Rect::new(sizes.x, top, left, sizes.y - top - 10.0);
+
+    // Spreads a little if there is room.
+    let gap = ((card.h - 388.0) / 8.0).clamp(0.0, 14.0) + 8.0;
+    let x = card.right() - PAD - COLUMN;
+    let mut y = top - 2.0;
+    let mut labels = [Rect::default(); 3];
+    let mut label = |n: usize, y: &mut f32| {
+        labels[n] = Rect::new(x, *y, COLUMN, 16.0);
+        *y += 20.0;
+    };
+    let mut row = |ids: &[Id], y: f32, h: f32, gap: f32| {
+        let one = (COLUMN + gap) / ids.len() as f32;
+        for (i, id) in ids.iter().enumerate() {
+            l.items.push((*id, Rect::new(x + i as f32 * one, y, one - gap, h)));
+        }
+    };
+    label(0, &mut y);
+    row(&Format::ALL.map(Id::Format), y, 30.0, 4.0);
+    y += 30.0 + gap;
+    label(1, &mut y);
+    if format == Format::Jpeg {
+        row(&[Id::Quality], y, 22.0, 0.0);
+    }
+    y += 22.0 + gap;
+    label(2, &mut y);
+    row(&[Id::Side(0), Id::Side(1)], y, 32.0, 24.0);
+    y += 38.0;
+    let percents: Vec<Id> = percents.iter().map(|p| Id::Percent(*p)).collect();
+    row(&percents, y, 26.0, 4.0);
+    y += 26.0 + gap + 2.0;
+    row(&[Id::KeepExif], y, 48.0, 0.0);
+
+    let y = card.bottom() - PAD - 34.0;
+    let (cancel, arrow) = (92.0, 34.0);
+    let save = COLUMN - cancel - 8.0 - arrow - 1.0;
+    l.items.push((Id::Cancel, Rect::new(x, y, cancel, 34.0)));
+    l.items.push((Id::Save, Rect::new(x + cancel + 8.0, y, save, 34.0)));
+    l.items.push((Id::SaveMenu, Rect::new(x + COLUMN - arrow, y, arrow, 34.0)));
+    let note = Rect::new(x, y - 22.0, COLUMN, 16.0);
+    l.dialog = Some(Dialog { card, preview, sizes, labels, note });
+}
+
 /// What a plate is made of.
 #[derive(Clone, Copy, PartialEq)]
 enum Part {
@@ -286,7 +404,9 @@ fn width_of(parts: &[Part]) -> f32 {
 }
 
 fn is_setting(id: Id) -> bool {
-    matches!(id, Id::Backdrop(_) | Id::Bars(_) | Id::Wheel | Id::Shades | Id::Rounded | Id::Credit)
+    matches!(id, Id::Backdrop(_) | Id::Bars(_) | Id::Wheel | Id::Shades | Id::Rounded)
+        || matches!(id, Id::Autoplay | Id::DefaultVolume | Id::Include(_) | Id::Exclude)
+        || id == Id::Credit
 }
 
 pub fn layout(i: &Input) -> Layout {
@@ -301,7 +421,7 @@ pub fn layout(i: &Input) -> Layout {
             l.items.push((Id::Slideshow, Rect::new(i.w / 2.0 - 42.0, y, 40.0, 40.0)));
             l.items.push((Id::Fullscreen, Rect::new(i.w / 2.0 + 2.0, y, 40.0, 40.0)));
             if i.player {
-                let bar = video_place(l.canvas, y - 13.0);
+                let bar = video_place(l.canvas, y - 13.0, i.length);
                 video_bar(&mut l, bar);
             }
         }
@@ -313,8 +433,8 @@ pub fn layout(i: &Input) -> Layout {
     let button = |id| Button(id, BTN_W);
     let floating = i.floating && i.has_image;
     l.compact = i.w < 860.0;
-    let top = (TITLE_H - PLATE_H) / 2.0;
-    let mut x = GAP;
+    let top = EDGE;
+    let mut x = EDGE;
     if i.gallery {
         x = l.island(x, top, &[button(Id::Home), button(Id::Up)]).right() + APART;
     }
@@ -333,7 +453,7 @@ pub fn layout(i: &Input) -> Layout {
         x = l.island(x, top, &[button(Id::More)]).right() + APART;
     }
     let caption = [Id::Minimize, Id::Maximize, Id::Close].map(|id| Button(id, CAPTION));
-    let mut right = l.island(i.w - GAP - width_of(&caption), top, &caption).x;
+    let mut right = l.island(i.w - EDGE - width_of(&caption), top, &caption).x;
     let alone = match (i.gallery, i.has_image && !floating) {
         (true, _) => Some(Id::More),
         (_, true) => Some(Id::OpenWith),
@@ -370,7 +490,7 @@ pub fn layout(i: &Input) -> Layout {
     // Status bar.
     if i.has_image && !floating {
         let y = i.h - STATUS_H + 1.0 + (STATUS_H - 1.0 - PLATE_H) / 2.0;
-        let left = l.island(GAP, y, &[button(Id::Filmstrip), button(Id::Slideshow)]);
+        let left = l.island(EDGE, y, &[button(Id::Filmstrip), button(Id::Slideshow)]);
 
         let mut zoom = vec![button(Id::Fit), Button(Id::ZoomLabel, ZOOM_W), Line];
         zoom.push(button(Id::ZoomOut));
@@ -378,12 +498,9 @@ pub fn layout(i: &Input) -> Layout {
             zoom.push(Button(Id::Slider, 130.0));
         }
         zoom.extend([button(Id::ZoomIn), Line, button(Id::Fullscreen)]);
-        let zoom = l.island(i.w - GAP - width_of(&zoom), y, &zoom);
+        let zoom = l.island(i.w - EDGE - width_of(&zoom), y, &zoom);
 
-        let mut about = vec![button(Id::Info)];
-        if !i.video {
-            about.push(button(Id::Ocr));
-        }
+        let about = [button(Id::Info), button(Id::Ocr)];
         let w = width_of(&about);
         // In the middle, unless the window is too narrow for that.
         let about = l.island((i.w / 2.0 - w / 2.0).min(zoom.x - APART - w), y, &about);
@@ -392,10 +509,10 @@ pub fn layout(i: &Input) -> Layout {
     }
 
     // Content cards between the two bars.
-    let bottom = i.h - GAP - if i.gallery || floating { 0.0 } else { STATUS_H };
+    let bottom = i.h - if i.gallery || floating { EDGE } else { GAP + STATUS_H };
     // As far from the plates above as from what is below.
     let start = if i.gallery { TITLE_H } else { (TITLE_H + PLATE_H) / 2.0 + GAP };
-    let mut content = Rect::new(GAP, start, i.w - 2.0 * GAP, bottom - start);
+    let mut content = Rect::new(EDGE, start, i.w - 2.0 * EDGE, bottom - start);
     if i.panel {
         let w = PANEL_W.min(i.w * 0.45);
         let p = Rect::new(content.right() - w, content.y, w, content.h);
@@ -404,23 +521,24 @@ pub fn layout(i: &Input) -> Layout {
         l.items.push((Id::Panel, p));
         l.items.push((Id::PanelClose, Rect::new(p.right() - 40.0, p.y + 8.0, 32.0, 32.0)));
         if i.settings {
-            settings(&mut l, p, i.settings_scroll);
+            settings(&mut l, p, i);
         } else {
             l.items.push((Id::PanelCopy, Rect::new(p.right() - 74.0, p.y + 8.0, 32.0, 32.0)));
         }
     }
     if i.has_image && i.filmstrip {
-        let scrolls = film_length(i.count) > content.w - 2.0 * GAP;
-        let h = if scrolls { FILM_H + FILM_BAR_H } else { FILM_H };
+        let scrolls = i.film_length > content.w - 2.0 * GAP;
+        let h = if scrolls { i.film_h + FILM_BAR_H } else { i.film_h };
         content.h -= h + GAP;
         let f = Rect::new(content.x, content.bottom() + GAP, content.w, h);
         l.film = Some(f);
         l.items.push((Id::Film, f));
         if scrolls {
-            let bar = Rect::new(f.x + GAP, f.y + FILM_H - 4.0, f.w - 2.0 * GAP, FILM_BAR_H + 2.0);
+            let y = f.y + i.film_h - 4.0;
+            let bar = Rect::new(f.x + GAP, y, f.w - 2.0 * GAP, FILM_BAR_H + 2.0);
             l.film_bar = Some(bar);
             l.items.push((Id::FilmBar, bar));
-            let y = f.y + (FILM_H - FILM_BTN) / 2.0;
+            let y = f.y + (i.film_h - FILM_BTN) / 2.0;
             l.items.push((Id::FilmPrev, Rect::new(f.x + 12.0, y, FILM_BTN, FILM_BTN)));
             let x = f.right() - 12.0 - FILM_BTN;
             l.items.push((Id::FilmNext, Rect::new(x, y, FILM_BTN, FILM_BTN)));
@@ -448,7 +566,7 @@ pub fn layout(i: &Input) -> Layout {
         if floating {
             tray(&mut l, i, bottom);
         } else if i.player {
-            let bar = video_place(l.canvas, bottom);
+            let bar = video_place(l.canvas, bottom, i.length);
             video_bar(&mut l, bar);
         }
     } else if i.empty {
@@ -459,44 +577,67 @@ pub fn layout(i: &Input) -> Layout {
     l
 }
 
-/// Everything that can be set, one below the other. Moves up by `scroll`.
-fn settings(l: &mut Layout, panel: Rect, scroll: f32) {
+/// The settings by what they are about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Backdrop,
+    Bars,
+    Viewing,
+    Video,
+    Hidden,
+}
+
+/// Everything that can be set, one below the other.
+fn settings(l: &mut Layout, panel: Rect, i: &Input) {
     const TALL: f32 = 56.0;
     const LOW: f32 = 50.0;
     const SPACE: f32 = 6.0;
-    let area = Rect::new(panel.x, panel.y + 46.0, panel.w, panel.h - 47.0);
-    let mut y = SETTINGS_HEAD;
-    let mut rows = Vec::new();
-    let mut row = |id, h: f32| {
-        rows.push((id, y, h));
-        y += h + SPACE;
-    };
-    Backdrop::ALL.into_iter().for_each(|b| row(Id::Backdrop(b), TALL));
-    y += SETTINGS_HEAD;
-    let mut row = |id, h: f32| {
-        rows.push((id, y, h));
-        y += h + SPACE;
-    };
-    Bars::ALL.into_iter().for_each(|b| row(Id::Bars(b), TALL));
-    y += SPACE;
-    for id in [Id::Wheel, Id::Shades, Id::Rounded] {
-        rows.push((id, y, LOW));
-        y += LOW + SPACE;
-    }
+    let mut hidden: Vec<_> =
+        (0..i.excluded.min(255)).map(|n| (Id::Include(n as u8), LOW)).collect();
+    hidden.push((Id::Exclude, 38.0));
+    let sections = [
+        (Section::Backdrop, Backdrop::ALL.map(|b| (Id::Backdrop(b), TALL)).to_vec()),
+        (Section::Bars, Bars::ALL.map(|b| (Id::Bars(b), TALL)).to_vec()),
+        (Section::Viewing, [Id::Wheel, Id::Shades, Id::Rounded].map(|id| (id, LOW)).to_vec()),
+        (Section::Video, vec![(Id::Autoplay, LOW), (Id::DefaultVolume, 62.0)]),
+        (Section::Hidden, hidden),
+    ];
+    let head = SPACE + SETTINGS_HEAD;
+    let rows = sections.iter().flat_map(|(_, rows)| rows).map(|(_, h)| h + SPACE);
     // The last line stays at the bottom if there is more room than needed.
-    let all = y + 30.0;
+    let all = rows.sum::<f32>() + sections.len() as f32 * head + 30.0;
+    let area = Rect::new(panel.x, panel.y + 46.0, panel.w, panel.h - 47.0);
     l.settings_room = (all - area.h).max(0.0);
-    let top = area.y - scroll.clamp(0.0, l.settings_room);
-    for (id, y, h) in rows {
-        l.items.push((id, Rect::new(panel.x + 14.0, top + y, panel.w - 28.0, h)));
+    let top = area.y - i.settings_scroll.clamp(0.0, l.settings_room);
+    let mut y = top - SPACE;
+    for (section, rows) in sections {
+        let line = Rect::new(panel.x + 18.0, y + SPACE + 4.0, panel.w - 36.0, SETTINGS_HEAD - 6.0);
+        l.sections.push((section, line));
+        y += head;
+        for (id, h) in rows {
+            let row = Rect::new(panel.x + 14.0, y, panel.w - 28.0, h);
+            l.items.push(match id {
+                // Only its button reacts: nobody should bring a folder back by accident.
+                Id::Include(_) => {
+                    (id, Rect::new(row.right() - 40.0, y + (h - 32.0) / 2.0, 32.0, 32.0))
+                }
+                _ => (id, row),
+            });
+            y += h + SPACE;
+        }
     }
     let y = top + all.max(area.h) - 30.0;
     l.items.push((Id::Credit, Rect::new(panel.right() - 144.0, y, 130.0, 24.0)));
     l.settings = Some(area);
 }
 
+/// The line in the row of the default volume.
+pub fn volume_track(row: Rect) -> Rect {
+    Rect::new(row.x + 18.0, row.y + 30.0, row.w - 36.0, 26.0)
+}
+
 /// Height of a heading in the settings.
-pub const SETTINGS_HEAD: f32 = 28.0;
+const SETTINGS_HEAD: f32 = 28.0;
 
 /// All buttons on one bar on the picture, ending at `bottom`. What there is no
 /// room for can be found in the menu. The controls of a video are on the same
@@ -532,7 +673,7 @@ fn tray(l: &mut Layout, i: &Input, bottom: f32) {
     let mut bar = Rect::new(x, y, w, PLATE_H);
     if i.player {
         // Room to go to a certain moment.
-        let wide = w.max(TRAY_VIDEO_W.min(room));
+        let wide = w.max(video_width(i.length).min(TRAY_VIDEO_W).min(room));
         bar = Rect::new(c.center().0 - wide / 2.0, y - TRAY_VIDEO_H, wide, PLATE_H + TRAY_VIDEO_H);
     }
     l.items.push((Id::Tray, bar.inset(-TRAY_EDGE)));
@@ -543,8 +684,8 @@ fn tray(l: &mut Layout, i: &Input, bottom: f32) {
     l.tray = Some(bar.inset(-TRAY_EDGE));
 }
 
-/// The part of the floating bar that controls a video.
-const TRAY_VIDEO_W: f32 = 520.0;
+/// The part of the floating bar that controls a video, at most this wide.
+const TRAY_VIDEO_W: f32 = 760.0;
 const TRAY_VIDEO_H: f32 = 38.0;
 
 const TRAY_EDGE: f32 = 3.0;
@@ -601,11 +742,20 @@ fn side_buttons(l: &mut Layout, several: bool) {
     }
 }
 
+/// How wide the controls of a video of this length would like to be. Each time
+/// a video is twice as long, the line to seek on grows by the same piece.
+fn video_width(length: f32) -> f32 {
+    // Buttons, times and volume.
+    const REST: f32 = 292.0;
+    let doubled = (length / 5.0).max(1.0).log2();
+    REST + (160.0 + 70.0 * doubled).min(800.0)
+}
+
 /// Where the controls of a video are if they have a bar of their own, which
 /// ends at `bottom`.
-fn video_place(canvas: Rect, bottom: f32) -> Rect {
+fn video_place(canvas: Rect, bottom: f32, length: f32) -> Rect {
     const H: f32 = 48.0;
-    let w = (canvas.w - 32.0).min(680.0);
+    let w = (canvas.w - 32.0).min(video_width(length));
     Rect::new(canvas.center().0 - w / 2.0, bottom - H, w, H)
 }
 
@@ -663,70 +813,10 @@ pub fn place_crumbs(l: &mut Layout, widths: &[f32]) {
     }
 }
 
-/// Filmstrip cell geometry: the horizontal position of cell `n` relative to
-/// the start of the strip's content.
-pub const CELL_W: f32 = 72.0;
-pub const CELL_GAP: f32 = 6.0;
-
-pub fn film_offset(index: usize) -> f32 {
-    index as f32 * (CELL_W + CELL_GAP)
-}
-
-/// Width of all cells together.
-fn film_length(count: usize) -> f32 {
-    (film_offset(count) - CELL_GAP).max(0.0)
-}
-
-/// Scroll position that centres `index`, within the ends of the strip.
-pub fn film_center_scroll(film: Rect, count: usize, index: usize) -> f32 {
-    film_clamp(film, count, film_offset(index) + CELL_W / 2.0 - film.w / 2.0)
-}
-
-pub fn film_clamp(film: Rect, count: usize, scroll: f32) -> f32 {
-    let room = film_length(count) - (film.w - 2.0 * GAP);
-    if room <= 0.0 {
-        // Few pictures: centre the whole strip.
-        return room / 2.0;
-    }
-    scroll.clamp(0.0, room)
-}
-
-/// How far the strip can still be scrolled to either side.
-pub fn film_room(film: Rect, count: usize, scroll: f32) -> (f32, f32) {
-    let room = film_length(count) - (film.w - 2.0 * GAP);
-    if room <= 0.0 { (0.0, 0.0) } else { (scroll.max(0.0), (room - scroll).max(0.0)) }
-}
-
-/// The part of the scroll bar that stands for the visible cells.
-pub fn film_thumb(bar: Rect, count: usize, scroll: f32) -> Rect {
-    let total = film_length(count).max(bar.w);
-    let w = (bar.w * bar.w / total).max(40.0);
-    let room = (total - bar.w).max(1.0);
-    Rect::new(bar.x + (bar.w - w) * (scroll / room).clamp(0.0, 1.0), bar.y, w, bar.h)
-}
-
-/// Scroll position that puts the left end of the thumb at `x`.
-pub fn film_scroll_at(bar: Rect, count: usize, x: f32) -> f32 {
-    let thumb = film_thumb(bar, count, 0.0);
-    let t = (x - bar.x) / (bar.w - thumb.w).max(1.0);
-    t.clamp(0.0, 1.0) * (film_length(count) - bar.w).max(0.0)
-}
-
-pub fn film_cell(film: Rect, scroll: f32, index: usize) -> Rect {
-    Rect::new(film.x + GAP + film_offset(index) - scroll, film.y + GAP, CELL_W, FILM_H - 2.0 * GAP)
-}
-
-/// The cells that are at least partly visible.
-pub fn film_visible(film: Rect, count: usize, scroll: f32) -> std::ops::Range<usize> {
-    let step = CELL_W + CELL_GAP;
-    let first = ((scroll - GAP) / step).floor().max(0.0) as usize;
-    let last = ((scroll + film.w) / step).ceil().max(0.0) as usize;
-    first.min(count)..last.min(count)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::strip::Strip;
 
     fn input(w: f32, h: f32) -> Input {
         Input {
@@ -735,9 +825,12 @@ mod tests {
             has_image: true,
             count: 40,
             filmstrip: true,
+            film_h: FILM_H,
+            film_length: Strip::even(40, FILM_H).length(),
             panel: true,
             settings: false,
             settings_scroll: 0.0,
+            excluded: 2,
             fullscreen: false,
             floating: false,
             tray_hidden: false,
@@ -748,6 +841,7 @@ mod tests {
             search_text: false,
             video: false,
             player: false,
+            length: 0.0,
             empty: false,
             edit_w: 110.0,
             open_file_w: 160.0,
@@ -835,11 +929,11 @@ mod tests {
 
     #[test]
     fn settings_can_all_be_reached() {
-        for h in [MIN_H, 600.0, 900.0] {
+        for h in [MIN_H, 600.0, 1300.0] {
             let i = Input { settings: true, ..input(1000.0, h) };
             let l = layout(&i);
             let area = l.settings.unwrap();
-            assert_eq!(l.settings_room == 0.0, h == 900.0);
+            assert_eq!(l.settings_room == 0.0, h == 1300.0);
             // What is scrolled away does not take clicks.
             for (id, r) in l.items.iter().filter(|(id, _)| is_setting(*id)) {
                 let (x, y) = r.center();
@@ -847,7 +941,7 @@ mod tests {
             }
             let end = layout(&Input { settings_scroll: 9999.0, ..i });
             let last = end.rect(Id::Credit).unwrap();
-            assert!(end.rect(Id::Rounded).unwrap().bottom() < last.y);
+            assert!(end.rect(Id::Exclude).unwrap().bottom() < last.y);
             assert!(last.bottom() < end.panel.unwrap().bottom() - 2.0, "{last:?} in {h}");
         }
     }
@@ -858,7 +952,9 @@ mod tests {
             for w in [MIN_W, 860.0, 1500.0] {
                 let l = layout(&Input { floating, panel: false, ..input(w, 700.0) });
                 for (n, a) in l.islands.iter().enumerate() {
-                    assert!(a.x >= GAP - 0.01 && a.right() <= w - GAP + 0.01);
+                    assert!(a.x >= EDGE - 0.01 && a.right() <= w - EDGE + 0.01);
+                    // As far from the sides as from the top and the bottom.
+                    assert!(a.y == EDGE || 700.0 - a.bottom() == EDGE);
                     assert!(!overlaps(*a, l.title) && !overlaps(*a, l.status), "{a:?} at {w}");
                     assert!(l.islands[n + 1..].iter().all(|b| !overlaps(*a, *b)), "{a:?} at {w}");
                 }
@@ -872,7 +968,7 @@ mod tests {
     fn picture_is_as_far_from_the_top_as_from_the_bottom() {
         for (floating, filmstrip) in [(false, false), (false, true), (true, false), (true, true)] {
             let l = layout(&Input { floating, filmstrip, ..input(1200.0, 700.0) });
-            let end = if floating { 700.0 } else { 700.0 - STATUS_H };
+            let end = if floating { 700.0 + GAP - EDGE } else { 700.0 - STATUS_H };
             let below = l.film.map_or(end, |f| f.y) - l.canvas.bottom();
             assert_eq!(l.canvas.y - l.islands[0].bottom(), below);
         }
@@ -914,6 +1010,34 @@ mod tests {
     }
 
     #[test]
+    fn saving_fits() {
+        for (w, h) in [(MIN_W, MIN_H), (1000.0, 700.0), (2500.0, 1400.0)] {
+            let mut l = layout(&input(w, h));
+            dialog(&mut l, w, h, Format::Jpeg, &[100, 50]);
+            let d = l.dialog.unwrap();
+            let parts: Vec<_> =
+                l.items.iter().filter(|i| in_dialog(i.0) && i.0 != Id::Dialog).collect();
+            let mut all: Vec<Rect> = parts.iter().map(|i| i.1).collect();
+            all.extend(d.labels.iter().chain([&d.note, &d.preview, &d.sizes]));
+            for (n, a) in all.iter().enumerate() {
+                assert_eq!(a.meet(d.card), *a, "{a:?} in {w}");
+                assert!(all[n + 1..].iter().all(|b| !overlaps(*a, *b)), "{a:?} in {w}");
+            }
+            assert!(d.preview.w > 150.0 && d.preview.h > 200.0, "{:?}", d.preview);
+            for (id, r) in parts {
+                assert_eq!(l.hit(r.center().0, r.center().1), Some(*id));
+            }
+            // Nothing below it reacts, except the buttons of the window.
+            for (id, at) in [(Id::Close, Id::Close), (Id::Edit, Id::Around)] {
+                let (x, y) = l.rect(id).unwrap().center();
+                let covered = d.card.contains(x, y);
+                assert_eq!(l.hit(x, y), Some(if covered { Id::Dialog } else { at }));
+            }
+            assert_eq!(l.hit(d.preview.x, d.preview.y), Some(Id::Dialog));
+        }
+    }
+
+    #[test]
     fn video_controls_fit() {
         for (w, fullscreen) in [(MIN_W, false), (1400.0, false), (1400.0, true)] {
             let l = layout(&Input { video: true, player: true, fullscreen, ..input(w, 700.0) });
@@ -923,7 +1047,19 @@ mod tests {
             assert!(parts.windows(2).all(|p| p[0].right() <= p[1].x));
             let (x, y) = parts[1].center();
             assert_eq!(l.hit(x, y), Some(Id::Seek));
-            assert!(l.rect(Id::Print).is_none() && l.rect(Id::Ocr).is_none());
+            assert!(l.rect(Id::Print).is_none());
+        }
+    }
+
+    #[test]
+    fn long_videos_have_a_longer_bar() {
+        for floating in [false, true] {
+            let i =
+                Input { video: true, player: true, floating, panel: false, ..input(1500.0, 700.0) };
+            let width = |length| layout(&Input { length, ..i }).rect(Id::VideoBar).unwrap().w;
+            let all = [0.0, 5.0, 40.0, 120.0, 7200.0, 90_000.0].map(width);
+            assert!(all.is_sorted() && all[3] > all[1] + 100.0, "{all:?}");
+            assert!(all[0] >= 440.0 && all[4] == all[5], "{all:?}");
         }
     }
 
@@ -951,10 +1087,12 @@ mod tests {
 
     #[test]
     fn scroll_bar_only_when_needed() {
-        let few = layout(&Input { count: 3, panel: false, ..input(1200.0, 800.0) });
+        let strip = Strip::even(3, FILM_H);
+        let few = Input { count: 3, film_length: strip.length(), ..input(1200.0, 800.0) };
+        let few = layout(&Input { panel: false, ..few });
         assert!(few.film.is_some() && few.film_bar.is_none());
         assert!(few.rect(Id::FilmNext).is_none());
-        assert_eq!(film_room(few.film.unwrap(), 3, -300.0), (0.0, 0.0));
+        assert_eq!(strip.room(few.film.unwrap(), -300.0), (0.0, 0.0));
         assert!(layout(&input(1200.0, 800.0)).film_bar.is_some());
     }
 
@@ -963,24 +1101,15 @@ mod tests {
         let l = layout(&input(1200.0, 800.0));
         let (film, bar) = (l.film.unwrap(), l.film_bar.unwrap());
         for count in [40, 5_000] {
-            let end = film_clamp(film, count, f32::MAX);
+            let strip = Strip::even(count, FILM_H);
+            let end = strip.clamp(film, f32::MAX);
             for scroll in [0.0, end / 3.0, end] {
-                let thumb = film_thumb(bar, count, scroll);
+                let thumb = strip.thumb(bar, scroll);
                 assert!(thumb.x >= bar.x && thumb.right() <= bar.right() + 0.01);
-                let back = film_scroll_at(bar, count, thumb.x);
+                let back = strip.scroll_at(bar, thumb.x);
                 assert!((back - scroll).abs() < end * 1e-3, "{back} is not {scroll}");
             }
-            assert_eq!(film_room(film, count, end).1, 0.0);
+            assert_eq!(strip.room(film, end).1, 0.0);
         }
-    }
-
-    #[test]
-    fn filmstrip_only_lists_visible_cells() {
-        let film = Rect::new(8.0, 0.0, 800.0, FILM_H);
-        let scroll = film_center_scroll(film, 100_000, 50_000);
-        let seen = film_visible(film, 100_000, scroll);
-        assert!(seen.contains(&50_000));
-        assert!(seen.len() < 20);
-        assert_eq!(film_visible(film, 0, 0.0).len(), 0);
     }
 }

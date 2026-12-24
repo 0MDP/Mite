@@ -55,3 +55,37 @@
 - Gallery: narrow videos are marked too, without their length.
 - Notices look like the other bars, with a soft blur around them, and never cover
   any of them.
+- The controls of a video go while it plays too, not only while it is paused.
+  Everything else that waits for a moment, like notices, no longer waits for the
+  video either.
+- Settings: folders can be left out of the gallery with everything inside, also by
+  the right mouse button on a folder. The line below the heading says how many
+  files and folders are hidden.
+- Settings: videos can wait until they are started, and there is a default volume.
+  A video that was made louder or quieter keeps its own volume.
+- Settings are in sections by what they are about.
+- The bar below a video is longer for longer videos.
+- Filmstrip: whole pictures, if the gallery shows them whole ("River"). Very
+  narrow and very wide ones are cut off.
+- New icons for folders and for the menus of thumbnails.
+- The gallery with all pictures is there at once on start: it first shows what was
+  found the last time, and looks for changes meanwhile. The window appears with
+  thumbnails in it.
+- Filmstrip: the same shadow or light behind pictures, thin outline and ring as in
+  the gallery.
+- Text recognition works on a video too: it pauses, and the frame is read.
+- Gallery: `Ctrl`+click picks several files. Copying, copying paths, deleting and
+  the menu of the right mouse button are about all of them then.
+- Files can be dragged to other programs from the gallery, the filmstrip and the
+  picture itself (while it is not enlarged).
+- The timeline follows the pointer smoothly while a menu is open.
+- Gallery: "All photos" leads to the drives and USB sticks too.
+- Gallery: in the folder of the user, the usual folders and those that changed last
+  come first, apart from all others. Folders are sorted like the pictures.
+- The right mouse button opens a menu on the picture and on videos.
+- Pictures can be saved in another format (JPEG, PNG, TIFF, BMP), quality and size,
+  in place of the original or as a copy. A preview shows what comes out, and how
+  large the file will be. A replaced original goes to the Recycle Bin.
+- Filmstrip: `Ctrl`+wheel makes the pictures larger or smaller.
+- Buttons at the sides of the window are as far from its edge as from the top.
+- New icons for settings, playing, pausing, adding and ticks.

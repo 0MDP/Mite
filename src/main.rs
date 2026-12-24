@@ -10,6 +10,7 @@
 mod app;
 mod catalog;
 mod decode;
+mod export;
 mod field;
 mod folder;
 mod gallery;
@@ -18,11 +19,13 @@ mod i18n;
 mod loader;
 mod ocr;
 mod paint;
+mod remembered;
 #[cfg(test)]
 mod scenes;
 mod settings;
 mod shell;
 mod sizes;
+mod strip;
 mod trace;
 mod ui;
 mod video;
@@ -75,15 +78,20 @@ fn run(path: Option<PathBuf>) -> Result<()> {
     let settings = settings::Settings::load();
     let gallery = |place| {
         let how = settings.how_at(&place);
-        Job::Gallery(Query { place, how, known: None })
+        Query { place, how, excluded: settings.excluded.clone(), known: None }
     };
     let first = match &path {
-        Some(p) if p.is_dir() => gallery(Place::Folder(p.clone())),
+        Some(p) if p.is_dir() => Job::Gallery(gallery(Place::Folder(p.clone()))),
         Some(p) if folder::is_video(p) => Job::Thumb(p.clone(), loader::THUMBS[0]),
         Some(p) => Job::Preview(p.clone()),
-        None => gallery(Place::Home),
+        None => Job::Gallery(gallery(Place::Home)),
     };
     loader.urgent(first.clone());
+    if path.is_none() {
+        // Much faster than looking through all folders, which goes on meanwhile.
+        loader.urgent(Job::Remembered(gallery(Place::Home)));
+        loader.warm_up();
+    }
     let dark = shell::dark_mode();
     let hwnd = window::create(&settings, dark)?;
     let painted = window::set_backdrop(hwnd, settings.backdrop);

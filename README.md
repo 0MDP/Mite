@@ -36,8 +36,11 @@ AVIF, RAW and some videos may need an extension from the Microsoft Store.
 | `R`, `Shift+R` | rotate |
 | `F`, `F5` | full screen, slideshow |
 | `G`, `Ctrl+F` | gallery, search |
+| `Ctrl`+click | pick several files in the gallery |
+| `Ctrl`+wheel on the filmstrip | larger or smaller thumbnails |
+| `Ctrl+S` | save in another format or size |
 | `Ctrl+L` | type or paste the path of a folder |
-| `T`, `I`, `O` | filmstrip, information, text in the picture |
+| `T`, `I`, `O` | filmstrip, information, text in the picture or video frame |
 | `H` | hide or show the floating bar |
 | `Ctrl+,` | settings |
 

@@ -78,6 +78,15 @@ fn key(e: &Entry) -> u64 {
         .fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
 
+/// The proportions of a file, or usual ones until they are known.
+pub fn or_usual(aspect: Option<f32>, e: &Entry) -> f32 {
+    match aspect {
+        Some(a) if a > 0.0 => a.clamp(0.25, 6.0),
+        _ if e.is_video() => 16.0 / 9.0,
+        _ => 4.0 / 3.0,
+    }
+}
+
 /// Width divided by height as shown, or `NONE`.
 pub fn aspect(e: &Entry) -> f32 {
     if e.is_video() || e.is_in_cloud() {

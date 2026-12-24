@@ -3,9 +3,10 @@
 
 use std::path::PathBuf;
 
-use crate::app::MAX_RECENT;
+use crate::app::{MAX_RECENT, MAX_VOLUMES};
 use crate::catalog::{Filters, Group, How, Place, Sort};
 use crate::gallery::{Look, SIZE, SIZES};
+use crate::ui::{FILM_H, FILM_HS};
 
 /// What is behind the window's contents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -60,8 +61,14 @@ pub struct Settings {
     /// Order and contents of the gallery.
     pub how: How,
     pub look: Look,
-    /// Of videos, 0 to 1.
+    /// Height of the filmstrip.
+    pub film_h: f32,
+    /// Of videos, 0 to 1, unless one has a volume of its own.
     pub volume: f32,
+    /// Videos that were made louder or quieter, the last one first.
+    pub volumes: Vec<(PathBuf, f32)>,
+    /// Videos start as soon as they are opened.
+    pub autoplay: bool,
     pub muted: bool,
     /// The mouse wheel leafs through the pictures and zooms with Ctrl, instead
     /// of the other way round.
@@ -74,6 +81,8 @@ pub struct Settings {
     pub filters: Filters,
     /// Folders whose path was typed, the last one first.
     pub recent: Vec<PathBuf>,
+    /// Folders that no gallery shows, with everything inside.
+    pub excluded: Vec<PathBuf>,
 }
 
 const SORTS: [(&str, Sort); 4] = [
@@ -107,7 +116,10 @@ impl Default for Settings {
             backdrop: Backdrop::Mica,
             how: How::default(),
             look: Look { river: true, size: SIZE },
+            film_h: FILM_H,
             volume: 0.8,
+            volumes: Vec::new(),
+            autoplay: true,
             muted: false,
             wheel_leafs: false,
             glow: true,
@@ -115,8 +127,13 @@ impl Default for Settings {
             bars: Bars::Islands,
             filters: Filters::new(),
             recent: Vec::new(),
+            excluded: Vec::new(),
         }
     }
+}
+
+fn volume(s: &str) -> Option<f32> {
+    s.parse().ok().filter(|v| (0.0..=1.0).contains(v))
 }
 
 fn file() -> Option<PathBuf> {
@@ -174,11 +191,20 @@ impl Settings {
                     let size = value.parse().ok().filter(|v| SIZES.contains(v));
                     s.look.size = size.unwrap_or(s.look.size);
                 }
-                "volume" => {
-                    let volume = value.parse().ok().filter(|v| (0.0..=1.0).contains(v));
-                    s.volume = volume.unwrap_or(s.volume);
+                "film-size" => {
+                    let h = value.parse().ok().filter(|v| FILM_HS.contains(v));
+                    s.film_h = h.unwrap_or(s.film_h);
                 }
+                "volume" => {
+                    s.volume = volume(value).unwrap_or(s.volume);
+                }
+                "volume-of" if s.volumes.len() < MAX_VOLUMES => {
+                    let own = value.split_once('|');
+                    s.volumes.extend(own.and_then(|(v, path)| Some((path.into(), volume(v)?))));
+                }
+                "autoplay" => s.autoplay = value == "1",
                 "muted" => s.muted = value == "1",
+                "exclude" if !value.is_empty() => s.excluded.push(value.into()),
                 "recent" if s.recent.len() < MAX_RECENT => s.recent.push(value.into()),
                 "glow" => s.glow = value == "1",
                 "rounded" => s.rounded = value == "1",
@@ -229,7 +255,9 @@ impl Settings {
         }
         out += &format!("river={}\n", u8::from(self.look.river));
         out += &format!("size={}\n", self.look.size);
+        out += &format!("film-size={}\n", self.film_h);
         out += &format!("volume={}\nmuted={}\n", self.volume, u8::from(self.muted));
+        out += &format!("autoplay={}\n", u8::from(self.autoplay));
         out += &format!("glow={}\n", u8::from(self.glow));
         out += &format!("rounded={}\n", u8::from(self.rounded));
         out += &format!("bars={}\n", self.bars.name());
@@ -237,6 +265,14 @@ impl Settings {
         // A path that is not proper Unicode is not worth the trouble.
         for dir in self.recent.iter().filter_map(|d| d.to_str()) {
             out += &format!("recent={dir}\n");
+        }
+        for dir in self.excluded.iter().filter_map(|d| d.to_str()) {
+            out += &format!("exclude={dir}\n");
+        }
+        for (path, volume) in &self.volumes {
+            if let Some(path) = path.to_str() {
+                out += &format!("volume-of={volume}|{path}\n");
+            }
         }
         out
     }
@@ -262,7 +298,10 @@ mod tests {
                 backdrop,
                 how,
                 look,
+                film_h: 123.5,
                 volume: 0.25,
+                volumes: vec![("D:\\a|b=c.mp4".into(), 0.5), ("D:\\d.mkv".into(), 0.0)],
+                autoplay: false,
                 muted: true,
                 wheel_leafs: true,
                 glow: false,
@@ -270,6 +309,7 @@ mod tests {
                 bars: Bars::Floating,
                 filters: [(PathBuf::new(), formats), ("D:\\a=b, c".into(), icons)].into(),
                 recent: vec!["D:\\Фото = 1".into(), "C:\\b".into()],
+                excluded: vec!["D:\\Личное".into()],
             };
             assert_eq!(Settings::parse(&s.to_text()), s);
         }
@@ -285,7 +325,7 @@ mod tests {
 
     #[test]
     fn damaged_files_are_harmless() {
-        let text = "window=1,2,x\nwindow=9,9,1,1\nbackdrop=glass\nnonsense\n=\nsize=NaN\nsort=x\nvolume=7\nformats=,+,x\n";
+        let text = "window=1,2,x\nwindow=9,9,1,1\nbackdrop=glass\nnonsense\n=\nsize=NaN\nfilm-size=9\nsort=x\nvolume=7\nvolume-of=x|a\nvolume-of=1\nexclude=\nformats=,+,x\n";
         assert_eq!(Settings::parse(text), Settings::default());
     }
 }

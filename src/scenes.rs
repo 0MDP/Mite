@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 
-use crate::app::{Action, App, Deed, Effect, ICONS_BY, MenuItem, Panel, Timer};
+use crate::app::{Action, App, Deed, Effect, ICONS_BY, MenuItem, Panel, TextScan, Timer};
 use crate::catalog::{Group, Place, Sort};
 use crate::decode::Pixels;
+use crate::export::Format;
+use crate::field::Edit;
 use crate::gfx::{self, Gfx, Kind};
 use crate::loader::Loader;
 use crate::paint::Theme;
@@ -98,6 +100,14 @@ struct Scene {
 
 impl Scene {
     fn new(file: &Path, dark: bool, backdrop: Backdrop) -> Self {
+        Self::with(file, dark, backdrop, PICTURES)
+    }
+
+    fn new_with(file: &Path, dark: bool, files: usize) -> Self {
+        Self::with(file, dark, Backdrop::Mica, files)
+    }
+
+    fn with(file: &Path, dark: bool, backdrop: Backdrop, files: usize) -> Self {
         // SAFETY: first COM call of this thread.
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         let settings = Settings { backdrop, ..Settings::default() };
@@ -109,7 +119,7 @@ impl Scene {
         app.set_renderer(Gfx::new(Kind::Software, &device, crate::fonts().unwrap()).unwrap());
         app.open(file.to_owned());
         let mut scene = Self { app };
-        scene.wait(|a| a.picture().is_some() && a.files.len() == PICTURES);
+        scene.wait(|a| a.picture().is_some() && a.files.len() == files);
         scene.settle();
         scene
     }
@@ -261,8 +271,16 @@ fn window_background_can_be_chosen() {
     assert_eq!(s.app.panel, Some(Panel::Settings));
     s.settle();
     s.draw("settings");
+    s.app.on_wheel(s.app.layout.settings.unwrap().center().0, 300.0, -99.0, false, false);
     s.click(Id::Credit);
     assert!(s.app.effects.iter().any(|e| matches!(e, Effect::OpenLink(ICONS_BY))));
+    // The default volume follows the pointer.
+    let row = crate::ui::volume_track(s.app.layout.rect(Id::DefaultVolume).unwrap());
+    s.app.on_mouse_down(row.x + row.w * 0.25, row.center().1);
+    s.app.on_mouse_up(row.x + row.w * 0.25, row.center().1);
+    assert!((s.app.settings().volume - 0.25).abs() < 0.01);
+    s.draw("settings below");
+    s.app.on_wheel(row.x, 300.0, 99.0, false, false);
 
     for b in [Backdrop::MicaAlt, Backdrop::Plain] {
         s.app.effects.clear();
@@ -409,6 +427,81 @@ fn glass_over_pictures() {
         s.hover(Id::Prev);
         s.draw(if dark { "glass dark on white" } else { "glass light on white" });
     }
+}
+
+#[test]
+fn folders_can_be_excluded() {
+    let folder = Folder::new("excluded");
+    let (own, trip) = (folder.0.join("Own"), folder.0.join("Trip"));
+    for (n, dir) in [&own, &trip].into_iter().enumerate() {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::copy(folder.file(n), dir.join("inside.bmp")).unwrap();
+    }
+    let mut s = Scene::new(&folder.file(WHITE), true, Backdrop::Mica);
+    s.click(Id::Gallery);
+    s.wait(|a| a.gallery.loaded);
+    s.app.act(Action::First);
+    s.settle();
+    // They are sorted like the pictures: the one that was made last comes first.
+    assert_eq!(s.app.gallery.folders(), [trip.clone(), own.clone()]);
+    s.app.act(Action::SortBy(Sort::Name));
+    s.wait(|a| a.gallery.folders()[0] == own);
+    s.settle();
+
+    let (x, y) = s.app.gallery.folder(0).center();
+    s.app.on_right_click(x, y);
+    s.draw("right folder");
+    let menu = s.app.menu.as_ref().unwrap();
+    let hide = menu.items.iter().position(|i| i.action == Action::On(Deed::Hide)).unwrap();
+    let (x, y) = menu.row(hide).center();
+    s.app.on_mouse_down(x, y);
+    s.app.on_mouse_up(x, y);
+    assert!(s.app.effects.iter().any(|e| matches!(e, Effect::SaveSettings)));
+    s.wait(|a| a.gallery.folders() == std::slice::from_ref(&trip));
+    s.app.toast = None;
+    s.app.act(Action::Settings);
+    s.settle();
+    s.app.settings_scroll = 9999.0;
+    s.app.relayout();
+    s.draw("excluded");
+    assert_eq!(s.app.gallery.list.hidden, 1);
+    // Neither further down, nor in what is remembered of it.
+    s.app.open_gallery(Place::Tree(folder.0.clone()));
+    s.wait(|a| a.gallery.loaded);
+    assert_eq!(s.app.counts, (PICTURES + 1, 0, 1));
+    assert_eq!(s.app.settings().excluded, std::slice::from_ref(&own));
+
+    // Going there still shows it, and one may change one's mind.
+    s.app.open_gallery(Place::Folder(own.clone()));
+    s.wait(|a| a.gallery.loaded);
+    assert_eq!(s.app.gallery.files().len(), 1);
+    s.app.open_gallery(Place::Folder(folder.0.clone()));
+    s.wait(|a| a.gallery.loaded);
+    s.click(Id::Include(0));
+    s.wait(|a| a.gallery.folders().len() == 2);
+    assert!(s.app.excluded.is_empty());
+}
+
+#[test]
+fn filmstrip_shows_whole_pictures() {
+    let folder = Folder::new("film-river");
+    let mut s = Scene::new(&folder.file(WHITE), true, Backdrop::Mica);
+    let film = s.app.layout.film.unwrap();
+    let ratio = |s: &Scene, i| {
+        let r = s.app.strip.cell(film, 0.0, i);
+        r.w / r.h
+    };
+    // 900 x 600, 600 x 900, and one that is cut off.
+    assert!((ratio(&s, 0) - 1.5).abs() < 0.01 && (ratio(&s, 1) - 2.0 / 3.0).abs() < 0.01);
+    assert!((ratio(&s, 3) - 2.0).abs() < 0.01);
+    s.wait(|a| a.files.len() == PICTURES);
+    let cell = s.app.strip.cell(film, s.app.film_scroll, WHITE);
+    assert!((cell.center().0 - film.center().0).abs() < 1.0);
+    s.draw("film river");
+    // As the gallery does it.
+    s.app.look.river = false;
+    s.app.relayout();
+    assert_eq!(ratio(&s, 0), ratio(&s, 1));
 }
 
 #[test]
@@ -716,7 +809,7 @@ fn thumbnails_have_a_menu() {
         std::mem::take(&mut s.app.effects)
     };
     let film = s.app.layout.film.unwrap();
-    let (x, y) = crate::ui::film_cell(film, s.app.film_scroll, 5).center();
+    let (x, y) = s.app.strip.cell(film, s.app.film_scroll, 5).center();
     let other = s.app.files[5].path.clone();
     s.app.on_right_click(x, y);
     s.settle();
@@ -730,13 +823,10 @@ fn thumbnails_have_a_menu() {
     assert!(done.iter().any(|e| matches!(e, Effect::CopyText(t, _) if *t == quoted)));
     s.app.on_right_click(x, y);
     let done = choose(&mut s, Deed::Delete);
-    assert!(done.iter().any(|e| matches!(e, Effect::Recycle(p) if *p == other)));
+    assert!(done.iter().any(|e| matches!(e, Effect::Recycle(p) if *p == [other.clone()])));
     // The picture on screen is another one, and stays.
     s.app.on_deleted(&other);
     assert_eq!((s.app.files.len(), s.app.current.clone()), (PICTURES - 1, Some(folder.file(3))));
-    let (x, y) = s.app.layout.canvas.center();
-    s.app.on_right_click(x, y);
-    assert!(s.app.menu.is_none());
 
     s.app.act(Action::Gallery);
     s.wait(|a| !a.gallery.files().is_empty());
@@ -811,6 +901,25 @@ fn play_video(kind: Kind) {
     let rect = s.app.view.image_rect(&s.app.stage().unwrap());
     assert_eq!(at(&b, (rect.x + 40.0, rect.y + 40.0))[3], 255);
 
+    // The frame that is handed to text recognition is the one on screen.
+    let v = s.app.video.as_ref().unwrap();
+    let copy = v.frame().unwrap();
+    assert!(copy.data.len() == (copy.w * copy.h * 4) as usize && copy.w > 0);
+    // Not in the middle, where a sign may lie on it.
+    let middle = at(&b, (rect.x + rect.w / 4.0, rect.y + rect.h / 4.0));
+    let i = ((copy.h / 4 * copy.w + copy.w / 4) * 4) as usize;
+    for c in 0..3 {
+        assert!(copy.data[i + c].abs_diff(middle[c]) < 24, "{:?} {middle:?}", &copy.data[i..i + 4]);
+    }
+    s.app.act(Action::PlayPause);
+    s.app.act(Action::Ocr);
+    assert!(!s.app.video.as_ref().unwrap().is_playing(), "reading pauses");
+    s.wait(|a| !matches!(a.text, TextScan::Running));
+    s.settle();
+    s.draw(&format!("video text {kind:?}"));
+    s.app.act(Action::Skip(1.0));
+    assert!(matches!(s.app.text, TextScan::None) && s.app.panel.is_none());
+
     // The controls go when the pointer rests, even on them, or leaves the video.
     for bars in [Bars::Islands, Bars::Floating] {
         s.app.act(Action::Bars(bars));
@@ -852,12 +961,22 @@ fn play_video(kind: Kind) {
     s.app.act(Action::TrayToggle);
     s.app.act(Action::Bars(Bars::Islands));
 
+    // Its volume is its own from now on, another video begins with the usual one.
+    s.app.volume = s.app.default_volume;
+    s.app.act(Action::Louder(-0.3));
+    let own = s.app.volume;
+    s.app.set_silent();
+    assert_eq!(s.app.settings().volumes, [(clip.clone(), own)]);
+    assert_eq!(s.app.settings().volume, Settings::default().volume);
+    s.app.volume = 0.9;
+
     // Back from its neighbour, it is there with the very next frame.
     let shown = |a: &App| a.picture().is_some() && a.blend() == 1.0;
     s.app.act(Action::Go(1));
     assert!(s.app.video.is_none());
     s.app.act(Action::Go(-1));
     assert!(s.app.video.as_ref().is_some_and(|v| v.is_playing()));
+    assert_eq!(s.app.volume, own);
     let begun = Instant::now();
     while !shown(&s.app) {
         assert!(begun.elapsed() < Duration::from_secs(5), "does not come back");
@@ -891,8 +1010,29 @@ fn play_video(kind: Kind) {
     s.app.forget_prepared();
     s.app.on_timer(Timer::Play);
     assert!(s.app.effects.iter().any(|e| matches!(e, Effect::Play(p) if *p == clip)));
-    let made = crate::video::Player::new(Default::default(), &clip, device, true);
+    let made = crate::video::Player::new(Default::default(), &clip, device.clone(), true);
     s.app.on_player(clip.clone(), made);
+
+    // If videos do not start at once, the first frame is there and waits.
+    s.app.act(Action::Autoplay);
+    s.app.act(Action::Go(1));
+    s.app.forget_prepared();
+    s.app.act(Action::Go(-1));
+    let made = crate::video::Player::new(Default::default(), &clip, device, false);
+    s.app.on_player(clip.clone(), made);
+    let begun = Instant::now();
+    while !shown(&s.app) {
+        assert!(begun.elapsed() < Duration::from_secs(5), "no first frame");
+        s.app.step();
+    }
+    s.settle();
+    assert!(s.app.waits_for_start());
+    let (x, y) = s.app.layout.canvas.center();
+    s.app.on_mouse_move(x, y);
+    s.draw(&format!("video waits {kind:?}"));
+    s.app.on_mouse_down(x, y);
+    s.app.on_mouse_up(x, y);
+    assert!(s.app.video.as_ref().unwrap().is_playing() && !s.app.waits_for_start());
 
     // Letting go of the file, so that it can be deleted.
     s.app.effects.clear();
@@ -904,6 +1044,320 @@ fn play_video(kind: Kind) {
         std::thread::sleep(Duration::from_millis(5));
     }
     eprintln!("released after {:?}", begun.elapsed());
+}
+
+/// Picking files with Ctrl, and dragging them to other programs.
+#[test]
+fn several_files() {
+    let folder = Folder::new("several");
+    with_dates(&folder);
+    let mut s = Scene::new_with(&folder.file(3), true, PICTURES + 1);
+    let drag_from = |s: &mut Scene, (x, y): (f32, f32)| {
+        s.app.effects.clear();
+        s.app.on_mouse_move(x, y);
+        s.app.on_mouse_down(x, y);
+        s.app.on_mouse_move(x + 3.0, y);
+        assert!(!s.app.effects.iter().any(|e| matches!(e, Effect::DragOut(_))), "too soon");
+        s.app.on_mouse_move(x + 30.0, y);
+        s.app.on_mouse_up(x + 30.0, y);
+        std::mem::take(&mut s.app.effects).into_iter().find_map(|e| match e {
+            Effect::DragOut(files) => Some(files),
+            _ => None,
+        })
+    };
+    // From the picture, but not from what is beside it, nor when it can be moved.
+    let shown = s.app.view.image_rect(&s.app.stage().unwrap());
+    assert_eq!(drag_from(&mut s, shown.center()), Some(vec![folder.file(3)]));
+    assert_eq!(drag_from(&mut s, (shown.x - 12.0, shown.center().1)), None);
+    s.app.open(folder.file(3));
+    s.wait(|a| a.picture().is_some() && a.files.len() == PICTURES + 1);
+    s.settle();
+    s.app.act(Action::ZoomTo(4.0));
+    s.settle();
+    assert_eq!(drag_from(&mut s, shown.center()), None);
+    s.app.act(Action::Fit);
+    s.settle();
+    let film = s.app.layout.film.unwrap();
+    let cell = s.app.strip.cell(film, s.app.film_scroll, 5).center();
+    let other = s.app.files[5].path.clone();
+    assert_eq!(drag_from(&mut s, cell), Some(vec![other]));
+    assert_eq!(s.app.current, Some(folder.file(3)), "dragging does not open");
+    s.app.on_mouse_move(cell.0, cell.1);
+    s.settle();
+    assert!(s.app.lit(5) > 0.9);
+    s.draw("film lit");
+
+    s.app.act(Action::Gallery);
+    s.wait(|a| !a.gallery.files().is_empty());
+    s.settle();
+    let canvas = s.app.layout.canvas;
+    let seen: Vec<usize> = s.app.gallery.visible(s.app.gallery.scroll).collect();
+    let place = |s: &Scene, i: usize| s.app.gallery.cell(i).center();
+    let seen: Vec<usize> =
+        seen.into_iter().filter(|i| canvas.contains(place(&s, *i).0, place(&s, *i).1)).collect();
+    let path = |s: &Scene, i: usize| s.app.gallery.files()[i].path.clone();
+    let pick = |s: &mut Scene, i: usize| {
+        let (x, y) = place(s, i);
+        s.app.on_mouse_move(x, y);
+        s.app.ctrl = true;
+        s.app.on_mouse_down(x, y);
+        s.app.on_mouse_up(x, y);
+        s.app.ctrl = false;
+    };
+    for i in [seen[3], seen[0], seen[1], seen[3]] {
+        pick(&mut s, i);
+    }
+    s.settle();
+    s.draw("several chosen");
+    let two = vec![path(&s, seen[0]), path(&s, seen[1])];
+    assert!(s.app.browsing && s.app.chosen_count() == 2);
+    // One of them brings the others along; one that is not picked goes alone.
+    let at = place(&s, seen[1]);
+    assert_eq!(drag_from(&mut s, at), Some(two.clone()));
+    let at = place(&s, seen[2]);
+    assert_eq!(drag_from(&mut s, at), Some(vec![path(&s, seen[2])]));
+    s.app.act(Action::Copy);
+    assert!(s.app.effects.iter().any(|e| matches!(e, Effect::CopyFiles(f, None) if *f == two)));
+    let (x, y) = place(&s, seen[0]);
+    s.app.on_right_click(x, y);
+    s.settle();
+    s.draw("several menu");
+    s.app.act(Action::Escape);
+    s.app.effects.clear();
+    s.app.act(Action::Delete);
+    assert!(s.app.effects.iter().any(|e| matches!(e, Effect::Recycle(f) if *f == two)));
+    s.app.on_deleted(&two[0]);
+    assert_eq!(s.app.chosen_count(), 1);
+    s.app.act(Action::Escape);
+    assert!(s.app.chosen_count() == 0 && s.app.browsing);
+
+    // The timeline follows the pointer while a menu is open, too.
+    s.app.act(Action::SortMenu);
+    s.settle();
+    assert!(s.app.menu.is_some());
+    {
+        let line = s.app.layout.rect(Id::Timeline).unwrap();
+        for y in [line.y + 60.0, line.y + 160.0] {
+            s.app.on_mouse_move(line.center().0, y);
+            assert!(s.app.dirty && s.app.hover == Some(Id::Timeline));
+            s.settle();
+            s.app.dirty = false;
+        }
+    }
+}
+
+#[test]
+fn filmstrip_can_be_zoomed() {
+    let folder = Folder::new("film-zoom");
+    let mut s = Scene::new(&folder.file(25), true, Backdrop::Mica);
+    let film = s.app.layout.film.unwrap();
+    let place = |s: &Scene, i| s.app.strip.cell(s.app.layout.film.unwrap(), s.app.film_scroll, i);
+    let i = s.app.strip.visible(film, s.app.film_scroll).start + 3;
+    let (x, y) = place(&s, i).center();
+    let mut last = film.h;
+    for _ in 0..3 {
+        s.app.on_wheel(x, y, 1.0, false, true);
+        let h = s.app.layout.film.unwrap().h;
+        assert!(h > last + 5.0 && (place(&s, i).center().0 - x).abs() < 1.0);
+        last = h;
+    }
+    s.settle();
+    s.draw("film zoomed");
+    assert_eq!(s.app.current, Some(folder.file(25)));
+    let kept = s.app.settings().film_h;
+    for (ticks, share) in [(50.0, 0.32), (-50.0, 0.1)] {
+        s.app.on_wheel(x, s.app.layout.film.unwrap().center().1, ticks, false, true);
+        assert!(s.app.layout.film.unwrap().h < 820.0 * share);
+    }
+    assert!(kept > 100.0 && s.app.settings().film_h == 52.0);
+    // Without the key, the wheel scrolls as before.
+    let before = s.app.film_room().0;
+    s.app.on_wheel(x, s.app.layout.film.unwrap().center().1, -2.0, false, false);
+    s.settle();
+    assert!(s.app.film_room().0 > before + 100.0);
+}
+
+#[test]
+fn picture_has_a_menu() {
+    let folder = Folder::new("picture-menu");
+    let mut s = Scene::new(&folder.file(3), true, Backdrop::Mica);
+    let center = s.app.layout.canvas.center();
+    s.app.on_right_click(center.0, center.1);
+    let menu = s.app.menu.as_ref().unwrap();
+    let top: Vec<Action> = menu.items[..menu.buttons].iter().map(|i| i.action).collect();
+    assert_eq!(top, [Action::Edit, Action::Copy, Action::CopyPath, Action::Delete]);
+    let rows: Vec<Rect> = (0..menu.items.len()).map(|i| menu.row(i)).collect();
+    assert!(rows[..4].iter().all(|r| r.y == rows[0].y) && rows[4].y >= rows[0].bottom());
+    assert!(rows.iter().all(|r| r.meet(menu.rect) == *r));
+    let (x, y) = rows[2].center();
+    s.app.on_mouse_move(x, y);
+    s.app.on_timer(Timer::Tip);
+    s.draw("picture menu");
+    s.app.effects.clear();
+    s.app.on_mouse_down(x, y);
+    s.app.on_mouse_up(x, y);
+    assert!(s.app.menu.is_none());
+    assert!(s.app.effects.iter().any(|e| matches!(e, Effect::CopyText(..))));
+
+    // The programs are listed where the menu was, not at the button.
+    s.app.on_right_click(center.0, center.1);
+    let menu = s.app.menu.as_ref().unwrap();
+    let at = (menu.rect.x, menu.rect.y);
+    let i = menu.items.iter().position(|i| i.action == Action::OpenWithMenu).unwrap();
+    let (x, y) = menu.row(i).center();
+    s.app.on_mouse_down(x, y);
+    s.app.on_mouse_up(x, y);
+    s.app.show_handlers(Vec::new());
+    let menu = s.app.menu.as_ref().unwrap();
+    assert_eq!((menu.rect.x, menu.rect.y), at);
+}
+
+#[test]
+fn saving_in_another_format() {
+    let folder = Folder::new("saving");
+    let mut s = Scene::new(&folder.file(3), true, Backdrop::Mica);
+    s.app.act(Action::Rotate(1));
+    s.app.act(Action::SaveAs);
+    let done = |a: &App| a.export.as_ref().is_some_and(|e| e.is_ready());
+    s.wait(done);
+    s.settle();
+    s.draw("save bmp");
+    let e = s.app.export.as_ref().unwrap();
+    assert_eq!((e.from, e.format, e.replaces()), ((500, 1200), Format::Bmp, true));
+    s.click(Id::Format(Format::Jpeg));
+    s.wait(done);
+    let size = |s: &Scene| s.app.export.as_ref().unwrap().made.as_ref().unwrap().bytes();
+    let good = size(&s);
+    s.settle();
+    s.draw("save jpeg");
+    let bar = s.app.layout.rect(Id::Quality).unwrap();
+    s.app.on_mouse_down(bar.center().0, bar.center().1);
+    s.app.on_mouse_move(bar.x + 20.0, bar.center().1);
+    s.app.on_mouse_up(bar.x + 20.0, bar.center().1);
+    s.wait(done);
+    assert!(size(&s) < good, "{} {good}", size(&s));
+    assert!(!s.app.export.as_ref().unwrap().replaces());
+
+    // Typing one side changes the other; nonsense is ignored.
+    s.click(Id::Side(0));
+    for c in ["2", "x", "5", "0"] {
+        s.app.type_text(c);
+    }
+    let e = s.app.export.as_ref().unwrap();
+    assert_eq!((e.size, e.sides[1].text()), ((250, 600), "600"));
+    s.draw("save typing");
+    s.app.next_side();
+    s.app.edit_text(Edit::Delete);
+    s.app.act(Action::Go(1));
+    assert_eq!(s.app.current, Some(folder.file(3)), "nothing else reacts");
+    s.click(Id::Percent(75));
+    let e = s.app.export.as_ref().unwrap();
+    assert_eq!((e.size, e.typing()), ((375, 900), false));
+    assert_eq!((e.sides[0].text(), e.sides[1].text()), ("375", "900"));
+
+    // Saving waits until everything is finished.
+    let save = |s: &mut Scene| {
+        for _ in 0..5000 {
+            s.app.on_loaded();
+            let found = s.app.effects.iter().position(|e| matches!(e, Effect::Save(_)));
+            if let Some(i) = found {
+                let Effect::Save(save) = s.app.effects.remove(i) else { unreachable!() };
+                return save;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("nothing to save");
+    };
+    s.click(Id::Save);
+    let first = save(&mut s);
+    assert!(!first.replace);
+    let to = crate::shell::save(Default::default(), &first).unwrap().unwrap();
+    assert_eq!(to, folder.0.join("picture 03.jpg"));
+    s.app.on_saved(first.path, Some(to.clone()));
+    assert!(s.app.export.is_none() && s.app.toast.is_some());
+    s.wait(|a| a.files.len() == PICTURES + 1);
+    assert_eq!(s.app.current, Some(folder.file(3)));
+
+    // The same format again, as a copy, under a name that is free.
+    s.app.open(to.clone());
+    s.wait(|a| a.picture().is_some() && a.files.len() == PICTURES + 1);
+    s.settle();
+    assert_eq!(s.app.shown_size(), Some((375, 900)));
+    s.app.act(Action::Resize);
+    assert!(s.app.typing());
+    s.wait(done);
+    s.click(Id::SaveMenu);
+    s.draw("save menu");
+    let (x, y) = s.app.menu.as_ref().unwrap().row(0).center();
+    s.app.on_mouse_down(x, y);
+    s.app.on_mouse_up(x, y);
+    let second = save(&mut s);
+    assert!(!second.replace);
+    let copy = crate::shell::save(Default::default(), &second).unwrap().unwrap();
+    assert_eq!(copy, folder.0.join("picture 03 (2).jpg"));
+    s.app.on_saved(second.path, Some(copy));
+    // And in place of the original.
+    s.app.act(Action::Rotate(1));
+    s.app.act(Action::Resize);
+    s.click(Id::Save);
+    let third = save(&mut s);
+    assert!(third.replace);
+    s.app.on_saved(third.path.clone(), None);
+    assert!(s.app.export.is_some(), "still there if it did not work");
+    std::fs::write(&third.path, &*third.data).unwrap();
+    s.app.on_saved(third.path.clone(), Some(third.path));
+    s.wait(|a| a.picture().is_some());
+    assert_eq!(s.app.shown_size(), Some((900, 375)), "not turned twice");
+
+    s.app.size = (580, 420);
+    s.app.theme.dark = false;
+    s.app.relayout();
+    s.app.act(Action::SaveAs);
+    s.wait(done);
+    s.settle();
+    s.draw("save small light");
+    // A click beside the window closes it.
+    s.app.on_mouse_down(8.0, 200.0);
+    s.app.on_mouse_up(8.0, 200.0);
+    assert!(s.app.export.is_none());
+}
+
+/// Not run with the others: shows what is on this computer.
+#[test]
+#[ignore]
+fn own_folders() {
+    let folder = Folder::new("own");
+    let mut s = Scene::new(&folder.file(3), true, Backdrop::Mica);
+    let own = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+    for (name, place) in [("own home", Place::Home), ("own folder", Place::Folder(own))] {
+        s.app.open_gallery(place);
+        s.wait(|a| a.gallery.loaded);
+        s.settle();
+        s.draw(name);
+    }
+    assert!(s.app.gallery.folder_headings().count() == 2);
+}
+
+/// Not run with the others: leaves a file in the Recycle Bin.
+#[test]
+#[ignore]
+fn saving_replaces_the_original() {
+    let folder = Folder::new("replacing");
+    let path = folder.file(3);
+    // SAFETY: first COM call of this thread.
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let created = std::fs::metadata(&path).unwrap().created().unwrap();
+    let save = crate::shell::Save {
+        data: std::sync::Arc::new(vec![1, 2, 3]),
+        path: path.clone(),
+        format: Format::Bmp,
+        replace: true,
+    };
+    let to = crate::shell::save(Default::default(), &save).unwrap();
+    assert_eq!(to, Some(path.clone()));
+    assert_eq!(std::fs::read(&path).unwrap(), [1, 2, 3]);
+    assert_eq!(std::fs::metadata(&path).unwrap().created().unwrap(), created);
+    assert_eq!(std::fs::read_dir(&folder.0).unwrap().count(), PICTURES);
 }
 
 #[test]
@@ -950,7 +1404,10 @@ fn dark_pictures_stand_out() {
     assert!(bright[3] > 40 && bright[0] < bright[3] / 2, "{bright:?} is not dark");
     // Around the one under the pointer there is a ring, with a gap.
     let r = s.app.gallery.cell(7);
-    assert!(at(&shot, (r.x - 3.0, y))[3] > 180 && at(&shot, (r.x - 1.0, y))[3] < 150);
+    // It may lie between two pixels.
+    let from_outside: Vec<u8> = (0..6).map(|d| at(&shot, (r.x - 5.0 + d as f32, y))[3]).collect();
+    let ring = from_outside.iter().position(|a| *a > 180).expect("no ring");
+    assert!(from_outside[ring..].iter().any(|a| *a < 150), "no gap: {from_outside:?}");
 
     s.app.act(Action::Shades);
     let (x, y) = (r.right() + 4.0, r.center().1);

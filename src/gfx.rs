@@ -81,6 +81,28 @@ pub enum Symbol {
     Grid,
     Group,
     Sort,
+    Open,
+    Reveal,
+    Copy,
+    Link,
+    Desktop,
+    Folder,
+    FolderPictures,
+    FolderVideos,
+    FolderDownloads,
+    FolderDocuments,
+    FolderMusic,
+    FolderUser,
+    FolderCloud,
+    Drive,
+    Usb,
+    Done,
+    Plus,
+    Pause,
+    Settings,
+    SaveAs,
+    Resize,
+    Wallpaper,
 }
 
 impl Symbol {
@@ -119,6 +141,28 @@ impl Symbol {
             Self::Grid => '\u{E80A}',
             Self::Group => '\u{F168}',
             Self::Sort => '\u{E8CB}',
+            Self::Open => '\u{E8E5}',
+            Self::Reveal => '\u{E838}',
+            Self::Copy => '\u{E8C8}',
+            Self::Link => '\u{E71B}',
+            Self::Desktop => '\u{E7F4}',
+            Self::Folder => '\u{E8B7}',
+            Self::FolderPictures => '\u{E8B9}',
+            Self::FolderVideos => '\u{E714}',
+            Self::FolderDownloads => '\u{E896}',
+            Self::FolderDocuments => '\u{E8A5}',
+            Self::FolderMusic => '\u{E8D6}',
+            Self::FolderUser => '\u{E77B}',
+            Self::FolderCloud => '\u{E753}',
+            Self::Drive => '\u{EDA2}',
+            Self::Usb => '\u{E88E}',
+            Self::Done => '\u{E73E}',
+            Self::Plus => '\u{E710}',
+            Self::Pause => '\u{E769}',
+            Self::Settings => '\u{E713}',
+            Self::SaveAs => '\u{E792}',
+            Self::Resize => '\u{E744}',
+            Self::Wallpaper => '\u{E771}',
         }
     }
 }
@@ -607,6 +651,21 @@ impl Gfx {
             self.ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
         }
         self.fill(r, radius, tint);
+    }
+
+    /// Blurs everything drawn so far and darkens it by `shade`, for a window that
+    /// lies on top of it.
+    pub fn veil(&self, r: Rect, shade: f32) {
+        if let Ok(brush) = self.blurred(r, 12.0) {
+            // SAFETY: plain COM calls on live objects.
+            unsafe {
+                // As in `frosted`.
+                self.ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+                self.ctx.FillRectangle(&rect_f(r), &brush);
+                self.ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+            }
+        }
+        self.fill(r, 0.0, rgba(0.0, 0.0, 0.0, shade));
     }
 
     /// Draws a small picture whole, in the middle of `r`.

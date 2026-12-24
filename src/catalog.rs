@@ -1,13 +1,13 @@
 //! What a gallery lists and in which order. Runs on worker threads: sorting
 //! twenty thousand names the way File Explorer does takes a moment.
 
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::folder::{self, Entry};
+use crate::folder::{self, Entry, Folder, Kind};
 use crate::shell;
 
 /// What a gallery shows.
@@ -123,7 +123,7 @@ impl How {
 
 /// Everything found at a place, before anything is left out.
 pub struct Found {
-    pub folders: Vec<PathBuf>,
+    pub folders: Vec<Folder>,
     pub files: Vec<Entry>,
 }
 
@@ -152,8 +152,30 @@ impl std::fmt::Debug for Known {
 pub struct Query {
     pub place: Place,
     pub how: How,
+    /// Folders that are not to be shown.
+    pub excluded: Vec<PathBuf>,
     /// Spares looking at the disk again if only `how` has changed.
     pub known: Option<Known>,
+}
+
+impl Query {
+    /// The folders to leave out here. Whoever goes into one of them wants to see it.
+    fn hides(&self) -> Vec<&Path> {
+        let here = |dir: &Path| self.place.dir().is_some_and(|place| within(place, dir));
+        self.excluded.iter().map(PathBuf::as_path).filter(|dir| !here(dir)).collect()
+    }
+
+    pub fn arrange(&self, found: &Found) -> Listing {
+        arrange(found, &self.how, &self.hides())
+    }
+}
+
+/// Whether something is a certain folder, or inside it.
+pub fn within(path: &Path, dir: &Path) -> bool {
+    let (path, dir) = (path.as_os_str().as_encoded_bytes(), dir.as_os_str().as_encoded_bytes());
+    let Some((start, rest)) = path.split_at_checked(dir.len()) else { return false };
+    let ends = rest.is_empty() || rest[0] == b'\\' || dir.ends_with(b"\\");
+    ends && start.eq_ignore_ascii_case(dir)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -169,6 +191,8 @@ pub enum Heading {
 #[derive(Default, PartialEq)]
 pub struct Listing {
     pub folders: Vec<PathBuf>,
+    /// What kind of folder each of them is.
+    pub kinds: Vec<Kind>,
     pub files: Vec<Entry>,
     /// Headings with the number of files below them; none if not grouped.
     pub groups: Vec<(Heading, usize)>,
@@ -176,6 +200,8 @@ pub struct Listing {
     pub marks: Vec<([u16; 2], usize)>,
     /// Extensions at this place with their numbers, the most frequent first.
     pub formats: Vec<(String, usize)>,
+    /// How many of the excluded folders would have been seen.
+    pub hidden: usize,
 }
 
 pub fn find(place: &Place) -> Found {
@@ -184,26 +210,102 @@ pub fn find(place: &Place) -> Found {
             let roots = shell::picture_roots();
             let files = folder::all(roots.clone());
             // Without any pictures there is a hint instead of folders.
-            let folders = if files.is_empty() { Vec::new() } else { roots };
+            let mut folders = Vec::new();
+            if !files.is_empty() {
+                folders.extend(roots.into_iter().map(|dir| Folder::new(dir, Kind::Usual)));
+                folders.extend(shell::ready_drives().into_iter().map(|d| {
+                    let kind = Kind::Drive { name: d.name, removable: d.removable };
+                    Folder::new(d.root, kind)
+                }));
+            }
             Found { folders, files }
         }
-        Place::Folder(dir) => Found { folders: folder::subfolders(dir), files: folder::list(dir) },
+        Place::Folder(dir) => {
+            let mut folders = plain(folder::subfolders(dir));
+            if shell::is_own_folder(dir) {
+                suggest(&mut folders, &shell::usual_in_own());
+            }
+            Found { folders, files: folder::list(dir) }
+        }
         Place::Near(dir) => {
             // The folders offered are those whose contents are not shown yet.
             let (mut folders, mut files) = (Vec::new(), folder::list(dir));
             for inner in folder::subfolders(dir) {
-                files.append(&mut folder::list(&inner));
-                folders.append(&mut folder::subfolders(&inner));
+                files.append(&mut folder::list(&inner.path));
+                folders.append(&mut folder::subfolders(&inner.path));
             }
-            Found { folders, files }
+            Found { folders: plain(folders), files }
         }
         Place::Tree(dir) => Found { folders: Vec::new(), files: folder::all(vec![dir.clone()]) },
     }
 }
 
-pub fn arrange(found: &Found, how: &How) -> Listing {
+fn plain(folders: Vec<Entry>) -> Vec<Folder> {
+    folders.into_iter().map(|entry| Folder { entry, kind: Kind::Plain }).collect()
+}
+
+/// Lifts the usual folders and those that changed last out of all the others.
+/// The user's own folder is full of ones that programs have made.
+fn suggest(folders: &mut Vec<Folder>, usual: &[PathBuf]) {
+    /// Changed lately.
+    const NEWEST: usize = 2;
+    for dir in usual {
+        match folders.iter_mut().find(|f| f.entry.path == *dir) {
+            Some(f) => f.kind = Kind::Suggested,
+            // Kept somewhere else, but still one of the user's.
+            None => folders.push(Folder::new(dir.clone(), Kind::Suggested)),
+        }
+    }
+    let own = |f: &&mut Folder| {
+        let name = f.entry.path.file_name().unwrap_or_default();
+        f.kind == Kind::Plain && !name.as_encoded_bytes().starts_with(b".")
+    };
+    let mut others: Vec<&mut Folder> = folders.iter_mut().filter(own).collect();
+    others.sort_by_key(|f| Reverse(f.entry.modified));
+    others.into_iter().take(NEWEST).for_each(|f| f.kind = Kind::Suggested);
+}
+
+/// Those of the same kind together, and among themselves in the order of the
+/// files. The usual ones and the drives stay as they are.
+fn sort_folders(folders: &mut Vec<&Folder>, how: &How) {
+    let rank = |f: &Folder| match f.kind {
+        Kind::Usual => 0,
+        Kind::Drive { .. } => 1,
+        Kind::Suggested => 2,
+        Kind::Plain => 3,
+    };
+    let mut keyed: Vec<_> = folders.drain(..).map(|f| (rank(f), f.entry.sort_key(), f)).collect();
+    keyed.sort_by(|(rank_a, name_a, a), (rank_b, name_b, b)| {
+        let in_order = |order: Ordering| if how.descending { order.reverse() } else { order };
+        rank_a.cmp(rank_b).then_with(|| {
+            let (name, a, b) = (folder::natural(name_a, name_b), &a.entry, &b.entry);
+            match how.sort {
+                _ if *rank_a < 2 => Ordering::Equal,
+                Sort::Modified => in_order(a.modified.cmp(&b.modified)).then(name),
+                Sort::Created => in_order(a.created.cmp(&b.created)).then(name),
+                Sort::Name => in_order(name),
+                // Nobody knows how much is in them.
+                Sort::Size => name,
+            }
+        })
+    });
+    folders.extend(keyed.into_iter().map(|(.., f)| f));
+}
+
+fn arrange(found: &Found, how: &How, hides: &[&Path]) -> Listing {
+    let mut hidden = vec![false; hides.len()];
+    let mut shown = |path: &Path| {
+        let at = hides.iter().position(|dir| within(path, dir));
+        at.iter().for_each(|i| hidden[*i] = true);
+        at.is_none()
+    };
+    let there: Vec<&Entry> = found.files.iter().filter(|e| shown(&e.path)).collect();
+    let mut folders: Vec<&Folder> = found.folders.iter().collect();
+    folders.retain(|f| shown(&f.entry.path));
+    let hidden = hidden.into_iter().filter(|h| *h).count();
+
     let mut formats: BTreeMap<String, usize> = BTreeMap::new();
-    for e in &found.files {
+    for e in &there {
         *formats.entry(e.extension()).or_default() += 1;
     }
     let mut formats: Vec<_> = formats.into_iter().collect();
@@ -218,9 +320,12 @@ pub fn arrange(found: &Found, how: &How) -> Listing {
         let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
         words.iter().all(|w| name.contains(w))
     };
-    let folders = found.folders.iter().filter(|p| matches(p)).cloned().collect();
+    folders.retain(|f| matches(&f.entry.path));
+    sort_folders(&mut folders, how);
+    let kinds = folders.iter().map(|f| f.kind.clone()).collect();
+    let folders = folders.into_iter().map(|f| f.entry.path.clone()).collect();
     let mut files: Vec<&Entry> =
-        found.files.iter().filter(|e| how.shows(&e.extension()) && matches(&e.path)).collect();
+        there.into_iter().filter(|e| how.shows(&e.extension()) && matches(&e.path)).collect();
     match how.sort {
         Sort::Modified | Sort::Created => files.sort_by_key(|e| date_of(e)),
         Sort::Size => files.sort_by_key(|e| e.bytes),
@@ -289,7 +394,7 @@ pub fn arrange(found: &Found, how: &How) -> Listing {
         }
     }
     let files = dated.into_iter().map(|(_, e)| e.clone()).collect();
-    Listing { folders, files, groups, marks, formats }
+    Listing { folders, kinds, files, groups, marks, formats, hidden }
 }
 
 #[cfg(test)]
@@ -313,6 +418,29 @@ mod tests {
         Found { folders: Vec::new(), files }
     }
 
+    fn folders(paths: &[&str]) -> Vec<Folder> {
+        plain(paths.iter().map(|p| Entry::new(p.into())).collect())
+    }
+
+    #[test]
+    fn suggests_folders() {
+        let all = [("a", 5), ("b10", 9), ("b2", 1), (".x", 99), ("Music", 2)];
+        let mut all = plain(all.map(|(name, day)| entry(name, day, 0)).into());
+        suggest(&mut all, &["Music".into(), "D:/nowhere/Videos".into()]);
+        let files = Vec::new();
+        let found = Found { folders: all, files };
+        let list = |sort, descending| {
+            let l = arrange(&found, &How { sort, descending, ..How::default() }, &[]);
+            let first = l.kinds.iter().filter(|k| **k == Kind::Suggested).count();
+            assert!(l.kinds[..first].iter().all(|k| *k == Kind::Suggested));
+            let names: Vec<_> = l.folders.iter().map(|p| p.display().to_string()).collect();
+            (first, names.join(" "))
+        };
+        // Those that changed last are among them, except the ones of programs.
+        assert_eq!(list(Sort::Name, false), (4, "a b10 Music D:/nowhere/Videos .x b2".into()));
+        assert_eq!(list(Sort::Modified, true), (4, "b10 a Music D:/nowhere/Videos .x b2".into()));
+    }
+
     fn names(l: &Listing) -> Vec<String> {
         l.files.iter().map(|e| e.path.display().to_string()).collect()
     }
@@ -320,13 +448,13 @@ mod tests {
     #[test]
     fn videos_are_left_out_until_asked_for() {
         let mut how = How::default();
-        let l = arrange(&found(), &how);
+        let l = arrange(&found(), &how, &[]);
         assert_eq!(names(&l), ["b2.JPG", "a.png", "b10.jpg", "c.gif"]);
         assert_eq!(l.formats.iter().map(|f| f.1).sum::<usize>(), 5, "but they are counted");
         assert_eq!(l.formats[0], ("jpg".to_owned(), 2));
         how.show("mp4", true);
         how.show("jpg", false);
-        assert_eq!(names(&arrange(&found(), &how)), ["clip.mp4", "a.png", "c.gif"]);
+        assert_eq!(names(&arrange(&found(), &how, &[])), ["clip.mp4", "a.png", "c.gif"]);
         how.show("mp4", false);
         how.show("jpg", true);
         assert_eq!(how, How::default(), "only differences are remembered");
@@ -334,9 +462,9 @@ mod tests {
 
     #[test]
     fn searches_names_only() {
-        let found = Found { folders: vec!["C:/b2".into(), "C:/x".into()], ..found() };
+        let found = Found { folders: folders(&["C:/b2", "C:/x"]), ..found() };
         let search = |s: &str| {
-            let l = arrange(&found, &How { search: s.to_owned(), ..How::default() });
+            let l = arrange(&found, &How { search: s.to_owned(), ..How::default() }, &[]);
             (l.folders.len(), names(&l))
         };
         assert_eq!(search(" JPG b "), (0, vec!["b2.JPG".to_owned(), "b10.jpg".to_owned()]));
@@ -346,22 +474,45 @@ mod tests {
     }
 
     #[test]
+    fn excluded_folders_are_left_out() {
+        assert!(within(Path::new("C:\\a\\B"), Path::new("c:\\A")));
+        assert!(within(Path::new("C:\\a"), Path::new("C:\\a")));
+        assert!(within(Path::new("C:\\a"), Path::new("C:\\")));
+        assert!(!within(Path::new("C:\\ab"), Path::new("C:\\a")));
+        assert!(!within(Path::new("C:\\"), Path::new("C:\\a")));
+
+        let files = ["C:\\p\\a.png", "C:\\p\\own\\b.png", "C:\\p\\own\\in\\c.mp4"];
+        let files = files.map(|f| entry(f, 1, 1)).into();
+        let found = Found { folders: folders(&["C:\\p\\own", "C:\\p\\x"]), files };
+        let list = |place| {
+            let excluded = vec!["C:\\p\\own".into(), "D:\\other".into()];
+            let how = How::default();
+            let l = Query { place, how, excluded, known: None }.arrange(&found);
+            (l.folders.len(), l.files.len(), l.formats.len(), l.hidden)
+        };
+        assert_eq!(list(Place::Home), (1, 1, 1, 1));
+        assert_eq!(list(Place::Tree("C:\\p".into())), (1, 1, 1, 1));
+        // One may still go there.
+        assert_eq!(list(Place::Folder("C:\\p\\own".into())), (2, 2, 2, 0));
+    }
+
+    #[test]
     fn sorts_and_groups() {
         let how = |sort, descending, group| How { sort, descending, group, ..How::default() };
-        let l = arrange(&found(), &how(Sort::Name, false, Group::None));
+        let l = arrange(&found(), &how(Sort::Name, false, Group::None), &[]);
         assert_eq!(names(&l), ["a.png", "b2.JPG", "b10.jpg", "c.gif"]);
         assert!(l.groups.is_empty() && l.marks.is_empty());
 
-        let l = arrange(&found(), &how(Sort::Size, true, Group::Year));
+        let l = arrange(&found(), &how(Sort::Size, true, Group::Year), &[]);
         assert_eq!(names(&l), ["b2.JPG", "c.gif", "b10.jpg", "a.png"]);
         assert_eq!(l.groups, [(Heading::Year(1971), 1), (Heading::Year(1970), 3)]);
         assert_eq!(l.marks, [([1971, 0], 0), ([1970, 0], 1)]);
 
-        let l = arrange(&found(), &how(Sort::Modified, false, Group::Month));
+        let l = arrange(&found(), &how(Sort::Modified, false, Group::Month), &[]);
         assert_eq!(l.groups.iter().map(|g| g.1).collect::<Vec<_>>(), [1, 2, 1]);
         assert_eq!(l.marks, [([1970, 1], 0), ([1970, 2], 1), ([1971, 2], 3)]);
 
-        let l = arrange(&found(), &how(Sort::Name, false, Group::Format));
+        let l = arrange(&found(), &how(Sort::Name, false, Group::Format), &[]);
         assert_eq!(names(&l), ["c.gif", "b2.JPG", "b10.jpg", "a.png"]);
     }
 }

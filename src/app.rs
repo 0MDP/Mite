@@ -6,30 +6,34 @@
 //! back to our own window while they run.
 
 mod address;
+mod export;
 
 use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::UI::Shell::IAssocHandler;
 
-use crate::catalog::{Filters, Group, How, Known, Listing, Place, Query, Sort};
+use crate::catalog::{Filters, Group, How, Known, Listing, Place, Query, Sort, within};
 use crate::decode::{Decoded, Exif, Frame, Orientation, Pixels};
 use crate::field::{Edit, Field};
 use crate::folder::{self, Entry};
 use crate::gallery::{Gallery, Look, SIZE, SIZES};
 use crate::gfx::{Font, Gfx, Icon, Symbol, Texture};
 use crate::i18n::Strings;
-use crate::loader::{Done, Job, Loader, MOVING_THREADS, THUMBS};
+use crate::loader::{Done, Job, Loader, MOVING_THREADS, Shot, THUMBS};
 use crate::paint::Theme;
 use crate::settings::{Backdrop, Bars, Settings};
+use crate::strip::Strip;
 use crate::ui::{self, Id, Layout, Rect};
 use crate::video::Player;
 use crate::view::{self, Stage, View};
 use crate::{ocr, shell, sizes};
-pub use address::MAX_RECENT;
+pub use address::{MAX_RECENT, shortened};
+pub use export::{Export, PERCENTS, Step};
 
 /// Pictures decoded ahead on either side of the current one.
 const PREFETCH: usize = 2;
@@ -37,6 +41,10 @@ const PREFETCH: usize = 2;
 const MAX_THUMBS: usize = 300 << 20;
 /// Bytes of GIFs that move in the gallery; any more stay still.
 const MAX_MOVING: usize = 384 << 20;
+/// Videos whose own volume is remembered.
+pub const MAX_VOLUMES: usize = 500;
+/// A file goes along when the pressed button has moved this far.
+const DRAG_START: f32 = 6.0;
 /// The caret of a text field appears and disappears this often.
 const BLINK: Duration = Duration::from_millis(530);
 /// Zooming the gallery by one step.
@@ -103,7 +111,14 @@ pub enum Effect {
     StopTimer(Timer),
     Capture(bool),
     ShowOpenDialog,
-    Recycle(PathBuf),
+    Recycle(Vec<PathBuf>),
+    /// Let the user drag files to another program.
+    DragOut(Vec<PathBuf>),
+    /// Let the user choose a folder and give it to `exclude`.
+    AskFolder,
+    /// Write a file, and tell `on_saved`.
+    Save(shell::Save),
+    SaveSettings,
     Edit(PathBuf),
     Print(PathBuf),
     Share(PathBuf),
@@ -117,11 +132,11 @@ pub enum Effect {
     CopyText(String, &'static str),
     /// Give the text on the clipboard to `type_text`.
     Paste,
-    /// Of a video, only the file.
-    CopyPicture(PathBuf, Option<Pixels>),
+    /// With the pixels, if it is a single picture.
+    CopyFiles(Vec<PathBuf>, Option<Pixels>),
     /// Open a page in the browser.
     OpenLink(&'static str),
-    /// Open a video and give it to `on_player`.
+    /// Open a video, start it if videos start at once, and give it to `on_player`.
     Play(PathBuf),
     /// Open a video without playing it and give it to `on_prepared`.
     Prepare(PathBuf),
@@ -146,6 +161,11 @@ pub enum Action {
     Reveal,
     Wallpaper,
     Properties,
+    /// Open the window for saving in another format, or size.
+    SaveAs,
+    Resize,
+    /// Something in that window.
+    Export(Step),
     /// Between the picture and the gallery it is in, both ways.
     Gallery,
     Home,
@@ -179,6 +199,12 @@ pub enum Action {
     TrayToggle,
     /// In the menu of the zoom: the row with the slider.
     ZoomSlider,
+    /// Videos start as soon as they are opened, or wait.
+    Autoplay,
+    /// Asks for a folder that no gallery is to show.
+    Exclude,
+    /// Shows the excluded folder with this number again.
+    Include(u8),
     /// Opens the page of those who drew the icons.
     Credit,
     SortBy(Sort),
@@ -279,6 +305,8 @@ pub enum Deed {
     CopyPath,
     Properties,
     Delete,
+    /// Leaves a folder out of the gallery.
+    Hide,
 }
 
 pub struct MenuItem {
@@ -294,6 +322,10 @@ pub struct MenuItem {
 pub struct Menu {
     pub owner: Id,
     pub rect: Rect,
+    /// This many items at the start are buttons in a row, without labels.
+    pub buttons: usize,
+    /// The pointer has rested on one of them: tell what it does.
+    pub tip: bool,
     pub items: Vec<MenuItem>,
     pub selected: Option<usize>,
     /// Height of all items together, and how far they are scrolled.
@@ -307,16 +339,21 @@ pub const ICONS_BY: &str = "https://icons8.com";
 pub const MENU_ROW: f32 = 36.0;
 pub const MENU_PAD: f32 = 5.0;
 pub const MENU_LINE: f32 = 9.0;
+/// Height of the buttons on top of a menu.
+const MENU_BUTTON: f32 = 40.0;
 
 impl Menu {
     pub fn row(&self, index: usize) -> Rect {
+        let (n, all) = (self.buttons, self.rect.inset(MENU_PAD));
+        let y = all.y - self.scroll;
+        if index < n {
+            let w = all.w / n as f32;
+            return Rect::new(all.x + index as f32 * w, y, w, MENU_BUTTON);
+        }
         let lines = self.items[..=index].iter().filter(|i| i.line_above).count() as f32;
-        Rect::new(
-            self.rect.x + MENU_PAD,
-            self.rect.y + MENU_PAD + index as f32 * MENU_ROW + lines * MENU_LINE - self.scroll,
-            self.rect.w - 2.0 * MENU_PAD,
-            MENU_ROW,
-        )
+        let above = if n > 0 { MENU_BUTTON } else { 0.0 };
+        let y = y + above + (index - n) as f32 * MENU_ROW + lines * MENU_LINE;
+        Rect { y, h: MENU_ROW, ..all }
     }
 
     fn scroll_to(&mut self, scroll: f32) {
@@ -349,6 +386,8 @@ enum Drag {
         playing: bool,
     },
     Volume,
+    DefaultVolume,
+    Quality,
 }
 
 /// Part of the path above a gallery.
@@ -403,6 +442,11 @@ pub struct App {
     pub layout: Layout,
 
     pub files: Vec<Entry>,
+    /// Their proportions, see `sizes`, and where that puts them in the filmstrip.
+    aspects: Vec<f32>,
+    pub strip: Strip,
+    /// Like `list_id`, for the files of the filmstrip.
+    film_id: u64,
     pub current: Option<PathBuf>,
     /// Where `current` was found last; checked before searching all files.
     at: Cell<usize>,
@@ -418,6 +462,8 @@ pub struct App {
     /// Folders listed below the path, and where one went by typing before.
     offers: Vec<PathBuf>,
     recent: Vec<PathBuf>,
+    /// Folders that no gallery shows.
+    pub excluded: Vec<PathBuf>,
     /// The folders inside the one that was typed last.
     inside: Option<(PathBuf, Vec<PathBuf>)>,
     usual: OnceCell<Vec<address::Usual>>,
@@ -434,6 +480,11 @@ pub struct App {
     /// The gallery `files` come from, if not simply from the folder.
     source: Option<Place>,
     pressed_item: Option<Item>,
+    pressed_at: (f32, f32),
+    /// The key was held down when the button was pressed.
+    pub ctrl: bool,
+    /// Files that were picked in the gallery to do something with all of them.
+    chosen: HashSet<PathBuf>,
     opened: Option<Instant>,
     pictures: HashMap<PathBuf, Picture>,
     errors: HashMap<PathBuf, String>,
@@ -457,6 +508,10 @@ pub struct App {
     waited: bool,
     pub volume: f32,
     pub muted: bool,
+    /// Of videos without a volume of their own, and the others.
+    pub default_volume: f32,
+    volumes: Vec<(PathBuf, f32)>,
+    pub autoplay: bool,
     awake: Option<Instant>,
 
     pub wheel_leafs: bool,
@@ -469,19 +524,29 @@ pub struct App {
     pub tray_hidden: bool,
     pub settings_scroll: f32,
     filters: Filters,
-    /// How strongly pictures in the gallery are lit by the pointer.
+    /// How strongly pictures in the gallery or the filmstrip are lit by the pointer.
     lit: HashMap<usize, f32>,
     /// Parts of a step of the wheel that touchpads have sent so far.
     wheel_rest: f32,
     pub view: View,
     pub filmstrip: bool,
+    /// The height it is to have, if the window has room for that.
+    film_h: f32,
     pub film_scroll: f32,
     film_target: f32,
     pub panel: Option<Panel>,
     pub exif: Option<(PathBuf, Exif)>,
     pub text: TextScan,
+    /// Number of frames of videos that were read so far.
+    shots: u64,
     pub text_scroll: f32,
     pub menu: Option<Menu>,
+    /// Where the menu was from which the next one is opened.
+    beside: Option<(f32, f32)>,
+    /// A picture is about to be saved in another format or size.
+    pub export: Option<Export>,
+    /// Files are being replaced; what is in the folder has to wait.
+    saving: bool,
     programs: Vec<Program>,
 
     pub mouse: Option<(f32, f32)>,
@@ -519,6 +584,9 @@ impl App {
             scale: 1.0,
             layout: Layout::default(),
             files: Vec::new(),
+            aspects: Vec::new(),
+            strip: Strip::default(),
+            film_id: 0,
             current: None,
             at: Cell::new(0),
             gallery: Gallery::new(Place::Home),
@@ -530,6 +598,7 @@ impl App {
             path: Field::default(),
             offers: Vec::new(),
             recent: settings.recent,
+            excluded: settings.excluded,
             inside: None,
             usual: OnceCell::new(),
             caret: false,
@@ -539,6 +608,9 @@ impl App {
             list_id: 0,
             source: None,
             pressed_item: None,
+            pressed_at: (0.0, 0.0),
+            ctrl: false,
+            chosen: HashSet::new(),
             opened: None,
             pictures: HashMap::new(),
             errors: HashMap::new(),
@@ -554,6 +626,9 @@ impl App {
             waited: false,
             volume: settings.volume,
             muted: settings.muted,
+            default_volume: settings.volume,
+            volumes: settings.volumes,
+            autoplay: settings.autoplay,
             awake: None,
             wheel_leafs: settings.wheel_leafs,
             shades: settings.glow,
@@ -566,13 +641,18 @@ impl App {
             wheel_rest: 0.0,
             view: View::default(),
             filmstrip: settings.filmstrip,
+            film_h: settings.film_h,
             film_scroll: 0.0,
             film_target: 0.0,
             panel: None,
             exif: None,
             text: TextScan::None,
+            shots: 0,
             text_scroll: 0.0,
             menu: None,
+            beside: None,
+            export: None,
+            saving: false,
             programs: Vec::new(),
             mouse: None,
             hover: None,
@@ -603,7 +683,10 @@ impl App {
             backdrop: self.backdrop,
             how: self.how.clone(),
             look: self.look,
-            volume: self.volume,
+            film_h: self.film_h,
+            volume: self.default_volume,
+            volumes: self.volumes.clone(),
+            autoplay: self.autoplay,
             muted: self.muted,
             wheel_leafs: self.wheel_leafs,
             glow: self.shades,
@@ -611,6 +694,7 @@ impl App {
             bars: self.bars,
             filters: self.filters.clone(),
             recent: self.recent.clone(),
+            excluded: self.excluded.clone(),
         }
     }
 
@@ -626,6 +710,7 @@ impl App {
 
     pub fn relayout(&mut self) {
         let film_before = self.layout.film;
+        self.strip = self.fill_strip();
         let label = |text: &str, extra: f32| {
             self.gfx.as_ref().map_or(80.0, |g| g.text_width(text, Font::Body)) + extra
         };
@@ -635,9 +720,12 @@ impl App {
             has_image: self.current.is_some() && !self.browsing,
             count: self.files.len(),
             filmstrip: self.filmstrip && self.files.len() > 1,
+            film_h: self.film_height(),
+            film_length: self.strip.length(),
             panel: self.panel.is_some(),
             settings: self.panel == Some(Panel::Settings),
             settings_scroll: self.settings_scroll,
+            excluded: self.excluded.len(),
             fullscreen: self.fullscreen,
             floating: self.bars == Bars::Floating,
             tray_hidden: self.tray_hidden,
@@ -645,6 +733,7 @@ impl App {
             timeline: self.gallery.list.marks.len() > 1,
             video: self.is_video(),
             player: self.video.is_some() && self.picture().is_some(),
+            length: self.video.as_ref().map_or(0.0, |v| v.duration() as f32),
             empty: self.gallery.loaded && self.gallery.is_empty() && self.how.search.is_empty(),
             // As wide in every state, so that it stays under the pointer.
             subfolders_w: self.gallery.place.dir().map(|_| {
@@ -657,6 +746,10 @@ impl App {
             edit_w: label(self.s.edit, 48.0),
             open_file_w: label(self.s.open_file, 56.0),
         });
+        if let Some(e) = &self.export {
+            let (w, h) = (self.width(), self.height());
+            ui::dialog(&mut self.layout, w, h, e.format, &PERCENTS);
+        }
         self.settings_scroll = self.settings_scroll.min(self.layout.settings_room);
         self.dirty = true;
         if self.browsing {
@@ -667,10 +760,81 @@ impl App {
         }
         if let Some(film) = self.layout.film {
             let index = self.index().unwrap_or(0);
-            self.film_target = ui::film_center_scroll(film, self.files.len(), index);
+            self.film_target = self.strip.center(film, index);
             if film_before != Some(film) {
                 self.film_scroll = self.film_target;
             }
+        }
+    }
+
+    // ---- Filmstrip ----
+
+    /// Leaves most of a small window to the picture.
+    fn film_height(&self) -> f32 {
+        self.film_h.min(self.height() * 0.3).max(*ui::FILM_HS.start())
+    }
+
+    /// Makes the filmstrip larger or smaller; what is at `x` stays there.
+    fn zoom_film(&mut self, ticks: f32, x: f32) {
+        let Some(film) = self.layout.film.filter(|_| !self.files.is_empty()) else { return };
+        let (least, most) = (*ui::FILM_HS.start(), *ui::FILM_HS.end());
+        // Goes on from what is seen: more than fits would only be made up for.
+        self.film_h = (self.film_height() * 1.12f32.powf(ticks)).clamp(least, most);
+        self.film_h = self.film_height();
+        let far = |i: &usize| {
+            let (middle, _) = self.strip.cell(film, self.film_target, *i).center();
+            (middle - x).abs() as u32
+        };
+        let held = self.strip.visible(film, self.film_target).min_by_key(far).unwrap_or(0);
+        let at = self.strip.middle(held) - self.film_target;
+        self.relayout();
+        if let Some(film) = self.layout.film {
+            self.film_target = self.strip.clamp(film, self.strip.middle(held) - at);
+            self.film_scroll = self.film_target;
+        }
+        self.load();
+    }
+
+    /// Whole pictures if the gallery shows them whole too.
+    fn fill_strip(&self) -> Strip {
+        if !self.look.river {
+            return Strip::even(self.files.len(), self.film_height());
+        }
+        let known = self.aspects.iter().copied().map(Some).chain(std::iter::repeat(None));
+        let aspects = self.files.iter().zip(known).map(|(e, a)| sizes::or_usual(a, e));
+        Strip::river(aspects, self.film_height())
+    }
+
+    /// More is known about the proportions. What is in the middle stays there.
+    fn refill_strip(&mut self) {
+        let Some(film) = self.layout.film.filter(|_| self.look.river) else { return };
+        let seen = self.strip.visible(film, self.film_target);
+        let current = self.index().filter(|i| seen.contains(i));
+        let held = current.unwrap_or((seen.start + seen.end) / 2);
+        let place = self.strip.middle(held);
+        let (at, rest) = (self.film_target, self.film_scroll - self.film_target);
+        self.relayout();
+        if let Some(film) = self.layout.film {
+            self.film_target = self.strip.clamp(film, at + self.strip.middle(held) - place);
+            self.film_scroll = self.film_target + rest;
+        }
+    }
+
+    /// Has the proportions looked up that are not known yet.
+    fn load_film_sizes(&mut self) {
+        if !self.look.river || self.layout.film.is_none() {
+            return;
+        }
+        self.loader.forget_sizes();
+        self.list_id += 1;
+        self.film_id = self.list_id;
+        let files = self.files.iter().zip(&self.aspects).enumerate();
+        let unknown: Vec<(usize, Entry)> = files
+            .filter(|(_, (_, a))| **a == sizes::UNKNOWN)
+            .map(|(i, (e, _))| (i, e.clone()))
+            .collect();
+        for part in unknown.chunks(200) {
+            self.loader.later(Job::Sizes(self.film_id, part.to_vec()));
         }
     }
 
@@ -773,6 +937,7 @@ impl App {
             return self.open_gallery(Place::Folder(path));
         }
         self.files.clear();
+        self.aspects.clear();
         self.source = None;
         self.end_search();
         self.leave_gallery();
@@ -793,6 +958,7 @@ impl App {
             self.panel = None;
         }
         self.stop_typing();
+        self.end_export();
         self.text = TextScan::None;
         self.menu = None;
         self.drag = None;
@@ -807,6 +973,7 @@ impl App {
         }
         if self.gallery.place != place || !self.gallery.loaded {
             self.gallery = Gallery::new(place.clone());
+            self.chosen.clear();
             self.counts = (0, 0, 0);
             self.rewind = false;
             self.slow = false;
@@ -828,7 +995,8 @@ impl App {
     }
 
     fn gallery_job(&self, place: Place, known: Option<Known>) -> Job {
-        Job::Gallery(Query { place, how: self.how.clone(), known })
+        let (how, excluded) = (self.how.clone(), self.excluded.clone());
+        Job::Gallery(Query { place, how, excluded, known })
     }
 
     /// Selects the picture one came from.
@@ -858,6 +1026,7 @@ impl App {
 
     fn leave_gallery(&mut self) {
         self.browsing = false;
+        self.lit.clear();
         self.moving.clear();
         self.effects.push(Effect::StopTimer(Timer::Moving));
         self.stop_typing();
@@ -875,18 +1044,20 @@ impl App {
         self.show_tray();
         self.start_animation();
         match &mut self.video {
-            Some(v) => v.play(true),
+            Some(v) => v.play(self.autoplay),
             None => self.start_video(),
         }
         self.effects.push(Effect::SetTimer(Timer::Prepare, PREPARE_DELAY));
         self.load();
         self.refresh();
+        self.load_film_sizes();
     }
 
     fn open_from_gallery(&mut self, index: usize) {
         let Some(path) = self.gallery.files().get(index).map(|e| e.path.clone()) else { return };
         self.gallery.selected = Some(index);
         self.files = self.gallery.files().to_vec();
+        self.aspects = self.gallery.aspects.clone();
         self.at.set(index);
         self.source = Some(self.gallery.place.clone());
         self.opened = Some(Instant::now());
@@ -898,15 +1069,29 @@ impl App {
         self.relayout();
         self.show_tray();
         self.load_thumbs();
+        self.load_film_sizes();
     }
 
     fn on_gallery(&mut self, query: Query, known: Known, list: Listing, aspects: Vec<f32>) {
         // The order was changed again in the meantime: another answer will come.
-        if query.how != self.how {
+        let other = query.how != self.how || query.excluded != self.excluded;
+        if self.gallery.place == query.place {
+            // Two questions may cross: one for what there is, one for its order.
+            let newer = query.known.is_none() && self.gallery.known.as_ref() != Some(&known);
+            if other && newer {
+                self.gallery.known = Some(known.clone());
+            }
+            let older = query.known.is_some() && query.known != self.gallery.known;
+            if (other && newer) || (!other && older) {
+                let job = self.gallery_job(query.place, self.gallery.known.clone());
+                return self.queue(job, true);
+            }
+        }
+        if other {
             return;
         }
         if !self.browsing && self.source.as_ref() == Some(&query.place) {
-            self.on_folder(list.files.clone());
+            self.on_folder(list.files.clone(), aspects.clone());
         }
         if self.gallery.place != query.place {
             return;
@@ -925,13 +1110,19 @@ impl App {
         self.forget_changed(&old.files, &list.files);
         self.gallery.list = list;
         self.gallery.aspects = aspects;
+        if !self.chosen.is_empty() {
+            // Nothing is to happen to files that cannot be seen.
+            let chosen = std::mem::take(&mut self.chosen);
+            let there = self.gallery.files().iter().map(|e| &e.path);
+            self.chosen = there.filter(|p| chosen.contains(*p)).cloned().collect();
+        }
         self.gallery.selected = selected.and_then(|p| self.gallery.index_of(&p));
         if std::mem::take(&mut self.rewind) {
             (self.gallery.scroll, self.gallery.target) = (0.0, 0.0);
         }
         self.count();
-        self.adopt_aspects();
         if self.browsing {
+            self.adopt_aspects();
             self.relayout();
             if first {
                 self.find_current();
@@ -950,9 +1141,12 @@ impl App {
 
     /// Thumbnails tell the proportions of files that do not do so themselves.
     fn adopt_aspects(&mut self) -> bool {
-        let g = &mut self.gallery;
+        let (files, aspects) = match self.browsing {
+            true => (&self.gallery.list.files, &mut self.gallery.aspects),
+            false => (&self.files, &mut self.aspects),
+        };
         let mut changed = false;
-        for (e, a) in g.list.files.iter().zip(&mut g.aspects).filter(|(_, a)| **a <= 0.0) {
+        for (e, a) in files.iter().zip(aspects).filter(|(_, a)| **a <= 0.0) {
             if let Some(t) = self.thumbs.get(&e.path).and_then(|t| t.texture.as_ref()) {
                 let (w, h) = t.size();
                 *a = w / h.max(1.0);
@@ -983,12 +1177,14 @@ impl App {
         if list != self.list_id {
             return false;
         }
+        let film = list == self.film_id;
+        let aspects = if film { &mut self.aspects } else { &mut self.gallery.aspects };
         for (i, v) in found {
-            if let Some(a) = self.gallery.aspects.get_mut(i).filter(|a| **a <= 0.0) {
+            if let Some(a) = aspects.get_mut(i).filter(|a| **a <= 0.0) {
                 *a = v;
             }
         }
-        true
+        film != self.browsing
     }
 
     /// Asks for the same files in another order or choice.
@@ -1051,7 +1247,8 @@ impl App {
 
     /// Something is being typed.
     pub fn typing(&self) -> bool {
-        self.search.active || self.path.active
+        let export = self.export.as_ref().is_some_and(|e| e.typing());
+        self.search.active || self.path.active || export
     }
 
     fn start_typing(&mut self) {
@@ -1094,7 +1291,9 @@ impl App {
 
     /// Something was typed or pasted; only text fields take that.
     pub fn type_text(&mut self, s: &str) {
-        if self.path.active && self.browsing {
+        if self.export.is_some() {
+            self.edit_side(Ok(s));
+        } else if self.path.active && self.browsing {
             self.path.insert(s);
             self.show_caret();
             self.offer();
@@ -1105,7 +1304,9 @@ impl App {
     }
 
     pub fn edit_text(&mut self, edit: Edit) {
-        if self.path.active {
+        if self.export.is_some() {
+            self.edit_side(Err(edit));
+        } else if self.path.active {
             self.path.edit(edit);
             self.show_caret();
             self.offer();
@@ -1202,6 +1403,55 @@ impl App {
         }
     }
 
+    // ---- Several files ----
+
+    pub fn is_chosen(&self, path: &Path) -> bool {
+        self.chosen.contains(path)
+    }
+
+    pub fn chosen_count(&self) -> usize {
+        self.chosen.len()
+    }
+
+    /// In the order of the gallery.
+    fn chosen_files(&self) -> Vec<PathBuf> {
+        let files = self.gallery.files().iter().map(|e| &e.path);
+        files.filter(|p| self.chosen.contains(*p)).cloned().collect()
+    }
+
+    /// Picks a file, or lets go of it.
+    fn choose_file(&mut self, index: usize) {
+        let Some(e) = self.gallery.files().get(index) else { return };
+        if !self.chosen.remove(&e.path) {
+            self.chosen.insert(e.path.clone());
+        }
+        // Its frame would look like that of a file that is picked.
+        self.gallery.selected = None;
+    }
+
+    /// What a command for this file is about: all that were picked, if it is
+    /// one of them.
+    fn together_with(&self, path: PathBuf) -> Vec<PathBuf> {
+        if self.browsing && self.chosen.contains(&path) { self.chosen_files() } else { vec![path] }
+    }
+
+    /// The files that go along if the pointer moves on from where it was pressed.
+    fn grabbed(&self) -> Option<Vec<PathBuf>> {
+        let (x, y) = self.pressed_at;
+        match self.pressed? {
+            Id::Canvas if self.browsing => {
+                let Some(Item::Picture(i)) = self.pressed_item else { return None };
+                Some(self.together_with(self.gallery.files().get(i)?.path.clone()))
+            }
+            Id::Canvas => {
+                let shown = self.view.image_rect(&self.stage()?);
+                Some(vec![self.current.clone().filter(|_| shown.contains(x, y))?])
+            }
+            Id::Film => Some(vec![self.files[self.film_index_at(x, y)?].path.clone()]),
+            _ => None,
+        }
+    }
+
     fn item_at(&self, x: f32, y: f32) -> Option<Item> {
         let folder = self.gallery.folder_at(x, y).map(Item::Folder);
         folder.or_else(|| self.gallery.picture_at(x, y).map(Item::Picture))
@@ -1211,6 +1461,16 @@ impl App {
     fn act_in_gallery(&mut self, action: Action) {
         if !matches!(action, Action::Search | Action::ClearSearch | Action::ZoomStep(_)) {
             self.stop_typing();
+        }
+        if !self.chosen.is_empty() {
+            match action {
+                Action::Copy => {
+                    return self.effects.push(Effect::CopyFiles(self.chosen_files(), None));
+                }
+                Action::CopyPath => return self.copy_paths(&self.chosen_files()),
+                Action::Delete => return self.delete(self.chosen_files()),
+                _ => {}
+            }
         }
         let at = self.gallery.selected;
         // The first key press selects what can be seen.
@@ -1296,9 +1556,11 @@ impl App {
     }
 
     fn show(&mut self, path: PathBuf) {
+        self.end_export();
         if self.current.as_ref() == Some(&path) {
             return;
         }
+        let was_video = self.is_video();
         self.current = Some(path.clone());
         self.text = TextScan::None;
         self.text_scroll = 0.0;
@@ -1313,15 +1575,13 @@ impl App {
             self.view.reset(&stage);
         }
         if let (Some(film), Some(i)) = (self.layout.film, self.index()) {
-            self.film_target = ui::film_center_scroll(film, self.files.len(), i);
+            self.film_target = self.strip.center(film, i);
         }
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         self.effects.push(Effect::Title(name));
         self.start_animation();
         self.start_video();
-        if self.layout.rect(Id::Ocr).is_some() == self.is_video()
-            || self.layout.rect(Id::VideoBar).is_some()
-        {
+        if was_video || self.is_video() {
             // Videos have other buttons.
             self.relayout();
         }
@@ -1333,6 +1593,10 @@ impl App {
 
     /// Plays the current file from the start, if it is a video.
     fn start_video(&mut self) {
+        if let Some(path) = self.current.as_ref().filter(|_| self.is_video()) {
+            let own = self.volumes.iter().find(|(p, _)| p == path);
+            self.volume = own.map_or(self.default_volume, |(_, v)| *v);
+        }
         (self.begun, self.waited) = (None, true);
         if let Some(mut old) = self.video.take()
             && self.current.as_ref() != Some(&old.path)
@@ -1349,7 +1613,7 @@ impl App {
         if let Some(i) = ready.filter(|_| play) {
             let mut player = self.prepared.swap_remove(i);
             player.set_volume(self.volume, self.muted);
-            player.play(true);
+            player.play(self.autoplay);
             self.waited = false;
             self.effects.push(Effect::StopTimer(Timer::Play));
             self.on_player(player.path.clone(), Ok(player));
@@ -1407,7 +1671,7 @@ impl App {
             if self.video.is_none() && self.can_play && !self.browsing {
                 let player = player.map(|mut p| {
                     p.set_volume(self.volume, self.muted);
-                    p.play(true);
+                    p.play(self.autoplay);
                     p
                 });
                 self.effects.push(Effect::StopTimer(Timer::Play));
@@ -1481,7 +1745,9 @@ impl App {
             return false;
         }
         let playing = v.is_playing();
-        let moving = playing || v.is_seeking() || self.begun.is_some_and(|t| t.elapsed() < BLEND);
+        let waiting = v.may_show() && !self.pictures.contains_key(&path);
+        let moving =
+            playing || waiting || v.is_seeking() || self.begun.is_some_and(|t| t.elapsed() < BLEND);
         if let Ok(Some((texture, size))) = made {
             let first = !self.pictures.contains_key(&path);
             let meta = std::fs::metadata(&path).ok();
@@ -1572,11 +1838,44 @@ impl App {
     }
 
     fn set_volume(&mut self, volume: f32, muted: bool) {
-        (self.volume, self.muted) = (volume.clamp(0.0, 1.0), muted);
+        let volume = volume.clamp(0.0, 1.0);
+        if let Some(path) = self.current.clone().filter(|_| volume != self.volume) {
+            // The video keeps it, unless it is the usual one again.
+            self.volumes.retain(|(p, _)| *p != path);
+            if (volume - self.default_volume).abs() > 0.01 {
+                self.volumes.insert(0, (path, volume));
+                self.volumes.truncate(MAX_VOLUMES);
+            }
+        }
+        (self.volume, self.muted) = (volume, muted);
+        self.tell_volume();
+        self.show_controls();
+    }
+
+    fn tell_volume(&self) {
         if let Some(v) = &self.video {
             v.set_volume(self.volume, self.muted);
         }
-        self.show_controls();
+    }
+
+    /// Changes what videos without a volume of their own begin with.
+    fn default_volume_to(&mut self, x: f32) {
+        let Some(row) = self.layout.rect(Id::DefaultVolume) else { return };
+        let r = ui::volume_track(row);
+        self.default_volume = ((x - r.x) / r.w).clamp(0.0, 1.0);
+        let own = |path: &PathBuf| self.volumes.iter().any(|(p, _)| p == path);
+        if self.current.as_ref().is_some_and(|p| !own(p)) {
+            self.volume = self.default_volume;
+            self.tell_volume();
+        }
+        self.dirty = true;
+    }
+
+    /// The video waits for somebody to start it.
+    pub fn waits_for_start(&self) -> bool {
+        !self.autoplay
+            && self.picture().is_some()
+            && self.video.as_ref().is_some_and(|v| v.is_fresh())
     }
 
     fn show_controls(&mut self) {
@@ -1752,24 +2051,34 @@ impl App {
         }
     }
 
-    /// Asks for larger thumbnails where the ready ones would look soft.
     fn sharpen_gallery(&mut self) {
         let g = &self.gallery;
+        let seen = g.visible(g.target).map(|i| (g.files()[i].path.clone(), g.cell(i)));
+        self.sharpen_tiles(seen.collect());
+    }
+
+    fn sharpen_film(&mut self) {
+        let Some(film) = self.layout.film else { return };
+        let seen = self.strip.visible(film, self.film_target);
+        let cell = |i| self.strip.cell(film, self.film_target, i);
+        let tiles = seen.filter_map(|i| Some((self.files.get(i)?.path.clone(), cell(i))));
+        self.sharpen_tiles(tiles.collect());
+    }
+
+    /// Asks for larger thumbnails where the ready ones would look soft.
+    fn sharpen_tiles(&mut self, tiles: Vec<(PathBuf, Rect)>) {
         let mut wanted = Vec::new();
-        for i in g.visible(g.target) {
-            let path = &g.files()[i].path;
-            let Some(t) = self.thumbs.get(path) else { continue };
+        for (path, cell) in tiles {
+            let Some(t) = self.thumbs.get(&path) else { continue };
             let Some((w, h)) = t.texture.as_ref().map(|t| t.size()) else { continue };
-            let (cell, a) = (g.cell(i), w / h.max(1.0));
-            // Squares cut off what does not fit.
-            let longest =
-                if self.look.river { cell.w.max(cell.h) } else { cell.w * a.max(1.0 / a) };
+            // What does not fit into the cell is cut off.
+            let longest = w.max(h) * (cell.w / w.max(1.0)).max(cell.h / h.max(1.0));
             let needed = longest * self.scale * 0.85;
             let side = THUMBS.into_iter().find(|s| *s as f32 >= needed).unwrap_or(THUMBS[2]);
             // Windows had nothing larger the last time.
             let small = (w.max(h) as i32) < t.have * 9 / 10;
             if side > t.asked && !small {
-                wanted.push((path.clone(), side));
+                wanted.push((path, side));
             }
         }
         for (path, side) in wanted {
@@ -1803,9 +2112,9 @@ impl App {
 
     fn film_paths(&self) -> Vec<PathBuf> {
         let Some(film) = self.layout.film else { return Vec::new() };
-        ui::film_visible(film, self.files.len(), self.film_target)
-            .map(|i| self.files[i].path.clone())
-            .collect()
+        let seen = self.strip.visible(film, self.film_target);
+        // The files may have changed a moment ago.
+        self.files.get(seen).unwrap_or_default().iter().map(|e| e.path.clone()).collect()
     }
 
     fn load_thumbs(&mut self) {
@@ -1814,6 +2123,7 @@ impl App {
         wanted.extend(self.current.clone().filter(|_| self.is_video()));
         self.limit_thumbs(&wanted);
         self.request_thumbs(wanted);
+        self.sharpen_film();
         self.sharpen_poster();
     }
 
@@ -1850,6 +2160,9 @@ impl App {
     }
 
     pub fn on_loaded(&mut self) {
+        if self.saving {
+            return;
+        }
         let (mut thumbs, mut sized, mut moving) = (false, false, false);
         for done in self.loader.take() {
             match done {
@@ -1884,17 +2197,23 @@ impl App {
                     }
                 }
                 Done::Sizes(list, found) => sized |= self.on_sizes(list, found),
-                Done::Folder(file, list) => {
+                Done::Folder(file, list, aspects) => {
                     let wanted = !self.browsing
                         && self.source.is_none()
                         && self.current.as_ref().is_some_and(|c| c.parent() == file.parent());
                     self.pending.remove(&Job::Folder(file));
                     if wanted {
-                        self.on_folder(list);
+                        self.on_folder(list, aspects);
                     }
                 }
-                Done::Gallery { query, known, list, aspects } => {
-                    self.pending.remove(&Job::Gallery(query.clone()));
+                Done::Gallery { query, known, list, aspects, old } => {
+                    if old {
+                        if self.gallery.loaded || query.place != self.gallery.place {
+                            continue;
+                        }
+                    } else {
+                        self.pending.remove(&Job::Gallery(query.clone()));
+                    }
                     self.on_gallery(query, known, list, aspects);
                 }
                 Done::Inside(dir, folders) => {
@@ -1907,10 +2226,11 @@ impl App {
                         self.exif = Some((path, exif));
                     }
                 }
+                Done::Encode(plan, sample) => self.on_encoded(plan, sample),
                 Done::Copy(path, turns, pixels) => {
                     self.pending.remove(&Job::Copy(path.clone(), turns));
                     match pixels {
-                        Some(p) => self.effects.push(Effect::CopyPicture(path, Some(p))),
+                        Some(p) => self.effects.push(Effect::CopyFiles(vec![path], Some(p))),
                         None => self.notify(self.s.failed),
                     }
                 }
@@ -1919,6 +2239,14 @@ impl App {
                     let now = self.turns.get(&path).copied().unwrap_or(0);
                     let wanted = self.panel == Some(Panel::Text);
                     if wanted && self.current.as_ref() == Some(&path) && now == turns {
+                        self.text = lines.map_or(TextScan::Failed, TextScan::Done);
+                    }
+                }
+                Done::OcrFrame(shot, lines) => {
+                    // Nothing asks for the same one again.
+                    let number = shot.0;
+                    self.pending.retain(|j| !matches!(j, Job::OcrFrame(s, _) if *s == shot));
+                    if number == self.shots && matches!(self.text, TextScan::Running) {
                         self.text = lines.map_or(TextScan::Failed, TextScan::Done);
                     }
                 }
@@ -1934,9 +2262,13 @@ impl App {
         if self.browsing && sized {
             self.arrange_gallery(None);
             self.load();
+        } else if sized {
+            self.refill_strip();
+            self.load_thumbs();
         } else if self.browsing && thumbs {
             self.sharpen_gallery();
         } else if thumbs {
+            self.sharpen_film();
             self.sharpen_poster();
         }
     }
@@ -1988,7 +2320,7 @@ impl App {
         }
     }
 
-    fn on_folder(&mut self, mut list: Vec<Entry>) {
+    fn on_folder(&mut self, mut list: Vec<Entry>, mut aspects: Vec<f32>) {
         let old_index = self.index().unwrap_or(0);
         let Some(current) = self.current.clone() else { return };
         let same = |e: &Entry| {
@@ -2001,6 +2333,7 @@ impl App {
             // Opened under an unusual extension: still show it.
             None if current.exists() => {
                 list.insert(0, Entry::new(current.clone()));
+                aspects.insert(0, sizes::UNKNOWN);
             }
             None => {}
         }
@@ -2012,7 +2345,10 @@ impl App {
             self.load();
             return;
         }
+        self.lit.clear();
         self.files = list;
+        self.aspects = aspects;
+        self.adopt_aspects();
         if found.is_none() && !current.exists() {
             let place = self.its_gallery();
             self.current = None;
@@ -2026,6 +2362,7 @@ impl App {
         }
         self.relayout();
         self.load();
+        self.load_film_sizes();
         self.effects.push(Effect::SetTimer(Timer::Prepare, PREPARE_DELAY));
     }
 
@@ -2046,12 +2383,23 @@ impl App {
     /// Continues on another renderer, taking along the pictures whose pixels
     /// are still known and loading the others again.
     pub fn set_renderer(&mut self, g: Gfx) {
+        self.redo_export();
         for (path, mut p) in std::mem::take(&mut self.pictures) {
             if let Some(t) = g.adopt(p.texture) {
                 p.texture = t;
                 self.pictures.insert(path, p);
             }
         }
+        // Moving all of them would take longer than a frame. The others are soon
+        // there again.
+        let visible: HashSet<PathBuf> = match self.browsing {
+            true => {
+                let seen = self.gallery.visible(self.gallery.scroll);
+                self.gallery.files()[seen].iter().map(|e| e.path.clone()).collect()
+            }
+            false => self.film_paths().into_iter().chain(self.current.clone()).collect(),
+        };
+        self.thumbs.retain(|p, t| t.texture.is_none() || visible.contains(p));
         for (path, t) in std::mem::take(&mut self.thumbs) {
             let had = t.texture.is_some();
             let texture = t.texture.and_then(|t| g.adopt(t));
@@ -2118,7 +2466,12 @@ impl App {
                 self.effects.push(Effect::SetTimer(Timer::Slide, SLIDE_TIME));
             }
             Timer::Slide => {}
-            Timer::Tip => self.tip = self.hover,
+            Timer::Tip => {
+                self.tip = self.hover;
+                if let Some(m) = &mut self.menu {
+                    m.tip = m.selected.is_some_and(|i| i < m.buttons);
+                }
+            }
             Timer::Controls => {
                 (self.controls, self.leaving) = (false, false);
                 if self.video.is_some() && self.over_controls() {
@@ -2215,10 +2568,14 @@ impl App {
 
     // ---- Pointer ----
 
-    /// The picture in the gallery under the pointer.
+    /// The picture in the gallery or the filmstrip under the pointer.
     fn pointed_at(&self) -> Option<usize> {
-        let (x, y) = self.mouse.filter(|_| self.browsing && self.hover == Some(Id::Canvas))?;
-        self.gallery.picture_at(x, y)
+        match (self.browsing, self.hover) {
+            (true, Some(Id::Canvas)) => self.mouse.and_then(|(x, y)| self.gallery.picture_at(x, y)),
+            (false, Some(Id::Film)) => self.mouse.and_then(|(x, y)| self.film_index_at(x, y)),
+            (false, _) => self.film_target(),
+            _ => None,
+        }
     }
 
     pub fn lit(&self, index: usize) -> f32 {
@@ -2277,19 +2634,32 @@ impl App {
             Some(Drag::Timeline) => return self.drag_timeline(y),
             Some(Drag::Seek { .. }) => return self.seek_to(x),
             Some(Drag::Volume) => return self.volume_to(x),
+            Some(Drag::DefaultVolume) => return self.default_volume_to(x),
+            Some(Drag::Quality) => return self.quality_to(x),
             None => {}
         }
+        let (px, py) = self.pressed_at;
+        if (x - px).hypot(y - py) > DRAG_START
+            && let Some(files) = self.grabbed()
+        {
+            // Windows keeps the news of the button for itself from now on.
+            self.pressed = None;
+            self.pressed_item = None;
+            self.effects.extend([Effect::Capture(false), Effect::DragOut(files)]);
+            return;
+        }
+        let in_menu = self.menu.as_ref().is_some_and(|m| m.rect.contains(x, y));
+        self.set_hover(if in_menu { None } else { self.hit(x, y) });
         if let Some(menu) = &mut self.menu {
             let at = menu.at(x, y);
             if at != menu.selected {
-                menu.selected = at;
+                (menu.selected, menu.tip) = (at, false);
+                if at.is_some_and(|i| i < menu.buttons) {
+                    self.effects.push(Effect::SetTimer(Timer::Tip, TIP_DELAY));
+                }
                 self.dirty = true;
             }
-            let inside = menu.rect.contains(x, y);
-            let hover = if inside { None } else { self.hit(x, y) };
-            return self.set_hover(hover);
         }
-        self.set_hover(self.hit(x, y));
         // Highlights inside these depend on the exact position.
         if matches!(self.hover, Some(Id::Film | Id::Panel | Id::Canvas | Id::Timeline)) {
             self.dirty = true;
@@ -2339,7 +2709,11 @@ impl App {
         if !matches!(hit, Some(Id::Search | Id::SearchClear | Id::Path)) {
             self.stop_typing();
         }
+        if !matches!(hit, Some(Id::Side(_))) {
+            self.leave_sides();
+        }
         self.pressed = hit;
+        self.pressed_at = (x, y);
         self.effects.push(Effect::Capture(true));
         match hit {
             Some(Id::Canvas) if self.browsing => self.pressed_item = self.item_at(x, y),
@@ -2358,11 +2732,18 @@ impl App {
                 self.drag_timeline(y);
             }
             Some(Id::Seek) => {
+                self.forget_text();
                 if let Some(v) = &mut self.video {
                     self.drag = Some(Drag::Seek { playing: v.is_playing() });
                     v.play(false);
                     self.seek_to(x);
                 }
+            }
+            Some(Id::Side(side)) => self.click_side(usize::from(side), x),
+            Some(Id::Quality) => self.grab_quality(x),
+            Some(Id::DefaultVolume) => {
+                self.drag = Some(Drag::DefaultVolume);
+                self.default_volume_to(x);
             }
             Some(Id::Volume) => {
                 self.drag = Some(Drag::Volume);
@@ -2371,6 +2752,8 @@ impl App {
             Some(Id::Canvas) => {
                 if let Some(i) = self.text_line_at(x, y) {
                     self.copy_line(i);
+                    // Letting go must not start the video.
+                    self.pressed = None;
                 } else if self.stage().is_some_and(|s| self.view.can_drag(&s)) {
                     self.drag = Some(Drag::Picture { from: (x, y) });
                 }
@@ -2381,7 +2764,7 @@ impl App {
             }
             Some(Id::FilmBar) => {
                 if let Some(bar) = self.layout.film_bar {
-                    let thumb = ui::film_thumb(bar, self.files.len(), self.film_scroll);
+                    let thumb = self.strip.thumb(bar, self.film_scroll);
                     // Beside the thumb: bring its middle here.
                     let held = thumb.contains(x, y);
                     let grip = if held { x - thumb.x } else { thumb.w / 2.0 };
@@ -2409,8 +2792,9 @@ impl App {
                         // How far down it shows what is inside stays the same.
                         self.open_gallery(self.gallery.place.same_depth(dir));
                     }
+                    Some(Item::Picture(i)) if self.ctrl => self.choose_file(i),
                     Some(Item::Picture(i)) => self.open_from_gallery(i),
-                    None => {}
+                    None => self.chosen.clear(),
                 }
             }
             Some(Id::Canvas) if self.video.is_some() => self.act(Action::PlayPause),
@@ -2449,6 +2833,9 @@ impl App {
         if self.opened.is_some_and(|t| t.elapsed() < DOUBLE_CLICK) {
             return;
         }
+        if self.text_line_at(x, y).is_some() {
+            return;
+        }
         if self.video.is_some() {
             // The first click has paused it.
             self.act(Action::PlayPause);
@@ -2478,11 +2865,20 @@ impl App {
         }
         self.menu = None;
         self.dirty = true;
+        if let Some(e) = &self.export {
+            if self.layout.hit(x, y) == Some(Id::Quality) {
+                self.set_quality(f32::from(e.quality) + ticks * 5.0);
+            }
+            return;
+        }
         if self.layout.settings.is_some_and(|area| area.contains(x, y)) {
             self.settings_scroll = (self.settings_scroll - ticks * 60.0).max(0.0);
             return self.relayout();
         }
         match self.layout.hit(x, y) {
+            Some(Id::Film | Id::FilmBar | Id::FilmPrev | Id::FilmNext) if ctrl => {
+                self.zoom_film(ticks, x);
+            }
             Some(Id::Film | Id::FilmBar | Id::FilmPrev | Id::FilmNext) => {
                 self.scroll_film(self.film_target - ticks * 160.0);
             }
@@ -2544,12 +2940,12 @@ impl App {
 
     pub fn film_room(&self) -> (f32, f32) {
         let film = self.layout.film;
-        film.map_or((0.0, 0.0), |f| ui::film_room(f, self.files.len(), self.film_scroll))
+        film.map_or((0.0, 0.0), |f| self.strip.room(f, self.film_scroll))
     }
 
     fn scroll_film(&mut self, to: f32) {
         let Some(film) = self.layout.film else { return };
-        self.film_target = ui::film_clamp(film, self.files.len(), to);
+        self.film_target = self.strip.clamp(film, to);
         // Also drops the requests for thumbnails that have gone past.
         self.load();
         self.dirty = true;
@@ -2558,14 +2954,14 @@ impl App {
     /// Moves the scroll bar's thumb; the strip follows without easing.
     fn drag_film(&mut self, left: f32) {
         let Some(bar) = self.layout.film_bar else { return };
-        self.scroll_film(ui::film_scroll_at(bar, self.files.len(), left));
+        self.scroll_film(self.strip.scroll_at(bar, left));
         self.film_scroll = self.film_target;
     }
 
     pub fn film_index_at(&self, x: f32, y: f32) -> Option<usize> {
         let film = self.layout.film?;
-        ui::film_visible(film, self.files.len(), self.film_scroll)
-            .find(|i| ui::film_cell(film, self.film_scroll, *i).contains(x, y))
+        let mut seen = self.strip.visible(film, self.film_scroll);
+        seen.find(|i| self.strip.cell(film, self.film_scroll, *i).contains(x, y))
     }
 
     // ---- Recognised text ----
@@ -2606,6 +3002,17 @@ impl App {
         }
     }
 
+    /// Another frame of the video will be shown: what was read is not there.
+    fn forget_text(&mut self) {
+        if self.is_video() && !matches!(self.text, TextScan::None) {
+            self.text = TextScan::None;
+            if self.panel == Some(Panel::Text) {
+                self.panel = None;
+            }
+            self.relayout();
+        }
+    }
+
     fn copy_line(&mut self, index: usize) {
         if let TextScan::Done(lines) = &self.text {
             let text = lines[index].text.clone();
@@ -2619,7 +3026,6 @@ impl App {
     }
 
     /// Whether every visible thumbnail has arrived.
-    #[cfg(test)]
     pub fn thumbs_ready(&self) -> bool {
         !self.pending.iter().any(|j| matches!(j, Job::Thumb(..)))
     }
@@ -2648,6 +3054,9 @@ impl App {
             Id::Rounded => Action::Rounded,
             Id::Bars(b) => Action::Bars(b),
             Id::TrayToggle => Action::TrayToggle,
+            Id::Autoplay => Action::Autoplay,
+            Id::Exclude => Action::Exclude,
+            Id::Include(n) => Action::Include(n),
             Id::Credit => Action::Credit,
             Id::Formats => Action::FormatMenu,
             Id::Sort => Action::SortMenu,
@@ -2655,6 +3064,12 @@ impl App {
             Id::Look => Action::LookMenu,
             Id::Play => Action::PlayPause,
             Id::Mute => Action::Mute,
+            Id::Format(f) => Action::Export(Step::Format(f)),
+            Id::Percent(p) => Action::Export(Step::Percent(p)),
+            Id::KeepExif => Action::Export(Step::Exif),
+            Id::Save => Action::Export(Step::Save { copy: false }),
+            Id::SaveMenu => Action::Export(Step::Menu),
+            Id::Cancel | Id::Around => Action::Export(Step::Cancel),
             // The last one is where one is already.
             Id::Crumb(n) if usize::from(n) + 1 == self.crumbs.len() => Action::EditPath,
             Id::Crumb(n) => Action::Crumb(n),
@@ -2681,10 +3096,14 @@ impl App {
                 return None;
             }
             Id::Timeline
+            | Id::Dialog
+            | Id::Quality
+            | Id::Side(_)
             | Id::Tray
             | Id::VideoBar
             | Id::Seek
             | Id::Volume
+            | Id::DefaultVolume
             | Id::Search
             | Id::Path => {
                 return None;
@@ -2694,6 +3113,13 @@ impl App {
 
     pub fn act(&mut self, action: Action) {
         self.dirty = true;
+        if self.export.is_some() {
+            match action {
+                Action::Export(step) => return self.act_in_export(step),
+                Action::Minimize | Action::Maximize | Action::Close | Action::Escape => {}
+                _ => return,
+            }
+        }
         // First the commands that make sense without a picture.
         match action {
             Action::OpenFile => return self.effects.push(Effect::ShowOpenDialog),
@@ -2704,6 +3130,10 @@ impl App {
             Action::MoreMenu => return self.more_menu(),
             Action::Backdrop(b) => return self.effects.push(Effect::Backdrop(b)),
             Action::Settings => {
+                if self.fullscreen {
+                    self.slideshow = false;
+                    self.effects.push(Effect::ToggleFullscreen);
+                }
                 self.panel = (self.panel != Some(Panel::Settings)).then_some(Panel::Settings);
                 self.text = TextScan::None;
                 self.settings_scroll = 0.0;
@@ -2719,7 +3149,17 @@ impl App {
                 self.load();
                 return self.show_tray();
             }
+            Action::Autoplay => return self.autoplay = !self.autoplay,
+            Action::Exclude => return self.effects.push(Effect::AskFolder),
+            Action::Include(n) => {
+                if usize::from(n) < self.excluded.len() {
+                    self.excluded.remove(usize::from(n));
+                    self.list_again();
+                }
+                return;
+            }
             Action::On(deed) => return self.act_on(deed),
+            Action::Export(_) => return,
             Action::Credit => return self.effects.push(Effect::OpenLink(ICONS_BY)),
             Action::ClosePanel => {
                 self.panel = None;
@@ -2740,15 +3180,17 @@ impl App {
         let Some(path) = self.current.clone() else { return };
         let video = self.is_video();
         match action {
-            Action::Print | Action::Wallpaper | Action::Ocr if video => {}
-            Action::Copy if video => self.effects.push(Effect::CopyPicture(path, None)),
+            Action::Print | Action::Wallpaper if video => {}
+            Action::Copy if video => self.effects.push(Effect::CopyFiles(vec![path], None)),
             Action::PlayPause => {
+                self.forget_text();
                 if let Some(v) = &mut self.video {
                     v.play(!v.is_playing());
                     self.show_controls();
                 }
             }
             Action::Skip(d) => {
+                self.forget_text();
                 if let Some(v) = &mut self.video {
                     v.seek(v.time() + f64::from(d));
                     self.show_controls();
@@ -2770,7 +3212,9 @@ impl App {
             Action::Reveal => self.effects.push(Effect::Reveal(path)),
             Action::Wallpaper => self.effects.push(Effect::Wallpaper(path)),
             Action::Properties => self.effects.push(Effect::Properties(path)),
-            Action::Delete => self.delete(path),
+            Action::SaveAs => self.start_export(false),
+            Action::Resize => self.start_export(true),
+            Action::Delete => self.delete(vec![path]),
             Action::ChooseApp => self.effects.push(Effect::OpenWithDialog(path)),
             Action::OpenWithMenu => self.effects.push(Effect::ListHandlers(path)),
             Action::OpenWith(i) => {
@@ -2778,7 +3222,7 @@ impl App {
                     self.effects.push(Effect::OpenWith(p.open.clone(), path));
                 }
             }
-            Action::CopyPath => self.copy_path(&path),
+            Action::CopyPath => self.copy_paths(&[path]),
             Action::Copy => {
                 let turns = self.turns.get(&path).copied().unwrap_or(0);
                 self.queue(Job::Copy(path, turns), true);
@@ -2796,6 +3240,7 @@ impl App {
                 *self.turns.entry(path).or_insert(0) += n;
                 let turns = self.turns.values_mut();
                 turns.for_each(|t| *t %= 4);
+                self.shots += 1;
                 self.text = TextScan::None;
                 if self.panel == Some(Panel::Text) {
                     self.panel = None;
@@ -2807,6 +3252,7 @@ impl App {
                 self.filmstrip = !self.filmstrip;
                 self.relayout();
                 self.load_thumbs();
+                self.load_film_sizes();
             }
             Action::Info => {
                 self.panel = (self.panel != Some(Panel::Info)).then_some(Panel::Info);
@@ -2817,16 +3263,26 @@ impl App {
             Action::FilmPage(n) => {
                 if let Some(film) = self.layout.film {
                     // Keeps a little of what was visible, for orientation.
-                    self.scroll_film(self.film_target + n * (film.w - 2.0 * ui::CELL_W));
+                    self.scroll_film(self.film_target + n * (film.w - 2.0 * self.strip.cell_w()));
                 }
             }
             Action::Ocr if self.panel == Some(Panel::Text) => self.act(Action::ClosePanel),
             Action::Ocr => {
+                let turns = self.turns.get(&path).copied().unwrap_or(0);
+                let job = if video {
+                    // Without a frame there is nothing to read yet.
+                    let Some(v) = self.video.as_mut().filter(|v| v.has_frame()) else { return };
+                    v.play(false);
+                    let Ok(frame) = v.frame() else { return self.notify(self.s.failed) };
+                    self.shots += 1;
+                    Job::OcrFrame(Shot(self.shots, Arc::new(frame)), turns)
+                } else {
+                    Job::Ocr(path, turns)
+                };
                 self.panel = Some(Panel::Text);
                 self.text = TextScan::Running;
                 self.text_scroll = 0.0;
-                let turns = self.turns.get(&path).copied().unwrap_or(0);
-                self.queue(Job::Ocr(path, turns), true);
+                self.queue(job, true);
                 self.relayout();
             }
             Action::Slideshow => {
@@ -2888,8 +3344,12 @@ impl App {
             | Action::Shades
             | Action::Rounded
             | Action::Bars(_)
+            | Action::Autoplay
+            | Action::Exclude
+            | Action::Include(_)
             | Action::Credit
             | Action::On(_)
+            | Action::Export(_)
             | Action::ClosePanel
             | Action::Escape => unreachable!("handled above"),
         }
@@ -2897,9 +3357,13 @@ impl App {
 
     fn escape(&mut self) {
         if self.menu.take().is_some() {
+        } else if self.export.is_some() {
+            self.end_export();
         } else if self.fullscreen {
             self.slideshow = false;
             self.effects.push(Effect::ToggleFullscreen);
+        } else if self.browsing && !self.chosen.is_empty() {
+            self.chosen.clear();
         } else if self.panel.is_some() {
             self.act(Action::ClosePanel);
         } else if self.browsing {
@@ -2912,6 +3376,7 @@ impl App {
     /// The current file has left the folder: show the one that took its place.
     pub fn on_deleted(&mut self, path: &Path) {
         self.gallery.remove(path);
+        self.chosen.remove(path);
         self.count();
         self.notify(self.s.recycled);
         let Some(i) = self.files.iter().position(|e| e.path == path) else {
@@ -2923,6 +3388,9 @@ impl App {
         };
         let place = self.its_gallery();
         self.files.remove(i);
+        if i < self.aspects.len() {
+            self.aspects.remove(i);
+        }
         self.pictures.remove(path);
         self.thumbs.remove(path);
         if self.current.as_deref() == Some(path) {
@@ -2944,21 +3412,56 @@ impl App {
         self.load();
     }
 
-    /// The right button of the mouse: a menu for the thumbnail there, in the
-    /// gallery or the filmstrip.
+    /// Leaves a folder with everything inside out of every gallery.
+    pub fn exclude(&mut self, dir: PathBuf) {
+        if !self.excluded.iter().any(|e| within(&dir, e)) {
+            self.excluded.retain(|e| !within(e, &dir));
+            self.recent.retain(|r| !within(r, &dir));
+            self.excluded.push(dir);
+            self.list_again();
+        }
+        self.notify(self.s.folder_hidden);
+    }
+
+    /// The excluded folders have changed.
+    fn list_again(&mut self) {
+        // At once: this is about what others should not see.
+        self.effects.push(Effect::SaveSettings);
+        self.relayout();
+        if self.gallery.loaded || self.browsing {
+            let job = self.gallery_job(self.gallery.place.clone(), self.gallery.known.clone());
+            self.queue(job, true);
+        }
+    }
+
+    /// The right button of the mouse: a menu for the picture, or for the
+    /// thumbnail there, in the gallery or the filmstrip, or for a folder in the
+    /// gallery.
     pub fn on_right_click(&mut self, x: f32, y: f32) {
         self.menu = None;
         self.tip = None;
         self.dirty = true;
-        let (owner, file) = match self.hit(x, y) {
-            Some(Id::Film) => (Id::Film, self.film_index_at(x, y).map(|i| &self.files[i])),
-            Some(Id::Canvas) if self.browsing => {
-                let at = self.gallery.picture_at(x, y);
-                (Id::Canvas, at.map(|i| &self.gallery.files()[i]))
+        let (mut owner, mut folder) = (Id::Canvas, false);
+        let path = match self.hit(x, y) {
+            Some(Id::Canvas | Id::Prev | Id::Next) if !self.browsing => {
+                return self.picture_menu(x, y);
             }
+            Some(Id::Film) => {
+                owner = Id::Film;
+                self.film_index_at(x, y).map(|i| &self.files[i].path)
+            }
+            Some(Id::Canvas) if self.browsing => match self.item_at(x, y) {
+                Some(Item::Folder(i)) => {
+                    folder = true;
+                    Some(&self.gallery.folders()[i])
+                }
+                Some(Item::Picture(i)) => Some(&self.gallery.files()[i].path),
+                None => None,
+            },
             _ => return,
         };
-        let Some(path) = file.map(|e| e.path.clone()) else { return };
+        let Some(path) = path.cloned() else { return };
+        let several = self.together_with(path.clone()).len() > 1;
         self.target = Some(path);
         self.stop_typing();
         let s = self.s;
@@ -2970,27 +3473,98 @@ impl App {
             line_above,
             checked: None,
         };
-        let items = vec![
-            item('\u{E8E5}'.into(), s.open, Deed::Open, false),
-            item('\u{E838}'.into(), s.reveal, Deed::Reveal, false),
-            item('\u{E8C8}'.into(), s.copy, Deed::Copy, true),
-            item('\u{E71B}'.into(), s.copy_path, Deed::CopyPath, false),
-            item('\u{E7C3}'.into(), s.properties, Deed::Properties, false),
-            item(Symbol::Delete.into(), s.delete, Deed::Delete, true),
+        let mut items = vec![
+            item(Symbol::Open.into(), s.open, Deed::Open, false),
+            item(Symbol::Reveal.into(), s.reveal, Deed::Reveal, false),
         ];
-        let Some((w, all)) = self.menu_size(&items) else { return };
+        if several {
+            items = vec![
+                item(Symbol::Copy.into(), s.copy, Deed::Copy, false),
+                item(Symbol::Link.into(), s.copy_path, Deed::CopyPath, false),
+                item(Symbol::Delete.into(), s.delete, Deed::Delete, true),
+            ];
+        } else if folder {
+            items.push(item(Symbol::Link.into(), s.copy_path, Deed::CopyPath, true));
+            items.push(item('\u{ED1A}'.into(), s.hide_folder, Deed::Hide, true));
+        } else {
+            items.extend([
+                item(Symbol::Copy.into(), s.copy, Deed::Copy, true),
+                item(Symbol::Link.into(), s.copy_path, Deed::CopyPath, false),
+                item(Symbol::Info.into(), s.properties, Deed::Properties, false),
+                item(Symbol::Delete.into(), s.delete, Deed::Delete, true),
+            ]);
+        }
+        self.place_menu(owner, items, 0, (x, y));
+    }
+
+    /// The menu of the picture on screen: buttons for what is needed most, then
+    /// everything else.
+    fn picture_menu(&mut self, x: f32, y: f32) {
+        if self.current.is_none() {
+            return;
+        }
+        let s = self.s;
+        let item = |icon: Symbol, label: &str, keys: &str, action, line_above| MenuItem {
+            icon: Some(icon.into()),
+            label: label.to_owned(),
+            keys: keys.to_owned(),
+            action,
+            line_above,
+            checked: None,
+        };
+        let mut items = vec![
+            item(Symbol::Edit, s.edit, "E", Action::Edit, false),
+            item(Symbol::Copy, s.copy, "Ctrl+C", Action::Copy, false),
+            item(Symbol::Link, s.copy_path, "Ctrl+Shift+C", Action::CopyPath, false),
+            item(Symbol::Delete, s.delete, "Del", Action::Delete, false),
+        ];
+        let photo = !self.is_video();
+        if photo && self.picture().is_some() {
+            items.push(item(Symbol::SaveAs, s.save_as, "Ctrl+S", Action::SaveAs, true));
+            items.push(item(Symbol::Resize, s.resize, "", Action::Resize, false));
+        }
+        items.push(item(Symbol::OpenWith, s.open_with, "", Action::OpenWithMenu, true));
+        if photo {
+            let action = Action::Wallpaper;
+            items.push(item(Symbol::Wallpaper, s.wallpaper, "Ctrl+B", action, false));
+        }
+        items.push(item(Symbol::Info, s.properties, "Alt+Enter", Action::Properties, true));
+        items.push(item(Symbol::Settings, s.settings, "Ctrl+,", Action::Settings, false));
+        self.place_menu(Id::Canvas, items, 4, (x, y));
+    }
+
+    /// Opens a menu beside a point, on the side where there is room.
+    fn place_menu(&mut self, owner: Id, items: Vec<MenuItem>, buttons: usize, (x, y): (f32, f32)) {
+        let Some((w, all)) = self.menu_size(&items, buttons) else { return };
         let height = all.min(self.height() - 16.0);
-        // Beside the pointer, on the side where there is room.
         let left = if x + w > self.width() - 8.0 { x - w } else { x };
         let top = if y + height > self.height() - 8.0 { y - height } else { y };
         let rect = Rect::new(left.max(8.0), top.max(8.0), w, height);
-        self.menu = Some(Menu { owner, rect, items, selected: None, height: all, scroll: 0.0 });
+        self.show_menu(owner, rect, items, buttons, all);
+    }
+
+    fn show_menu(
+        &mut self,
+        owner: Id,
+        rect: Rect,
+        items: Vec<MenuItem>,
+        buttons: usize,
+        height: f32,
+    ) {
+        let (selected, tip, scroll) = (None, false, 0.0);
+        self.tip = None;
+        self.menu = Some(Menu { owner, rect, buttons, tip, items, selected, height, scroll });
+        self.dirty = true;
     }
 
     /// Something from that menu.
     fn act_on(&mut self, deed: Deed) {
         let Some(path) = self.target.take() else { return };
         match deed {
+            Deed::Open if self.browsing && self.gallery.folders().contains(&path) => {
+                self.open_gallery(self.gallery.place.same_depth(path));
+            }
+            Deed::Hide => self.exclude(path),
             Deed::Open if self.browsing => {
                 if let Some(i) = self.gallery.files().iter().position(|e| e.path == path) {
                     self.open_from_gallery(i);
@@ -2998,30 +3572,31 @@ impl App {
             }
             Deed::Open => self.show(path),
             Deed::Reveal => self.effects.push(Effect::Reveal(path)),
-            Deed::Copy if folder::is_video(&path) => {
-                self.effects.push(Effect::CopyPicture(path, None));
+            Deed::Copy if folder::is_video(&path) || self.together_with(path.clone()).len() > 1 => {
+                self.effects.push(Effect::CopyFiles(self.together_with(path), None));
             }
             Deed::Copy => {
                 let turns = self.turns.get(&path).copied().unwrap_or(0);
                 self.queue(Job::Copy(path, turns), true);
             }
-            Deed::CopyPath => self.copy_path(&path),
+            Deed::CopyPath => self.copy_paths(&self.together_with(path)),
             Deed::Properties => self.effects.push(Effect::Properties(path)),
-            Deed::Delete => self.delete(path),
+            Deed::Delete => self.delete(self.together_with(path)),
         }
     }
 
-    fn copy_path(&mut self, path: &Path) {
-        let text = format!("\"{}\"", path.display());
-        self.effects.push(Effect::CopyText(text, self.s.path_copied));
+    /// One on each line.
+    fn copy_paths(&mut self, paths: &[PathBuf]) {
+        let quoted: Vec<_> = paths.iter().map(|p| format!("\"{}\"", p.display())).collect();
+        self.effects.push(Effect::CopyText(quoted.join("\r\n"), self.s.path_copied));
     }
 
-    fn delete(&mut self, path: PathBuf) {
-        // Lets go of the file.
-        self.video = self.video.take().filter(|v| v.path != path);
-        self.prepared.retain(|p| p.path != path);
-        self.preparing.remove(&path);
-        self.effects.push(Effect::Recycle(path));
+    fn delete(&mut self, paths: Vec<PathBuf>) {
+        // Lets go of the files.
+        self.video = self.video.take().filter(|v| !paths.contains(&v.path));
+        self.prepared.retain(|p| !paths.contains(&p.path));
+        self.preparing.retain(|p| !paths.contains(p));
+        self.effects.push(Effect::Recycle(paths));
     }
 
     /// The thumbnail in the filmstrip whose menu is open.
@@ -3034,8 +3609,9 @@ impl App {
     // ---- Menus ----
 
     /// Width of a menu, and height of all its items together.
-    fn menu_size(&self, items: &[MenuItem]) -> Option<(f32, f32)> {
+    fn menu_size(&self, items: &[MenuItem], buttons: usize) -> Option<(f32, f32)> {
         let gfx = self.gfx.as_ref()?;
+        let items = &items[buttons..];
         let width = items
             .iter()
             .map(|i| {
@@ -3050,13 +3626,14 @@ impl App {
             };
         let lines = items.iter().filter(|i| i.line_above).count() as f32;
         let all = items.len() as f32 * MENU_ROW + lines * MENU_LINE + 2.0 * MENU_PAD;
+        let all = if buttons > 0 { all + MENU_BUTTON } else { all };
         Some((width.clamp(120.0, self.width() - 16.0), all))
     }
 
     fn open_menu(&mut self, owner: Id, items: Vec<MenuItem>) {
         let l = &self.layout;
         let (Some(anchor), Some(plate)) = (l.rect(owner), l.plate(owner)) else { return };
-        let Some((width, all)) = self.menu_size(&items) else { return };
+        let Some((width, all)) = self.menu_size(&items, 0) else { return };
         let height = all.min(self.height() - 16.0);
         // As wide as the field it belongs to.
         let width = if owner == Id::Path { anchor.w } else { width };
@@ -3068,10 +3645,7 @@ impl App {
         let x = if from_right { anchor.right() - w } else { anchor.x };
         let x = x.clamp(8.0, (self.width() - w - 8.0).max(8.0));
         let y = y.clamp(8.0, (self.height() - height - 8.0).max(8.0));
-        self.tip = None;
-        let rect = Rect::new(x, y, w, height);
-        self.menu = Some(Menu { owner, rect, items, selected: None, height: all, scroll: 0.0 });
-        self.dirty = true;
+        self.show_menu(owner, Rect::new(x, y, w, height), items, 0, all);
     }
 
     fn more_menu(&mut self) {
@@ -3085,7 +3659,7 @@ impl App {
             checked: None,
         };
         let mut items =
-            vec![item('\u{E8E5}'.into(), s.open_file, "Ctrl+O", Action::OpenFile, false)];
+            vec![item(Symbol::Open.into(), s.open_file, "Ctrl+O", Action::OpenFile, false)];
         if self.current.is_some() && !self.browsing {
             // Whatever has no button at the moment.
             let mut first = true;
@@ -3099,21 +3673,26 @@ impl App {
                 (Id::Filmstrip, Symbol::Filmstrip, s.filmstrip, "T", Action::Filmstrip),
                 (Id::Slideshow, Symbol::Slideshow, s.slideshow, "F5", Action::Slideshow),
             ] {
-                let useless = self.is_video() && matches!(id, Id::Print | Id::Ocr);
+                let useless = self.is_video() && id == Id::Print;
                 if self.layout.rect(id).is_none() && !useless {
                     items.push(item(icon.into(), label, keys, action, first));
                     first = false;
                 }
             }
             items.extend([
-                item('\u{E8C8}'.into(), s.copy, "Ctrl+C", Action::Copy, true),
-                item('\u{E71B}'.into(), s.copy_path, "Ctrl+Shift+C", Action::CopyPath, false),
-                item('\u{E838}'.into(), s.reveal, "Ctrl+E", Action::Reveal, false),
-                item('\u{E7C3}'.into(), s.properties, "Alt+Enter", Action::Properties, false),
+                item(Symbol::Copy.into(), s.copy, "Ctrl+C", Action::Copy, true),
+                item(Symbol::Link.into(), s.copy_path, "Ctrl+Shift+C", Action::CopyPath, false),
+                item(Symbol::Reveal.into(), s.reveal, "Ctrl+E", Action::Reveal, false),
+                item(Symbol::Info.into(), s.properties, "Alt+Enter", Action::Properties, false),
             ]);
+            if !self.is_video() && self.picture().is_some() {
+                let icon = Symbol::SaveAs.into();
+                items.push(item(icon, s.save_as, "Ctrl+S", Action::SaveAs, true));
+                items.push(item(Symbol::Resize.into(), s.resize, "", Action::Resize, false));
+            }
             if !self.is_video() {
                 items.push(item(
-                    '\u{E771}'.into(),
+                    Symbol::Wallpaper.into(),
                     s.wallpaper,
                     "Ctrl+B",
                     Action::Wallpaper,
@@ -3121,7 +3700,7 @@ impl App {
                 ));
             }
         }
-        items.push(item('\u{E713}'.into(), s.settings, "Ctrl+,", Action::Settings, true));
+        items.push(item(Symbol::Settings.into(), s.settings, "Ctrl+,", Action::Settings, true));
         self.open_menu(Id::More, items);
     }
 
@@ -3179,6 +3758,9 @@ impl App {
         let programs =
             handlers.into_iter().map(|h| Program { icon: h.icon.and_then(upload), open: h.open });
         self.programs = programs.collect();
+        if let Some(at) = self.beside.take() {
+            return self.place_menu(Id::Canvas, items, 0, at);
+        }
         let button = self.layout.rect(Id::OpenWith).map_or(Id::More, |_| Id::OpenWith);
         self.open_menu(button, items);
     }
@@ -3260,6 +3842,8 @@ impl App {
     /// Does what a menu item says. Some menus stay for the next choice.
     fn choose(&mut self, menu: Menu, index: usize) {
         let action = menu.items[index].action;
+        self.beside = (menu.owner == Id::Canvas && action == Action::OpenWithMenu)
+            .then_some((menu.rect.x, menu.rect.y));
         self.act(action);
         if !matches!(action, Action::Format(_) | Action::Kind { .. } | Action::ZoomStep(_)) {
             return;
@@ -3344,6 +3928,8 @@ impl App {
             Id::Prev => (s.previous, "←"),
             Id::Next => (s.next, "→"),
             Id::PanelClose => (s.close, "Esc"),
+            Id::SaveMenu => (s.more_ways, ""),
+            Id::Include(_) => (s.show_again, ""),
             Id::PanelCopy if self.panel == Some(Panel::Text) => (s.copy, ""),
             _ => return None,
         };

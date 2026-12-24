@@ -2,6 +2,7 @@
 //! it queues jobs here and gets a window message when results are ready.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -11,10 +12,12 @@ use windows::Win32::Graphics::Imaging::IWICImagingFactory;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
-use crate::catalog::{self, Known, Listing, Query};
-use crate::decode::{self, Decoded, Exif, Frame, Pixels};
+use crate::catalog::{self, Known, Listing, Place, Query};
+use crate::decode::{self, Decoded, Exif, Frame, Orientation, Pixels};
+use crate::export::{self, Plan, Ready, Sample};
 use crate::folder::{self, Entry};
 use crate::ocr;
+use crate::remembered;
 use crate::shell;
 use crate::sizes::{self, Sizes};
 
@@ -27,6 +30,29 @@ pub const THUMBS: [i32; 3] = [256, 512, 1024];
 pub const MOVING_THREADS: usize = 2;
 /// Files whose proportions are found out before a gallery appears.
 const MEASURED_FIRST: usize = 120;
+/// The same on either side of a file that is opened, for the filmstrip.
+const MEASURED_BESIDE: usize = 25;
+
+/// A frame of a video, taken at this moment. The number tells it from others.
+#[derive(Clone)]
+pub struct Shot(pub u64, pub Arc<Pixels>);
+
+impl PartialEq for Shot {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl Eq for Shot {}
+impl std::hash::Hash for Shot {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+impl std::fmt::Debug for Shot {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Shot({})", self.0)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Job {
@@ -37,19 +63,29 @@ pub enum Job {
     /// Decode for the clipboard, with this many extra quarter turns.
     Copy(PathBuf, u8),
     Exif(PathBuf),
+    /// Write a picture into memory, from pixels that may be there already.
+    Encode(Plan, Option<Ready>),
     Ocr(PathBuf, u8),
+    /// Read the text on a frame of a video, turned this often.
+    OcrFrame(Shot, u8),
     /// List the folder this file is in.
     Folder(PathBuf),
     /// List the folders inside this one.
     Inside(PathBuf),
     /// List what a gallery shows.
     Gallery(Query),
+    /// The same from what was found the last time, if that is known.
+    Remembered(Query),
+    /// Keep what was found for the next time.
+    Remember(Known),
     /// Find out the proportions of these files, for the list with this number.
     Sizes(u64, Vec<(usize, Entry)>),
     /// With the length of its longer side.
     Thumb(PathBuf, i32),
     /// The frames of a GIF, no longer than this.
     Moving(PathBuf, i32),
+    /// Get ready for thumbnails.
+    WarmUp,
 }
 
 pub enum Done {
@@ -60,14 +96,19 @@ pub enum Done {
     },
     Copy(PathBuf, u8, Option<Pixels>),
     Exif(PathBuf, Exif),
+    Encode(Plan, Result<Sample, String>),
     Ocr(PathBuf, u8, Result<Vec<ocr::Line>, String>),
-    Folder(PathBuf, Vec<Entry>),
+    OcrFrame(Shot, Result<Vec<ocr::Line>, String>),
+    /// With the proportions of the files.
+    Folder(PathBuf, Vec<Entry>, Vec<f32>),
     Inside(PathBuf, Vec<PathBuf>),
     Gallery {
         query: Query,
         known: Known,
         list: Listing,
         aspects: Vec<f32>,
+        /// This is what was found the last time.
+        old: bool,
     },
     Sizes(u64, Vec<(usize, f32)>),
     /// Videos come with their length in seconds.
@@ -114,11 +155,29 @@ struct Shared {
 impl Shared {
     fn queue(&self, job: &Job) -> &Queue {
         match job {
-            Job::Thumb(..) => &self.thumbs,
+            Job::Thumb(..) | Job::WarmUp => &self.thumbs,
             Job::Moving(..) => &self.moving,
-            Job::Sizes(..) => &self.slow,
+            Job::Sizes(..) | Job::Remember(_) => &self.slow,
             _ => &self.work,
         }
+    }
+
+    fn push(&self, job: Job, front: bool) {
+        let q = self.queue(&job);
+        let mut jobs = q.jobs.lock().unwrap();
+        // Asking again for a waiting job only changes its place in the queue.
+        if let Some(i) = jobs.iter().position(|j| *j == job) {
+            if !front {
+                return;
+            }
+            jobs.remove(i);
+        }
+        if front {
+            jobs.push_front(job)
+        } else {
+            jobs.push_back(job)
+        }
+        q.ready.notify_one();
     }
 
     fn finish(&self, done: Done) {
@@ -155,8 +214,9 @@ impl Loader {
                 let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
                 let Ok(wic) = decode::factory() else { return };
                 loop {
-                    let done = run(&wic, s.work.next(), &s);
-                    s.finish(done);
+                    if let Some(done) = run(&wic, s.work.next(), &s) {
+                        s.finish(done);
+                    }
                 }
             });
         }
@@ -167,7 +227,10 @@ impl Loader {
                 // SAFETY: as above.
                 let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
                 loop {
-                    if let Job::Thumb(path, side) = s.thumbs.next() {
+                    let job = s.thumbs.next();
+                    if let Job::WarmUp = job {
+                        shell::prepare_thumbnails();
+                    } else if let Job::Thumb(path, side) = job {
                         let pixels = shell::thumbnail(&path, side);
                         // Only asked for once.
                         let first = side == THUMBS[0] && folder::is_video(&path);
@@ -184,21 +247,31 @@ impl Loader {
                 let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
                 let Ok(wic) = decode::factory() else { return };
                 loop {
-                    let done = run(&wic, s.moving.next(), &s);
-                    s.finish(done);
+                    if let Some(done) = run(&wic, s.moving.next(), &s) {
+                        s.finish(done);
+                    }
                 }
             });
         }
         let t = s.clone();
         std::thread::spawn(move || {
             loop {
-                if let Job::Sizes(list, files) = t.slow.next() {
-                    let found = measure(&t, &files);
-                    t.finish(Done::Sizes(list, found));
+                match t.slow.next() {
+                    Job::Sizes(list, files) => {
+                        let found = measure(&t, &files);
+                        t.finish(Done::Sizes(list, found));
+                    }
+                    Job::Remember(known) => remembered::save(&known.0),
+                    _ => {}
                 }
             }
         });
         Self(s)
+    }
+
+    /// Loads what thumbnails need before the first one is asked for.
+    pub fn warm_up(&self) {
+        self.urgent(Job::WarmUp);
     }
 
     /// From now on results are announced to this window.
@@ -212,30 +285,12 @@ impl Loader {
 
     /// Runs before everything that is waiting.
     pub fn urgent(&self, job: Job) {
-        self.push(job, true);
+        self.0.push(job, true);
     }
 
     /// Runs when nothing more important is left.
     pub fn later(&self, job: Job) {
-        self.push(job, false);
-    }
-
-    fn push(&self, job: Job, front: bool) {
-        let q = self.0.queue(&job);
-        let mut jobs = q.jobs.lock().unwrap();
-        // Asking again for a waiting job only changes its place in the queue.
-        if let Some(i) = jobs.iter().position(|j| *j == job) {
-            if !front {
-                return;
-            }
-            jobs.remove(i);
-        }
-        if front {
-            jobs.push_front(job)
-        } else {
-            jobs.push_back(job)
-        }
-        q.ready.notify_one();
+        self.0.push(job, false);
     }
 
     pub fn is_waiting(&self, job: &Job) -> bool {
@@ -255,10 +310,15 @@ impl Loader {
                     | Job::Exif(p) => keep(p),
                     Job::Sizes(..)
                     | Job::Copy(..)
+                    | Job::Encode(..)
                     | Job::Ocr(..)
+                    | Job::OcrFrame(..)
                     | Job::Folder(_)
                     | Job::Inside(_)
-                    | Job::Gallery(_) => true,
+                    | Job::Gallery(_)
+                    | Job::Remembered(_)
+                    | Job::Remember(_)
+                    | Job::WarmUp => true,
                 };
                 if !stay {
                     dropped.push(j.clone());
@@ -271,12 +331,12 @@ impl Loader {
 
     /// Drops all waiting questions for proportions.
     pub fn forget_sizes(&self) {
-        self.0.slow.jobs.lock().unwrap().clear();
+        self.0.slow.jobs.lock().unwrap().retain(|j| !matches!(j, Job::Sizes(..)));
     }
 }
 
-fn run(wic: &IWICImagingFactory, job: Job, shared: &Shared) -> Done {
-    match job {
+fn run(wic: &IWICImagingFactory, job: Job, shared: &Shared) -> Option<Done> {
+    Some(match job {
         Job::Preview(path) => {
             let result = decode::decode(wic, &path, Some(shared.screen));
             Done::Image { path, full: false, result }
@@ -293,38 +353,50 @@ fn run(wic: &IWICImagingFactory, job: Job, shared: &Shared) -> Done {
             let exif = decode::exif(wic, &path);
             Done::Exif(path, exif)
         }
+        Job::Encode(plan, ready) => {
+            let sample = export::encode(wic, &plan, ready);
+            Done::Encode(plan, sample)
+        }
         Job::Ocr(path, turns) => {
             let limit = ocr::max_side();
             let lines =
                 upright(wic, &path, turns, Some((limit, limit))).and_then(|p| ocr::read(&p));
             Done::Ocr(path, turns, lines)
         }
+        Job::OcrFrame(shot, turns) => {
+            let turned = Orientation::default().rotated(turns);
+            let lines = decode::shrunk(wic, &shot.1, ocr::max_side())
+                .map_err(|e| e.message())
+                .and_then(|p| ocr::read(&p.oriented(turned)));
+            Done::OcrFrame(shot, lines)
+        }
         Job::Folder(file) => {
             let list = file.parent().map(folder::list).unwrap_or_default();
-            Done::Folder(file, list)
+            let at = list.iter().position(|e| e.path == file).unwrap_or(0);
+            let near = at.saturating_sub(MEASURED_BESIDE)..at + MEASURED_BESIDE;
+            let aspects = proportions(shared, &list, near);
+            Done::Folder(file, list, aspects)
         }
         Job::Inside(dir) => {
-            let folders = folder::subfolders(&dir);
+            let folders = folder::subfolders(&dir).into_iter().map(|e| e.path).collect();
             Done::Inside(dir, folders)
         }
         Job::Gallery(query) => {
             let known = match &query.known {
                 Some(k) => k.clone(),
-                None => Known(Arc::new(catalog::find(&query.place))),
-            };
-            let list = catalog::arrange(&known.0, &query.how);
-            let mut sizes = shared.sizes.lock().unwrap();
-            let sizes = sizes.get_or_insert_with(Sizes::load);
-            let mut aspects: Vec<f32> = list.files.iter().map(|e| sizes.get(e)).collect();
-            let mut new = Vec::new();
-            for (e, a) in list.files.iter().zip(&mut aspects).take(MEASURED_FIRST) {
-                if *a == sizes::UNKNOWN {
-                    *a = sizes::aspect(e);
-                    new.push((e, *a));
+                None => {
+                    let known = Known(Arc::new(catalog::find(&query.place)));
+                    if query.place == Place::Home {
+                        shared.push(Job::Remember(known.clone()), false);
+                    }
+                    known
                 }
-            }
-            sizes.add(&new);
-            Done::Gallery { query, known, list, aspects }
+            };
+            gallery(shared, query, known, false)
+        }
+        Job::Remembered(query) => {
+            let known = Known(Arc::new(remembered::load()?));
+            gallery(shared, query, known, true)
         }
         Job::Moving(path, side) => {
             // Not worth a download.
@@ -336,7 +408,30 @@ fn run(wic: &IWICImagingFactory, job: Job, shared: &Shared) -> Done {
         // These have threads of their own.
         Job::Sizes(list, files) => Done::Sizes(list, measure(shared, &files)),
         Job::Thumb(path, side) => Done::Thumb { path, side, pixels: None, length: None },
+        Job::Remember(_) | Job::WarmUp => return None,
+    })
+}
+
+fn gallery(shared: &Shared, query: Query, known: Known, old: bool) -> Done {
+    let list = query.arrange(&known.0);
+    let aspects = proportions(shared, &list.files, 0..MEASURED_FIRST);
+    Done::Gallery { query, known, list, aspects, old }
+}
+
+/// What is known about the proportions of files, after looking at some of them.
+fn proportions(shared: &Shared, files: &[Entry], look: Range<usize>) -> Vec<f32> {
+    let mut sizes = shared.sizes.lock().unwrap();
+    let sizes = sizes.get_or_insert_with(Sizes::load);
+    let mut aspects: Vec<f32> = files.iter().map(|e| sizes.get(e)).collect();
+    let mut new = Vec::new();
+    for (e, a) in files.iter().zip(&mut aspects).take(look.end).skip(look.start) {
+        if *a == sizes::UNKNOWN {
+            *a = sizes::aspect(e);
+            new.push((e, *a));
+        }
     }
+    sizes.add(&new);
+    aspects
 }
 
 fn measure(shared: &Shared, files: &[(usize, Entry)]) -> Vec<(usize, f32)> {
