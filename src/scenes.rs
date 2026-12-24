@@ -9,13 +9,13 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 
-use crate::app::{Action, App, Effect, ICONS_BY, MenuItem, Panel};
+use crate::app::{Action, App, Deed, Effect, ICONS_BY, MenuItem, Panel, Timer};
 use crate::catalog::{Group, Place, Sort};
 use crate::decode::Pixels;
 use crate::gfx::{self, Gfx, Kind};
 use crate::loader::Loader;
 use crate::paint::Theme;
-use crate::settings::{Backdrop, Settings};
+use crate::settings::{Backdrop, Bars, Settings};
 use crate::ui::{Id, Rect};
 
 const PICTURES: usize = 50;
@@ -298,6 +298,95 @@ fn caption_buttons_light_up() {
             };
             assert!(lit, "{id:?} is {r} {g} {b}");
         }
+    }
+}
+
+#[test]
+fn corners_are_round_unless_switched_off() {
+    let folder = Folder::new("corners");
+    let mut s = Scene::new(&folder.file(WHITE), true, Backdrop::Mica);
+    let r = s.app.view.image_rect(&s.app.stage().unwrap());
+    let corner = (r.x + 1.0, r.y + 1.0);
+    let white = |p: &Pixels| at(p, corner) == [255; 4];
+    assert!(!white(&s.draw("round corners")));
+    assert_eq!(at(&s.draw("round corners"), (r.x + 1.0, r.center().1)), [255; 4], "only these");
+    s.app.act(Action::Settings);
+    s.app.act(Action::Rounded);
+    s.app.act(Action::ClosePanel);
+    s.settle();
+    assert!(white(&s.draw("square corners")));
+    assert!(!s.app.settings().rounded);
+}
+
+#[test]
+fn buttons_float_on_the_picture() {
+    let folder = Folder::new("floating");
+    for dark in [true, false] {
+        let name = |what: &str| format!("floating {what}{}", if dark { "" } else { " light" });
+        let mut s = Scene::new(&folder.file(3), dark, Backdrop::Mica);
+        let before = s.app.layout.canvas.h;
+        s.app.act(Action::Settings);
+        s.settle();
+        s.click(Id::Bars(Bars::Floating));
+        assert_eq!(s.app.settings().bars, Bars::Floating);
+        assert!(s.app.layout.canvas.h > before && s.app.tray_visible());
+        s.draw(&name("settings"));
+        s.app.act(Action::ClosePanel);
+        s.draw(&name("bar"));
+
+        // It goes when the pointer rests on the picture, but not on the bar.
+        let (x, y) = s.app.layout.canvas.center();
+        s.app.on_mouse_move(x, y);
+        s.app.on_timer(Timer::Controls);
+        assert!(!s.app.tray_visible());
+        s.app.on_mouse_move(x + 1.0, y);
+        assert!(s.app.tray_visible());
+        s.hover(Id::Rotate);
+        s.app.on_timer(Timer::Controls);
+        assert!(s.app.tray_visible());
+
+        // What has no button is in the menu, which works from there.
+        s.click(Id::More);
+        s.draw(&name("menu"));
+        let menu = s.app.menu.as_ref().unwrap();
+        let has = |a: Action| menu.items.iter().any(|i| i.action == a);
+        assert!(has(Action::Info) && has(Action::Ocr) && has(Action::Print));
+        assert!(has(Action::OpenWithMenu) && has(Action::Slideshow) && has(Action::Filmstrip));
+        s.app.show_handlers(crate::shell::handlers(Path::new("x.png")));
+        assert_eq!(s.app.menu.as_ref().unwrap().owner, Id::More);
+        s.app.act(Action::Escape);
+
+        // A slider of its own, below which the menu stays.
+        s.click(Id::ZoomLabel);
+        let r = s.app.slider().unwrap();
+        s.app.on_mouse_down(r.x + r.w * 0.7, r.center().1);
+        s.app.on_mouse_move(r.x + r.w * 0.8, r.center().1);
+        s.app.on_mouse_up(r.x + r.w * 0.8, r.center().1);
+        s.settle();
+        assert!(s.app.menu.is_some() && !s.app.view.fit);
+        s.draw(&name("zoom"));
+        s.app.act(Action::Escape);
+        s.app.act(Action::Fit);
+
+        s.click(Id::TrayToggle);
+        let (x, y) = s.app.layout.canvas.center();
+        s.app.on_mouse_move(x, y);
+        s.settle();
+        assert!(s.app.tray_hidden && s.app.layout.rect(Id::Rotate).is_none());
+        s.draw(&name("away"));
+        s.click(Id::TrayToggle);
+        assert!(!s.app.tray_hidden && s.app.layout.rect(Id::Rotate).is_some());
+
+        s.app.size = (600, 440);
+        s.app.relayout();
+        s.app.act(Action::Settings);
+        s.settle();
+        s.app.on_wheel(500.0, 200.0, -50.0, false, false);
+        assert_eq!(s.app.settings_scroll, s.app.layout.settings_room);
+        s.draw(&name("small"));
+        s.click(Id::Bars(Bars::Islands));
+        s.app.act(Action::ClosePanel);
+        s.draw(&name("small islands"));
     }
 }
 
@@ -612,6 +701,64 @@ fn video_plays_on_the_graphics_card() {
     play_video(Kind::Hardware);
 }
 
+/// The menu of a thumbnail: which one it belongs to, and what it does.
+#[test]
+fn thumbnails_have_a_menu() {
+    let folder = Folder::new("right");
+    let mut s = Scene::new(&folder.file(3), true, Backdrop::Mica);
+    let choose = |s: &mut Scene, deed: Deed| {
+        let menu = s.app.menu.as_ref().expect("no menu");
+        let i = menu.items.iter().position(|i| i.action == Action::On(deed)).unwrap();
+        let (x, y) = menu.row(i).center();
+        s.app.effects.clear();
+        s.app.on_mouse_down(x, y);
+        s.app.on_mouse_up(x, y);
+        std::mem::take(&mut s.app.effects)
+    };
+    let film = s.app.layout.film.unwrap();
+    let (x, y) = crate::ui::film_cell(film, s.app.film_scroll, 5).center();
+    let other = s.app.files[5].path.clone();
+    s.app.on_right_click(x, y);
+    s.settle();
+    assert_eq!(s.app.film_target(), Some(5));
+    s.draw("right film");
+    let done = choose(&mut s, Deed::Reveal);
+    assert!(done.iter().any(|e| matches!(e, Effect::Reveal(p) if *p == other)));
+    s.app.on_right_click(x, y);
+    let done = choose(&mut s, Deed::CopyPath);
+    let quoted = format!("\"{}\"", other.display());
+    assert!(done.iter().any(|e| matches!(e, Effect::CopyText(t, _) if *t == quoted)));
+    s.app.on_right_click(x, y);
+    let done = choose(&mut s, Deed::Delete);
+    assert!(done.iter().any(|e| matches!(e, Effect::Recycle(p) if *p == other)));
+    // The picture on screen is another one, and stays.
+    s.app.on_deleted(&other);
+    assert_eq!((s.app.files.len(), s.app.current.clone()), (PICTURES - 1, Some(folder.file(3))));
+    let (x, y) = s.app.layout.canvas.center();
+    s.app.on_right_click(x, y);
+    assert!(s.app.menu.is_none());
+
+    s.app.act(Action::Gallery);
+    s.wait(|a| !a.gallery.files().is_empty());
+    s.settle();
+    let n = s.app.gallery.files().len();
+    let canvas = s.app.layout.canvas;
+    let inside = |i: &usize| {
+        let c = s.app.gallery.cell(*i).center();
+        canvas.contains(c.0, c.1)
+    };
+    let i = s.app.gallery.visible(s.app.gallery.scroll).find(inside).unwrap();
+    let (x, y) = s.app.gallery.cell(i).center();
+    let path = s.app.gallery.files()[i].path.clone();
+    s.app.on_right_click(x, y);
+    s.draw("right gallery");
+    choose(&mut s, Deed::Delete);
+    s.app.on_deleted(&path);
+    assert_eq!(s.app.gallery.files().len(), n - 1);
+    s.settle();
+    s.draw("notice gallery");
+}
+
 fn play_video(kind: Kind) {
     let folder = Folder::new(&format!("video-{kind:?}"));
     let mut s = Scene::new(&folder.file(WHITE), true, Backdrop::Mica);
@@ -629,7 +776,7 @@ fn play_video(kind: Kind) {
     s.wait(|a| a.files.len() == PICTURES + 1);
     s.settle();
     s.draw("video poster");
-    let player = match crate::video::Player::new(Default::default(), &clip, device) {
+    let player = match crate::video::Player::new(Default::default(), &clip, device.clone(), true) {
         Ok(p) => p,
         // Some editions of Windows, and servers, come without media functions.
         Err(e) => return eprintln!("no video here: {e}"),
@@ -653,10 +800,99 @@ fn play_video(kind: Kind) {
         s.settle();
         s.draw(&format!("video {kind:?} at {t}"))
     };
+    // The icon of the sound goes with how loud it is.
+    for (n, volume) in [0.2, 0.5, 0.9].into_iter().enumerate() {
+        (s.app.volume, s.app.muted) = (volume, false);
+        s.draw(&format!("video volume {n}"));
+    }
+    s.app.set_silent();
     let (a, b) = (frame(&mut s, 0.5), frame(&mut s, 2.0));
     assert!(a.data != b.data, "seeking shows another frame");
     let rect = s.app.view.image_rect(&s.app.stage().unwrap());
     assert_eq!(at(&b, (rect.x + 40.0, rect.y + 40.0))[3], 255);
+
+    // The controls go when the pointer rests, even on them, or leaves the video.
+    for bars in [Bars::Islands, Bars::Floating] {
+        s.app.act(Action::Bars(bars));
+        s.settle();
+        let away = |s: &mut Scene| s.app.on_timer(Timer::Controls);
+        let rect = s.app.view.image_rect(&s.app.stage().unwrap());
+        let (x, y) = rect.center();
+        s.app.on_mouse_move(x, y);
+        assert!(s.app.video_controls());
+        s.app.notify("C:\\clip.mp4");
+        s.draw(&format!("controls {bars:?}"));
+        s.app.toast = None;
+        away(&mut s);
+        assert!(!s.app.video_controls() && !s.app.tray_visible());
+        s.hover(Id::Mute);
+        assert!(s.app.video_controls());
+        away(&mut s);
+        assert!(!s.app.video_controls());
+        // The first click only brings them back.
+        let (mx, my) = s.app.layout.rect(Id::Mute).unwrap().center();
+        let muted = s.app.muted;
+        s.app.on_mouse_down(mx, my);
+        s.app.on_mouse_up(mx, my);
+        assert!(s.app.muted == muted && s.app.video_controls());
+        s.app.effects.clear();
+        s.app.on_mouse_move(rect.x - 60.0, y);
+        let soon =
+            |e: &Effect| matches!(e, Effect::SetTimer(Timer::Controls, d) if d.as_millis() < 500);
+        assert!(s.app.effects.iter().any(soon));
+        away(&mut s);
+        s.app.on_mouse_move(rect.x - 61.0, y);
+        assert!(!s.app.video_controls());
+    }
+    s.app.on_mouse_move(rect.x + 90.0, rect.y + 90.0);
+    s.app.act(Action::TrayToggle);
+    s.settle();
+    assert!(s.app.layout.rect(Id::VideoBar).is_none() && s.app.tray_visible());
+    s.draw("controls away");
+    s.app.act(Action::TrayToggle);
+    s.app.act(Action::Bars(Bars::Islands));
+
+    // Back from its neighbour, it is there with the very next frame.
+    let shown = |a: &App| a.picture().is_some() && a.blend() == 1.0;
+    s.app.act(Action::Go(1));
+    assert!(s.app.video.is_none());
+    s.app.act(Action::Go(-1));
+    assert!(s.app.video.as_ref().is_some_and(|v| v.is_playing()));
+    let begun = Instant::now();
+    while !shown(&s.app) {
+        assert!(begun.elapsed() < Duration::from_secs(5), "does not come back");
+        s.app.step();
+    }
+    eprintln!("back after {:?}", begun.elapsed());
+
+    // The same for one that is only prepared while something else is shown.
+    s.app.act(Action::Go(1));
+    s.app.forget_prepared();
+    s.app.effects.clear();
+    s.app.on_timer(Timer::Prepare);
+    assert!(s.app.effects.iter().any(|e| matches!(e, Effect::Prepare(p) if *p == clip)));
+    let made = crate::video::Player::new(Default::default(), &clip, device.clone(), false);
+    s.app.on_prepared(clip.clone(), made);
+    // Time to look at the picture beside it.
+    std::thread::sleep(Duration::from_millis(500));
+    s.app.act(Action::Go(-1));
+    s.app.step();
+    assert!(shown(&s.app), "there was a gap");
+    assert!(s.app.video.as_ref().unwrap().time() < 0.2);
+
+    // Losing the player it waits for, it asks for another.
+    s.app.act(Action::Go(1));
+    s.app.forget_prepared();
+    s.app.on_timer(Timer::Prepare);
+    s.app.act(Action::Go(-1));
+    s.app.effects.clear();
+    s.app.on_timer(Timer::Play);
+    assert!(!s.app.effects.iter().any(|e| matches!(e, Effect::Play(_))));
+    s.app.forget_prepared();
+    s.app.on_timer(Timer::Play);
+    assert!(s.app.effects.iter().any(|e| matches!(e, Effect::Play(p) if *p == clip)));
+    let made = crate::video::Player::new(Default::default(), &clip, device, true);
+    s.app.on_player(clip.clone(), made);
 
     // Letting go of the file, so that it can be deleted.
     s.app.effects.clear();

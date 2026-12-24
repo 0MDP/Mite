@@ -31,11 +31,30 @@ pub struct Look {
 #[derive(Clone, Copy, Debug)]
 pub struct Mark {
     pub date: [u16; 2],
-    /// Where it begins in the gallery.
+    /// Where its first picture is in the gallery.
     y: f32,
     /// Where it is on the timeline, 0 to 1.
     pub t: f32,
 }
+
+/// A line of the scale beside the gallery.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tick {
+    pub y: f32,
+    pub kind: TickKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TickKind {
+    Plain,
+    Month,
+    /// Has the year written beside it, if there is room.
+    Year(Option<u16>),
+}
+
+/// About how far apart the lines of the scale are, and at least the years.
+const TICK_STEP: f32 = 7.0;
+const YEAR_STEP: f32 = 19.0;
 
 pub struct Gallery {
     pub place: Place,
@@ -219,6 +238,34 @@ impl Gallery {
             let whole = t + 0.45 * (self.height - last.y) / self.height + 0.55 / n;
             self.marks.iter_mut().for_each(|m| m.t /= whole);
         }
+    }
+
+    /// The scale of a timeline of the height `h`, from top to bottom: lines at
+    /// even distances, like on the ring of a lens. Months and years are marked
+    /// on the line that is closest to where they begin.
+    pub fn ticks(&self, h: f32) -> Vec<Tick> {
+        let n = (h / TICK_STEP).max(1.0) as usize;
+        let step = h / n as f32;
+        let plain = |i| Tick { y: step * i as f32, kind: TickKind::Plain };
+        let mut out: Vec<Tick> = (0..=n).map(plain).collect();
+        let (mut label, mut year) = (f32::MIN, 0);
+        for m in &self.marks {
+            let tick = &mut out[((m.t * n as f32).round() as usize).min(n)];
+            if m.date[0] != year {
+                year = m.date[0];
+                let room = tick.y - label >= YEAR_STEP;
+                if room {
+                    label = tick.y;
+                }
+                // The first of several years on the same line keeps its name.
+                if room || !matches!(tick.kind, TickKind::Year(_)) {
+                    tick.kind = TickKind::Year(room.then_some(year));
+                }
+            } else if tick.kind == TickKind::Plain {
+                tick.kind = TickKind::Month;
+            }
+        }
+        out
     }
 
     /// Where the gallery is now on the timeline, 0 to 1.
@@ -517,6 +564,22 @@ mod tests {
             let top = g.visible(g.target).start;
             g.arrange(Rect { w: 700.0, h: 500.0, ..AREA }, look, None);
             assert!(g.visible(g.target).contains(&top));
+        }
+    }
+
+    #[test]
+    fn scale_is_even() {
+        const H: f32 = 600.0;
+        // One huge month, and far more months than there is room for.
+        for months in [vec![3000, 900], vec![2; 400], vec![5, 1], vec![1; 14]] {
+            let ticks = gallery(0, &months, RIVER).ticks(H);
+            let gaps = ticks.windows(2).map(|t| t[1].y - t[0].y);
+            assert!(gaps.into_iter().all(|d| (d - TICK_STEP).abs() < 0.2), "{months:?}");
+            assert!((ticks.last().unwrap().y - H).abs() < 0.01);
+            assert_eq!(ticks[0], Tick { y: 0.0, kind: TickKind::Year(Some(2020)) });
+            let named = ticks.iter().filter(|t| matches!(t.kind, TickKind::Year(Some(_))));
+            let named: Vec<f32> = named.map(|t| t.y).collect();
+            assert!(named.windows(2).all(|y| y[1] - y[0] >= YEAR_STEP), "{named:?}");
         }
     }
 

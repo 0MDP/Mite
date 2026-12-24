@@ -24,7 +24,7 @@ use crate::gfx::{Font, Gfx, Icon, Symbol, Texture};
 use crate::i18n::Strings;
 use crate::loader::{Done, Job, Loader, MOVING_THREADS, THUMBS};
 use crate::paint::Theme;
-use crate::settings::{Backdrop, Settings};
+use crate::settings::{Backdrop, Bars, Settings};
 use crate::ui::{self, Id, Layout, Rect};
 use crate::video::Player;
 use crate::view::{self, Stage, View};
@@ -43,6 +43,10 @@ const BLINK: Duration = Duration::from_millis(530);
 const GALLERY_ZOOM: f32 = 1.15;
 /// A video starts after a moment, so that leafing past it stays quick.
 const PLAY_DELAY: Duration = Duration::from_millis(60);
+/// Its neighbours are opened when one stays at a file for longer than this.
+const PREPARE_DELAY: Duration = Duration::from_millis(120);
+/// A video takes this long to replace its thumbnail, which shows another moment.
+const BLEND: Duration = Duration::from_millis(160);
 /// Loading a gallery is only worth mentioning after this time.
 const SLOW: Duration = Duration::from_millis(300);
 /// How often Windows is told that somebody is watching.
@@ -51,7 +55,9 @@ const SLIDE_TIME: Duration = Duration::from_secs(4);
 const TOAST_TIME: Duration = Duration::from_millis(1800);
 const TIP_DELAY: Duration = Duration::from_millis(550);
 /// How long the full-screen controls stay after the pointer stops.
-const CONTROLS_TIME: Duration = Duration::from_millis(1800);
+const CONTROLS_TIME: Duration = Duration::from_millis(2500);
+/// The same once the pointer has left the video.
+const LEAVE_TIME: Duration = Duration::from_millis(350);
 /// A second click this soon after a picture was opened from the gallery was
 /// meant for the gallery.
 const DOUBLE_CLICK: Duration = Duration::from_millis(600);
@@ -68,10 +74,12 @@ pub enum Timer {
     /// The next frame of a GIF in the gallery.
     Moving,
     Caret,
+    /// Get the videos next to the current file ready.
+    Prepare,
 }
 
 impl Timer {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Animation,
         Self::Slide,
         Self::Tip,
@@ -81,6 +89,7 @@ impl Timer {
         Self::Slow,
         Self::Moving,
         Self::Caret,
+        Self::Prepare,
     ];
 }
 
@@ -114,6 +123,8 @@ pub enum Effect {
     OpenLink(&'static str),
     /// Open a video and give it to `on_player`.
     Play(PathBuf),
+    /// Open a video without playing it and give it to `on_prepared`.
+    Prepare(PathBuf),
     KeepAwake,
 }
 
@@ -161,6 +172,13 @@ pub enum Action {
     Wheel,
     /// Shadows and light behind the pictures, or none.
     Shades,
+    /// Round corners of the picture, or none.
+    Rounded,
+    Bars(Bars),
+    /// Puts the floating bar away, or brings it back.
+    TrayToggle,
+    /// In the menu of the zoom: the row with the slider.
+    ZoomSlider,
     /// Opens the page of those who drew the icons.
     Credit,
     SortBy(Sort),
@@ -173,6 +191,8 @@ pub enum Action {
     Kind {
         videos: bool,
     },
+    /// What the menu of a thumbnail offers, with the file it belongs to.
+    On(Deed),
     PlayPause,
     /// By so many seconds.
     Skip(f32),
@@ -249,6 +269,16 @@ pub enum TextScan {
     Running,
     Done(Vec<ocr::Line>),
     Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Deed {
+    Open,
+    Reveal,
+    Copy,
+    CopyPath,
+    Properties,
+    Delete,
 }
 
 pub struct MenuItem {
@@ -417,6 +447,14 @@ pub struct App {
     pub video: Option<Player>,
     /// It is known which device videos can be drawn with.
     can_play: bool,
+    /// Videos next to the current file, waiting at their first frame, and those
+    /// that are being opened.
+    prepared: Vec<Player>,
+    preparing: HashSet<PathBuf>,
+    /// When the current video took the place of its thumbnail.
+    begun: Option<Instant>,
+    /// The thumbnail was shown in the meantime.
+    waited: bool,
     pub volume: f32,
     pub muted: bool,
     awake: Option<Instant>,
@@ -424,6 +462,12 @@ pub struct App {
     pub wheel_leafs: bool,
     /// Shadows and light behind the pictures.
     pub shades: bool,
+    /// Round corners of the picture.
+    pub rounded: bool,
+    pub bars: Bars,
+    /// Until it is brought back, or the program ends.
+    pub tray_hidden: bool,
+    pub settings_scroll: f32,
     filters: Filters,
     /// How strongly pictures in the gallery are lit by the pointer.
     lit: HashMap<usize, f32>,
@@ -453,6 +497,10 @@ pub struct App {
     pub maximized: bool,
     minimized: bool,
     pub controls: bool,
+    /// The pointer has left the video, and its controls are about to go.
+    leaving: bool,
+    /// The file the menu of a thumbnail belongs to.
+    target: Option<PathBuf>,
     pub slideshow: bool,
     last_frame: Option<Instant>,
     pub dirty: bool,
@@ -500,11 +548,19 @@ impl App {
             turns: HashMap::new(),
             video: None,
             can_play: false,
+            prepared: Vec::new(),
+            preparing: HashSet::new(),
+            begun: None,
+            waited: false,
             volume: settings.volume,
             muted: settings.muted,
             awake: None,
             wheel_leafs: settings.wheel_leafs,
             shades: settings.glow,
+            rounded: settings.rounded,
+            bars: settings.bars,
+            tray_hidden: false,
+            settings_scroll: 0.0,
             filters: settings.filters,
             lit: HashMap::new(),
             wheel_rest: 0.0,
@@ -529,6 +585,8 @@ impl App {
             maximized: false,
             minimized: false,
             controls: false,
+            leaving: false,
+            target: None,
             slideshow: false,
             last_frame: None,
             dirty: true,
@@ -549,6 +607,8 @@ impl App {
             muted: self.muted,
             wheel_leafs: self.wheel_leafs,
             glow: self.shades,
+            rounded: self.rounded,
+            bars: self.bars,
             filters: self.filters.clone(),
             recent: self.recent.clone(),
         }
@@ -577,7 +637,10 @@ impl App {
             filmstrip: self.filmstrip && self.files.len() > 1,
             panel: self.panel.is_some(),
             settings: self.panel == Some(Panel::Settings),
+            settings_scroll: self.settings_scroll,
             fullscreen: self.fullscreen,
+            floating: self.bars == Bars::Floating,
+            tray_hidden: self.tray_hidden,
             gallery: self.browsing,
             timeline: self.gallery.list.marks.len() > 1,
             video: self.is_video(),
@@ -592,9 +655,9 @@ impl App {
             searching: self.search.active || !self.search.text().is_empty(),
             search_text: !self.search.text().is_empty(),
             edit_w: label(self.s.edit, 48.0),
-            open_with_w: label(self.s.open_with, 46.0),
             open_file_w: label(self.s.open_file, 56.0),
         });
+        self.settings_scroll = self.settings_scroll.min(self.layout.settings_room);
         self.dirty = true;
         if self.browsing {
             return self.arrange_gallery(None);
@@ -716,6 +779,7 @@ impl App {
         self.queue(Job::Folder(path.clone()), false);
         self.show(path);
         self.relayout();
+        self.show_tray();
     }
 
     // ---- Gallery ----
@@ -733,6 +797,7 @@ impl App {
         self.menu = None;
         self.drag = None;
         self.browsing = true;
+        self.forget_prepared();
         self.effects.push(Effect::StopTimer(Timer::Animation));
         if let Some(v) = &mut self.video {
             v.play(false);
@@ -807,11 +872,13 @@ impl App {
         self.effects.push(Effect::Title(name));
         self.leave_gallery();
         self.relayout();
+        self.show_tray();
         self.start_animation();
         match &mut self.video {
             Some(v) => v.play(true),
             None => self.start_video(),
         }
+        self.effects.push(Effect::SetTimer(Timer::Prepare, PREPARE_DELAY));
         self.load();
         self.refresh();
     }
@@ -829,6 +896,7 @@ impl App {
         self.leave_gallery();
         self.show(path);
         self.relayout();
+        self.show_tray();
         self.load_thumbs();
     }
 
@@ -1265,18 +1333,111 @@ impl App {
 
     /// Plays the current file from the start, if it is a video.
     fn start_video(&mut self) {
-        self.video = None;
+        (self.begun, self.waited) = (None, true);
+        if let Some(mut old) = self.video.take()
+            && self.current.as_ref() != Some(&old.path)
+            && !self.errors.contains_key(&old.path)
+        {
+            // One may come back to it.
+            old.rest();
+            self.pictures.remove(&old.path);
+            self.prepared.push(old);
+        }
         let failed = self.current.as_ref().is_some_and(|p| self.errors.contains_key(p));
-        self.effects.push(if self.is_video() && self.can_play && !failed && !self.browsing {
-            Effect::SetTimer(Timer::Play, PLAY_DELAY)
+        let play = self.is_video() && self.can_play && !failed && !self.browsing;
+        let ready = self.prepared.iter().position(|p| self.current.as_ref() == Some(&p.path));
+        if let Some(i) = ready.filter(|_| play) {
+            let mut player = self.prepared.swap_remove(i);
+            player.set_volume(self.volume, self.muted);
+            player.play(true);
+            self.waited = false;
+            self.effects.push(Effect::StopTimer(Timer::Play));
+            self.on_player(player.path.clone(), Ok(player));
+        } else if play {
+            self.effects.push(Effect::SetTimer(Timer::Play, PLAY_DELAY));
         } else {
-            Effect::StopTimer(Timer::Play)
-        });
+            self.effects.push(Effect::StopTimer(Timer::Play));
+        }
+        self.effects.push(Effect::SetTimer(Timer::Prepare, PREPARE_DELAY));
+    }
+
+    /// Opens the videos before and after the current file, so that they begin
+    /// at once, and closes those that are farther away.
+    fn prepare_videos(&mut self) {
+        if !self.can_play || self.browsing || self.minimized {
+            return self.forget_prepared();
+        }
+        let Some(i) = self.index() else { return };
+        let near = [Some(i + 1), i.checked_sub(1)].into_iter().flatten();
+        let near: Vec<PathBuf> = near
+            .filter_map(|i| self.files.get(i))
+            .filter(|e| folder::is_video(&e.path) && !e.is_in_cloud())
+            .map(|e| e.path.clone())
+            .collect();
+        let all = std::mem::take(&mut self.prepared);
+        let (keep, far): (Vec<_>, Vec<_>) = all.into_iter().partition(|p| near.contains(&p.path));
+        self.prepared = keep;
+        far.into_iter().for_each(Player::retire);
+        for path in near {
+            let ready = self.prepared.iter().any(|p| p.path == path);
+            if !ready && !self.errors.contains_key(&path) && self.preparing.insert(path.clone()) {
+                self.effects.push(Effect::Prepare(path));
+            }
+        }
+    }
+
+    /// Lets go of the files, so that other programs can move or delete them.
+    pub fn forget_prepared(&mut self) {
+        self.prepared.drain(..).for_each(Player::retire);
+        if self.current.as_ref().is_some_and(|p| self.preparing.contains(p)) {
+            // The one on screen was waiting for its player: it gets another.
+            self.effects.push(Effect::SetTimer(Timer::Play, PLAY_DELAY));
+        }
+        self.preparing.clear();
+        self.effects.push(Effect::StopTimer(Timer::Prepare));
+    }
+
+    pub fn on_prepared(&mut self, path: PathBuf, player: windows::core::Result<Player>) {
+        if !self.preparing.remove(&path) {
+            // Nobody waits for it any more.
+            return player.map_or((), Player::retire);
+        }
+        if self.current.as_ref() == Some(&path) {
+            // One has been faster.
+            if self.video.is_none() && self.can_play && !self.browsing {
+                let player = player.map(|mut p| {
+                    p.set_volume(self.volume, self.muted);
+                    p.play(true);
+                    p
+                });
+                self.effects.push(Effect::StopTimer(Timer::Play));
+                self.on_player(path, player);
+            } else if let Ok(p) = player {
+                p.retire();
+            }
+            return;
+        }
+        // What is wrong with it will be told when it is opened again.
+        let Ok(p) = player else { return };
+        let here = self.index().unwrap_or(usize::MAX - 1);
+        let near = |i: usize| i.abs_diff(here) == 1;
+        if !self.browsing && self.files.iter().position(|e| e.path == path).is_some_and(near) {
+            self.prepared.push(p);
+        } else {
+            p.retire();
+        }
+    }
+
+    /// How much of the video is to be seen in place of its thumbnail, 0 to 1.
+    pub fn blend(&self) -> f32 {
+        self.begun.map_or(1.0, |t| (t.elapsed().as_secs_f32() / BLEND.as_secs_f32()).min(1.0))
     }
 
     /// The device for drawing has been settled, with or without graphics card.
     pub fn allow_video(&mut self) {
         self.can_play = true;
+        // These may belong to another device.
+        self.forget_prepared();
         self.start_video();
     }
 
@@ -1320,7 +1481,7 @@ impl App {
             return false;
         }
         let playing = v.is_playing();
-        let moving = playing || v.is_seeking();
+        let moving = playing || v.is_seeking() || self.begun.is_some_and(|t| t.elapsed() < BLEND);
         if let Ok(Some((texture, size))) = made {
             let first = !self.pictures.contains_key(&path);
             let meta = std::fs::metadata(&path).ok();
@@ -1340,6 +1501,8 @@ impl App {
             if first && let Some(stage) = self.stage() {
                 self.view.reset(&stage);
             }
+            // Without a wait there was no thumbnail either.
+            self.begun = self.waited.then(Instant::now);
             // Now there is something to control.
             self.relayout();
         }
@@ -1350,12 +1513,62 @@ impl App {
         moving && !self.browsing
     }
 
-    /// Whether the controls of the video are to be seen.
+    /// Whether the controls of the video are to be seen. They go when the pointer
+    /// rests, wherever that is, or leaves the video.
     pub fn video_controls(&self) -> bool {
-        let over =
-            matches!(self.hover, Some(Id::VideoBar | Id::Play | Id::Seek | Id::Mute | Id::Volume));
-        let held = matches!(self.drag, Some(Drag::Seek { .. } | Drag::Volume));
-        self.video.as_ref().is_some_and(|v| self.controls || over || held || !v.is_playing())
+        let held = matches!(self.drag, Some(Drag::Seek { .. } | Drag::Volume | Drag::Slider));
+        let menu = self.menu.is_some() && self.layout.tray.is_some();
+        self.video.is_some() && (self.controls || held || menu)
+    }
+
+    /// Whether the bar that floats on the picture is to be seen. It goes like the
+    /// controls of a video, but on a photo it stays as long as it is pointed at.
+    pub fn tray_visible(&self) -> bool {
+        let used = match self.video {
+            Some(_) => self.video_controls(),
+            None => self.controls || self.menu.is_some() || self.over_controls(),
+        };
+        self.layout.tray.is_some() && (used || self.error().is_some())
+    }
+
+    /// The bars that float on the picture.
+    fn bars_at(&self, x: f32, y: f32) -> bool {
+        let bars = [self.layout.tray, self.layout.rect(Id::VideoBar)];
+        bars.iter().flatten().any(|bar| bar.contains(x, y))
+    }
+
+    /// Whether the pointer brings the controls of the video there.
+    fn on_video(&self, x: f32, y: f32) -> bool {
+        let area = self.layout.canvas;
+        let shown = match (self.picture(), self.stage()) {
+            (Some(_), Some(stage)) if !self.fullscreen => self.view.image_rect(&stage).meet(area),
+            _ => area,
+        };
+        shown.contains(x, y) || self.bars_at(x, y)
+    }
+
+    fn leave_controls(&mut self) {
+        if self.controls && !self.leaving {
+            self.leaving = true;
+            self.effects.push(Effect::SetTimer(Timer::Controls, LEAVE_TIME));
+        }
+    }
+
+    /// The pointer is on something that floats on the picture and stays there.
+    fn over_controls(&self) -> bool {
+        let Some(r) = self.hover.filter(|id| *id != Id::Canvas).and_then(|id| self.layout.rect(id))
+        else {
+            return false;
+        };
+        let (x, y) = r.center();
+        self.bars_at(x, y)
+    }
+
+    /// Shows the floating bar for a moment, so that one knows it is there.
+    fn show_tray(&mut self) {
+        if self.layout.tray.is_some() {
+            self.show_controls();
+        }
     }
 
     fn set_volume(&mut self, volume: f32, muted: bool) {
@@ -1367,7 +1580,7 @@ impl App {
     }
 
     fn show_controls(&mut self) {
-        self.controls = true;
+        (self.controls, self.leaving) = (true, false);
         self.effects.push(Effect::SetTimer(Timer::Controls, CONTROLS_TIME));
         self.dirty = true;
     }
@@ -1813,6 +2026,7 @@ impl App {
         }
         self.relayout();
         self.load();
+        self.effects.push(Effect::SetTimer(Timer::Prepare, PREPARE_DELAY));
     }
 
     /// The window was activated: other programs may have changed the folder.
@@ -1825,6 +2039,7 @@ impl App {
             },
             None => return,
         };
+        self.effects.push(Effect::SetTimer(Timer::Prepare, PREPARE_DELAY));
         self.queue(job, false);
     }
 
@@ -1851,6 +2066,7 @@ impl App {
         }
         self.gfx = Some(g);
         // Its frames belong to the renderer that is gone.
+        self.forget_prepared();
         self.start_video();
         self.load();
         self.dirty = true;
@@ -1903,13 +2119,21 @@ impl App {
             }
             Timer::Slide => {}
             Timer::Tip => self.tip = self.hover,
-            Timer::Controls => self.controls = false,
+            Timer::Controls => {
+                (self.controls, self.leaving) = (false, false);
+                if self.video.is_some() && self.over_controls() {
+                    self.tip = None;
+                }
+            }
             Timer::Toast => self.toast = None,
             Timer::Play => {
-                if let Some(path) = self.current.clone().filter(|_| !self.browsing) {
+                // If it is on its way already, it plays when it arrives.
+                let wanted = |p: &PathBuf| !self.browsing && !self.preparing.contains(p);
+                if let Some(path) = self.current.clone().filter(wanted) {
                     self.effects.push(Effect::Play(path));
                 }
             }
+            Timer::Prepare => self.prepare_videos(),
             Timer::Slow => self.slow = true,
             Timer::Moving => self.move_on(),
             Timer::Caret if self.typing() => {
@@ -2023,8 +2247,13 @@ impl App {
     pub fn on_mouse_move(&mut self, x: f32, y: f32) {
         let moved = self.mouse != Some((x, y));
         self.mouse = Some((x, y));
-        if (self.fullscreen || self.video.is_some()) && moved {
-            self.show_controls();
+        let floating = self.video.is_some() || self.layout.tray.is_some();
+        if (self.fullscreen || floating) && moved {
+            if self.video.is_some() && self.drag.is_none() && !self.on_video(x, y) {
+                self.leave_controls();
+            } else {
+                self.show_controls();
+            }
         }
         match &mut self.drag {
             Some(Drag::Picture { from }) => {
@@ -2070,6 +2299,9 @@ impl App {
     pub fn on_mouse_leave(&mut self) {
         self.mouse = None;
         self.set_hover(None);
+        if self.video.is_some() {
+            self.leave_controls();
+        }
     }
 
     pub fn on_mouse_down(&mut self, x: f32, y: f32) {
@@ -2078,6 +2310,14 @@ impl App {
         let in_menu = self.menu.as_ref().is_some_and(|m| m.rect.contains(x, y));
         if self.path.active && !in_menu && self.hit(x, y) == Some(Id::Path) {
             return self.click_path(x);
+        }
+        if let Some(menu) = &self.menu
+            && menu.at(x, y).is_some_and(|i| is_slider(&menu.items[i]))
+        {
+            // The menu stays, to see what one does.
+            self.drag = Some(Drag::Slider);
+            self.effects.push(Effect::Capture(true));
+            return self.slide_to(x);
         }
         if let Some(menu) = self.menu.take() {
             if let Some(i) = menu.at(x, y) {
@@ -2089,6 +2329,13 @@ impl App {
             }
         }
         let hit = self.hit(x, y);
+        if self.video.is_some() && self.bars_at(x, y) && !self.video_controls() {
+            // Nobody means a button that cannot be seen, except to go on playing.
+            self.show_controls();
+            if hit != Some(Id::Play) {
+                return;
+            }
+        }
         if !matches!(hit, Some(Id::Search | Id::SearchClear | Id::Path)) {
             self.stop_typing();
         }
@@ -2231,6 +2478,10 @@ impl App {
         }
         self.menu = None;
         self.dirty = true;
+        if self.layout.settings.is_some_and(|area| area.contains(x, y)) {
+            self.settings_scroll = (self.settings_scroll - ticks * 60.0).max(0.0);
+            return self.relayout();
+        }
         match self.layout.hit(x, y) {
             Some(Id::Film | Id::FilmBar | Id::FilmPrev | Id::FilmNext) => {
                 self.scroll_film(self.film_target - ticks * 160.0);
@@ -2264,8 +2515,14 @@ impl App {
         }
     }
 
+    /// Where the zoom can be set by hand: on a bar, or in the menu of the zoom.
+    pub fn slider(&self) -> Option<Rect> {
+        let row = |m: &Menu| Some(m.row(m.items.iter().position(is_slider)?));
+        self.layout.rect(Id::Slider).or_else(|| row(self.menu.as_ref()?))
+    }
+
     fn slide_to(&mut self, x: f32) {
-        let (Some(r), Some(stage)) = (self.layout.rect(Id::Slider), self.stage()) else { return };
+        let (Some(r), Some(stage)) = (self.slider(), self.stage()) else { return };
         let t = (x - r.x - 10.0) / (r.w - 20.0);
         let scale = view::scale_from_slider(stage.scale_range(), t);
         self.view.zoom_at(&stage, scale, stage.viewport.center());
@@ -2388,6 +2645,9 @@ impl App {
             Id::SearchClear => Action::ClearSearch,
             Id::Wheel => Action::Wheel,
             Id::Shades => Action::Shades,
+            Id::Rounded => Action::Rounded,
+            Id::Bars(b) => Action::Bars(b),
+            Id::TrayToggle => Action::TrayToggle,
             Id::Credit => Action::Credit,
             Id::Formats => Action::FormatMenu,
             Id::Sort => Action::SortMenu,
@@ -2420,7 +2680,13 @@ impl App {
             Id::Slider | Id::Canvas | Id::Film | Id::FilmBar | Id::GalleryBar | Id::Panel => {
                 return None;
             }
-            Id::Timeline | Id::VideoBar | Id::Seek | Id::Volume | Id::Search | Id::Path => {
+            Id::Timeline
+            | Id::Tray
+            | Id::VideoBar
+            | Id::Seek
+            | Id::Volume
+            | Id::Search
+            | Id::Path => {
                 return None;
             }
         })
@@ -2440,10 +2706,20 @@ impl App {
             Action::Settings => {
                 self.panel = (self.panel != Some(Panel::Settings)).then_some(Panel::Settings);
                 self.text = TextScan::None;
+                self.settings_scroll = 0.0;
                 return self.relayout();
             }
             Action::Wheel => return self.wheel_leafs = !self.wheel_leafs,
             Action::Shades => return self.shades = !self.shades,
+            Action::Rounded => return self.rounded = !self.rounded,
+            Action::Bars(bars) => {
+                self.tray_hidden = false;
+                self.bars = bars;
+                self.relayout();
+                self.load();
+                return self.show_tray();
+            }
+            Action::On(deed) => return self.act_on(deed),
             Action::Credit => return self.effects.push(Effect::OpenLink(ICONS_BY)),
             Action::ClosePanel => {
                 self.panel = None;
@@ -2494,11 +2770,7 @@ impl App {
             Action::Reveal => self.effects.push(Effect::Reveal(path)),
             Action::Wallpaper => self.effects.push(Effect::Wallpaper(path)),
             Action::Properties => self.effects.push(Effect::Properties(path)),
-            Action::Delete => {
-                // Lets go of the file.
-                self.video = None;
-                self.effects.push(Effect::Recycle(path));
-            }
+            Action::Delete => self.delete(path),
             Action::ChooseApp => self.effects.push(Effect::OpenWithDialog(path)),
             Action::OpenWithMenu => self.effects.push(Effect::ListHandlers(path)),
             Action::OpenWith(i) => {
@@ -2506,10 +2778,7 @@ impl App {
                     self.effects.push(Effect::OpenWith(p.open.clone(), path));
                 }
             }
-            Action::CopyPath => {
-                let text = format!("\"{}\"", path.display());
-                self.effects.push(Effect::CopyText(text, self.s.path_copied));
-            }
+            Action::CopyPath => self.copy_path(&path),
             Action::Copy => {
                 let turns = self.turns.get(&path).copied().unwrap_or(0);
                 self.queue(Job::Copy(path, turns), true);
@@ -2598,6 +2867,14 @@ impl App {
                 }
             }
             Action::ZoomMenu => self.zoom_menu(),
+            Action::ZoomSlider => {}
+            Action::TrayToggle => {
+                if self.layout.tray.is_some() {
+                    self.tray_hidden = !self.tray_hidden;
+                    self.relayout();
+                    self.show_tray();
+                }
+            }
             Action::OpenFile
             | Action::Minimize
             | Action::Maximize
@@ -2609,7 +2886,10 @@ impl App {
             | Action::Backdrop(_)
             | Action::Wheel
             | Action::Shades
+            | Action::Rounded
+            | Action::Bars(_)
             | Action::Credit
+            | Action::On(_)
             | Action::ClosePanel
             | Action::Escape => unreachable!("handled above"),
         }
@@ -2633,7 +2913,14 @@ impl App {
     pub fn on_deleted(&mut self, path: &Path) {
         self.gallery.remove(path);
         self.count();
-        let Some(i) = self.files.iter().position(|e| e.path == path) else { return };
+        self.notify(self.s.recycled);
+        let Some(i) = self.files.iter().position(|e| e.path == path) else {
+            if self.browsing {
+                self.arrange_gallery(None);
+                self.load();
+            }
+            return;
+        };
         let place = self.its_gallery();
         self.files.remove(i);
         self.pictures.remove(path);
@@ -2648,15 +2935,107 @@ impl App {
                 None => self.open_gallery(place),
             }
         }
+        if self.browsing
+            && let Some(c) = self.crumbs.last()
+        {
+            self.effects.push(Effect::Title(c.label.clone()));
+        }
         self.relayout();
         self.load();
-        self.notify(self.s.recycled);
+    }
+
+    /// The right button of the mouse: a menu for the thumbnail there, in the
+    /// gallery or the filmstrip.
+    pub fn on_right_click(&mut self, x: f32, y: f32) {
+        self.menu = None;
+        self.tip = None;
+        self.dirty = true;
+        let (owner, file) = match self.hit(x, y) {
+            Some(Id::Film) => (Id::Film, self.film_index_at(x, y).map(|i| &self.files[i])),
+            Some(Id::Canvas) if self.browsing => {
+                let at = self.gallery.picture_at(x, y);
+                (Id::Canvas, at.map(|i| &self.gallery.files()[i]))
+            }
+            _ => return,
+        };
+        let Some(path) = file.map(|e| e.path.clone()) else { return };
+        self.target = Some(path);
+        self.stop_typing();
+        let s = self.s;
+        let item = |icon: Icon, label: &str, deed, line_above| MenuItem {
+            icon: Some(icon),
+            label: label.to_owned(),
+            keys: String::new(),
+            action: Action::On(deed),
+            line_above,
+            checked: None,
+        };
+        let items = vec![
+            item('\u{E8E5}'.into(), s.open, Deed::Open, false),
+            item('\u{E838}'.into(), s.reveal, Deed::Reveal, false),
+            item('\u{E8C8}'.into(), s.copy, Deed::Copy, true),
+            item('\u{E71B}'.into(), s.copy_path, Deed::CopyPath, false),
+            item('\u{E7C3}'.into(), s.properties, Deed::Properties, false),
+            item(Symbol::Delete.into(), s.delete, Deed::Delete, true),
+        ];
+        let Some((w, all)) = self.menu_size(&items) else { return };
+        let height = all.min(self.height() - 16.0);
+        // Beside the pointer, on the side where there is room.
+        let left = if x + w > self.width() - 8.0 { x - w } else { x };
+        let top = if y + height > self.height() - 8.0 { y - height } else { y };
+        let rect = Rect::new(left.max(8.0), top.max(8.0), w, height);
+        self.menu = Some(Menu { owner, rect, items, selected: None, height: all, scroll: 0.0 });
+    }
+
+    /// Something from that menu.
+    fn act_on(&mut self, deed: Deed) {
+        let Some(path) = self.target.take() else { return };
+        match deed {
+            Deed::Open if self.browsing => {
+                if let Some(i) = self.gallery.files().iter().position(|e| e.path == path) {
+                    self.open_from_gallery(i);
+                }
+            }
+            Deed::Open => self.show(path),
+            Deed::Reveal => self.effects.push(Effect::Reveal(path)),
+            Deed::Copy if folder::is_video(&path) => {
+                self.effects.push(Effect::CopyPicture(path, None));
+            }
+            Deed::Copy => {
+                let turns = self.turns.get(&path).copied().unwrap_or(0);
+                self.queue(Job::Copy(path, turns), true);
+            }
+            Deed::CopyPath => self.copy_path(&path),
+            Deed::Properties => self.effects.push(Effect::Properties(path)),
+            Deed::Delete => self.delete(path),
+        }
+    }
+
+    fn copy_path(&mut self, path: &Path) {
+        let text = format!("\"{}\"", path.display());
+        self.effects.push(Effect::CopyText(text, self.s.path_copied));
+    }
+
+    fn delete(&mut self, path: PathBuf) {
+        // Lets go of the file.
+        self.video = self.video.take().filter(|v| v.path != path);
+        self.prepared.retain(|p| p.path != path);
+        self.preparing.remove(&path);
+        self.effects.push(Effect::Recycle(path));
+    }
+
+    /// The thumbnail in the filmstrip whose menu is open.
+    pub fn film_target(&self) -> Option<usize> {
+        self.menu.as_ref().filter(|m| m.owner == Id::Film)?;
+        let target = self.target.as_ref()?;
+        self.files.iter().position(|e| e.path == *target)
     }
 
     // ---- Menus ----
 
-    fn open_menu(&mut self, owner: Id, items: Vec<MenuItem>) {
-        let (Some(anchor), Some(gfx)) = (self.layout.rect(owner), &self.gfx) else { return };
+    /// Width of a menu, and height of all its items together.
+    fn menu_size(&self, items: &[MenuItem]) -> Option<(f32, f32)> {
+        let gfx = self.gfx.as_ref()?;
         let width = items
             .iter()
             .map(|i| {
@@ -2671,13 +3050,20 @@ impl App {
             };
         let lines = items.iter().filter(|i| i.line_above).count() as f32;
         let all = items.len() as f32 * MENU_ROW + lines * MENU_LINE + 2.0 * MENU_PAD;
+        Some((width.clamp(120.0, self.width() - 16.0), all))
+    }
+
+    fn open_menu(&mut self, owner: Id, items: Vec<MenuItem>) {
+        let l = &self.layout;
+        let (Some(anchor), Some(plate)) = (l.rect(owner), l.plate(owner)) else { return };
+        let Some((width, all)) = self.menu_size(&items) else { return };
         let height = all.min(self.height() - 16.0);
         // As wide as the field it belongs to.
         let width = if owner == Id::Path { anchor.w } else { width };
         let w = width.clamp(120.0, self.width() - 16.0);
         // Under the button in the title bar, above it in the status bar.
         let below = anchor.y < self.height() / 2.0;
-        let y = if below { anchor.bottom() + 6.0 } else { anchor.y - 6.0 - height };
+        let y = if below { plate.bottom() + 6.0 } else { plate.y - 6.0 - height };
         let from_right = anchor.center().0 > self.width() / 2.0;
         let x = if from_right { anchor.right() - w } else { anchor.x };
         let x = x.clamp(8.0, (self.width() - w - 8.0).max(8.0));
@@ -2701,11 +3087,29 @@ impl App {
         let mut items =
             vec![item('\u{E8E5}'.into(), s.open_file, "Ctrl+O", Action::OpenFile, false)];
         if self.current.is_some() && !self.browsing {
+            // Whatever has no button at the moment.
+            let mut first = true;
+            for (id, icon, label, keys, action) in [
+                (Id::OpenWith, Symbol::OpenWith, s.open_with, "", Action::OpenWithMenu),
+                (Id::Rotate, Symbol::Rotate, s.rotate, "R", Action::Rotate(1)),
+                (Id::Print, Symbol::Print, s.print, "Ctrl+P", Action::Print),
+                (Id::Share, Symbol::Share, s.share, "", Action::Share),
+                (Id::Info, Symbol::Info, s.info, "I", Action::Info),
+                (Id::Ocr, Symbol::ScanText, s.ocr, "O", Action::Ocr),
+                (Id::Filmstrip, Symbol::Filmstrip, s.filmstrip, "T", Action::Filmstrip),
+                (Id::Slideshow, Symbol::Slideshow, s.slideshow, "F5", Action::Slideshow),
+            ] {
+                let useless = self.is_video() && matches!(id, Id::Print | Id::Ocr);
+                if self.layout.rect(id).is_none() && !useless {
+                    items.push(item(icon.into(), label, keys, action, first));
+                    first = false;
+                }
+            }
             items.extend([
                 item('\u{E8C8}'.into(), s.copy, "Ctrl+C", Action::Copy, true),
                 item('\u{E71B}'.into(), s.copy_path, "Ctrl+Shift+C", Action::CopyPath, false),
                 item('\u{E838}'.into(), s.reveal, "Ctrl+E", Action::Reveal, false),
-                item(Symbol::Info.into(), s.properties, "Alt+Enter", Action::Properties, false),
+                item('\u{E7C3}'.into(), s.properties, "Alt+Enter", Action::Properties, false),
             ]);
             if !self.is_video() {
                 items.push(item(
@@ -2736,6 +3140,10 @@ impl App {
             items.push(item(format!("{} %", (z * 100.0) as u32), keys, Action::ZoomTo(z)));
         }
         items[1].line_above = true;
+        if self.layout.rect(Id::Slider).is_none() {
+            items[0].line_above = true;
+            items.insert(0, item(String::new(), "", Action::ZoomSlider));
+        }
         self.open_menu(Id::ZoomLabel, items);
     }
 
@@ -2771,7 +3179,8 @@ impl App {
         let programs =
             handlers.into_iter().map(|h| Program { icon: h.icon.and_then(upload), open: h.open });
         self.programs = programs.collect();
-        self.open_menu(Id::OpenWith, items);
+        let button = self.layout.rect(Id::OpenWith).map_or(Id::More, |_| Id::OpenWith);
+        self.open_menu(button, items);
     }
 
     // The menus above the gallery.
@@ -2891,9 +3300,9 @@ impl App {
     pub fn tip_text(&self, id: Id) -> Option<String> {
         let s = self.s;
         let (name, keys) = match id {
-            // These carry a label unless the window is narrow.
+            // This one carries a label unless the window is narrow.
             Id::Edit if self.layout.compact => (s.edit, "E"),
-            Id::OpenWith if self.layout.compact => (s.open_with, ""),
+            Id::OpenWith => (s.open_with, ""),
             Id::Rotate => (s.rotate, "R"),
             Id::Delete => (s.delete, "Del"),
             Id::Print => (s.print, "Ctrl+P"),
@@ -2928,6 +3337,8 @@ impl App {
             Id::ZoomLabel => (s.zoom, ""),
             Id::ZoomIn => (s.zoom_in, "+"),
             Id::ZoomOut => (s.zoom_out, "−"),
+            Id::TrayToggle if self.tray_hidden => (s.show_bar, "H"),
+            Id::TrayToggle => (s.hide_bar, "H"),
             Id::Fullscreen if self.fullscreen => (s.exit_fullscreen, "Esc"),
             Id::Fullscreen => (s.fullscreen, "F11"),
             Id::Prev => (s.previous, "←"),
@@ -2957,6 +3368,10 @@ impl App {
         self.theme = Theme { dark, accent: shell::accent(dark), ..self.theme };
         self.dirty = true;
     }
+}
+
+fn is_slider(item: &MenuItem) -> bool {
+    item.action == Action::ZoomSlider
 }
 
 impl MenuItem {

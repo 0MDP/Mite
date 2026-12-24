@@ -38,6 +38,7 @@ AVIF, RAW and some videos may need an extension from the Microsoft Store.
 | `G`, `Ctrl+F` | gallery, search |
 | `Ctrl+L` | type or paste the path of a folder |
 | `T`, `I`, `O` | filmstrip, information, text in the picture |
+| `H` | hide or show the floating bar |
 | `Ctrl+,` | settings |
 
 ## Licence

@@ -11,6 +11,7 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{
     ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
@@ -29,7 +30,7 @@ use crate::gfx::{self, Composition, Fonts, Gfx, Kind};
 use crate::loader::WM_LOADED;
 use crate::settings::{Backdrop, Settings};
 use crate::ui::{self, Id};
-use crate::video::{Player, WM_VIDEO};
+use crate::video::{Player, WM_PREPARED, WM_VIDEO};
 use crate::{shell, trace};
 
 /// How long the window waits for its first picture before it appears without.
@@ -159,6 +160,26 @@ fn run(hwnd: HWND, effect: Effect) {
                     with(hwnd, |a| a.notify(a.s.copied));
                 }
             }
+            Effect::Prepare(p) => {
+                let g = |a: &mut App| {
+                    let g = a.gfx.as_ref().filter(|g| g.kind == Kind::Hardware);
+                    g.map(|g| g.device.clone())
+                };
+                let device = with(hwnd, g).flatten();
+                let window = hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    // SAFETY: the thread ends COM only together with itself.
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    let hwnd = HWND(window as _);
+                    let player = Player::new(hwnd, &p, device, false);
+                    let made = Box::into_raw(Box::new((p, player)));
+                    let l = LPARAM(made as isize);
+                    // SAFETY: taken back at once if the window is gone.
+                    if PostMessageW(Some(hwnd), WM_PREPARED, WPARAM(0), l).is_err() {
+                        drop(Box::from_raw(made));
+                    }
+                });
+            }
             Effect::Play(p) => {
                 let device = |a: &mut App| {
                     let g = a.gfx.as_ref().filter(|g| g.kind == Kind::Hardware);
@@ -166,7 +187,7 @@ fn run(hwnd: HWND, effect: Effect) {
                 };
                 let device = with(hwnd, device).flatten();
                 // Some videos can be decoded only without the graphics card.
-                let player = Player::new(hwnd, &p, device);
+                let player = Player::new(hwnd, &p, device, true);
                 with(hwnd, |a| a.on_player(p, player));
             }
             Effect::KeepAwake => {
@@ -538,7 +559,8 @@ fn hit_test(hwnd: HWND, l: LPARAM) -> u32 {
         }
         // On a maximised window the buttons reach the screen edges, where the
         // pointer lands when it is simply pushed into the corner.
-        let edge = (a.width() - ui::GAP - 1.0, (ui::TITLE_H - ui::CAPTION) / 2.0);
+        let close = a.layout.rect(Id::Close).unwrap_or_default();
+        let edge = (close.right() - 1.0, close.y);
         let (x, y) = if a.maximized { (x.min(edge.0), y.max(edge.1)) } else { (x, y) };
         match a.layout.hit(x, y) {
             // These answers are what makes Windows offer its snap layouts.
@@ -583,6 +605,7 @@ fn key_action(key: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> Option<Ac
         (VK_I, false, _, false) => Action::Info,
         (VK_O, false, _, false) => Action::Ocr,
         (VK_T, false, _, false) => Action::Filmstrip,
+        (VK_H, false, _, false) => Action::TrayToggle,
         (VK_G, false, _, false) => Action::Gallery,
         _ => return None,
     })
@@ -863,6 +886,12 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
             with(hwnd, |a| a.on_loaded());
             DONE
         }
+        WM_PREPARED => {
+            // SAFETY: boxed by the thread that posted the message.
+            let made = unsafe { Box::from_raw(l.0 as *mut (PathBuf, Result<Player>)) };
+            with(hwnd, |a| a.on_prepared(made.0, made.1));
+            DONE
+        }
         WM_VIDEO => {
             // Drawing asks the player for news.
             with(hwnd, |a| a.dirty |= a.video.is_some());
@@ -894,6 +923,11 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         WM_LBUTTONUP => {
             let (x, y) = units(hwnd, point(l));
             with(hwnd, |a| a.on_mouse_up(x, y));
+            DONE
+        }
+        WM_RBUTTONUP => {
+            let (x, y) = units(hwnd, point(l));
+            with(hwnd, |a| a.on_right_click(x, y));
             DONE
         }
         WM_CAPTURECHANGED => {
@@ -948,9 +982,8 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
             DONE
         }
         WM_ACTIVATE => {
-            if w.0 & 0xffff != 0 {
-                with(hwnd, |a| a.refresh());
-            }
+            let active = w.0 & 0xffff != 0;
+            with(hwnd, |a| if active { a.refresh() } else { a.forget_prepared() });
             None
         }
         WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {

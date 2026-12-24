@@ -30,6 +30,26 @@ impl Backdrop {
     }
 }
 
+/// Where the buttons around a picture are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Bars {
+    /// In groups above and below the picture.
+    Islands,
+    /// Together on one bar that floats on the picture.
+    Floating,
+}
+
+impl Bars {
+    pub const ALL: [Self; 2] = [Self::Islands, Self::Floating];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Islands => "islands",
+            Self::Floating => "floating",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// Left, top, right, bottom in screen pixels.
@@ -48,6 +68,9 @@ pub struct Settings {
     pub wheel_leafs: bool,
     /// Shadows and light behind the pictures.
     pub glow: bool,
+    /// Round corners of the picture.
+    pub rounded: bool,
+    pub bars: Bars,
     pub filters: Filters,
     /// Folders whose path was typed, the last one first.
     pub recent: Vec<PathBuf>,
@@ -88,6 +111,8 @@ impl Default for Settings {
             muted: false,
             wheel_leafs: false,
             glow: true,
+            rounded: true,
+            bars: Bars::Islands,
             filters: Filters::new(),
             recent: Vec::new(),
         }
@@ -156,6 +181,11 @@ impl Settings {
                 "muted" => s.muted = value == "1",
                 "recent" if s.recent.len() < MAX_RECENT => s.recent.push(value.into()),
                 "glow" => s.glow = value == "1",
+                "rounded" => s.rounded = value == "1",
+                "bars" => {
+                    let known = Bars::ALL.into_iter().find(|b| b.name() == value);
+                    s.bars = known.unwrap_or(s.bars);
+                }
                 "wheel-leafs" => s.wheel_leafs = value == "1",
                 _ => {}
             }
@@ -201,6 +231,8 @@ impl Settings {
         out += &format!("size={}\n", self.look.size);
         out += &format!("volume={}\nmuted={}\n", self.volume, u8::from(self.muted));
         out += &format!("glow={}\n", u8::from(self.glow));
+        out += &format!("rounded={}\n", u8::from(self.rounded));
+        out += &format!("bars={}\n", self.bars.name());
         out += &format!("wheel-leafs={}\n", u8::from(self.wheel_leafs));
         // A path that is not proper Unicode is not worth the trouble.
         for dir in self.recent.iter().filter_map(|d| d.to_str()) {
@@ -234,6 +266,8 @@ mod tests {
                 muted: true,
                 wheel_leafs: true,
                 glow: false,
+                rounded: false,
+                bars: Bars::Floating,
                 filters: [(PathBuf::new(), formats), ("D:\\a=b, c".into(), icons)].into(),
                 recent: vec!["D:\\Фото = 1".into(), "C:\\b".into()],
             };

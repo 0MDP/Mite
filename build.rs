@@ -5,7 +5,7 @@
 use std::path::Path;
 
 /// In the order of `gfx::Symbol`.
-const SYMBOLS: [&str; 31] = [
+const SYMBOLS: [&str; 34] = [
     "edit",
     "rotate",
     "delete",
@@ -18,6 +18,8 @@ const SYMBOLS: [&str; 31] = [
     "zoom-in",
     "zoom-out",
     "sound",
+    "sound-less",
+    "sound-least",
     "muted",
     "open-with",
     "close",
@@ -27,6 +29,7 @@ const SYMBOLS: [&str; 31] = [
     "scan-text",
     "info",
     "slideshow",
+    "filmstrip",
     "print",
     "up",
     "subfolders-off",

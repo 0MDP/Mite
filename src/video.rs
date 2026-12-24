@@ -6,9 +6,9 @@
 //! down every start, and some editions of Windows come without it.
 
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, S_OK, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -23,6 +23,8 @@ use crate::gfx::{Gfx, Texture};
 
 /// Posted when something about the video has changed.
 pub const WM_VIDEO: u32 = WM_APP + 3;
+/// Posted with a player that was opened in the background.
+pub const WM_PREPARED: u32 = WM_APP + 4;
 
 /// The functions needed from `mfplat.dll`.
 struct Platform {
@@ -90,19 +92,25 @@ enum Screen {
 }
 
 pub struct Player {
+    pub path: PathBuf,
     engine: IMFMediaEngine,
     device: Option<ID3D11Device>,
     screen: Screen,
     size: (u32, u32),
-    last: i64,
     /// Where to go once the engine has finished going somewhere else.
     wanted: Option<f64>,
 }
 
+// SAFETY: the objects of Media Foundation and Direct3D may be used from any
+// thread. The one bitmap of Direct2D is only made on, and never leaves, the
+// thread that draws: `rest` lets go of it.
+unsafe impl Send for Player {}
+
 impl Player {
-    /// Opens a file and starts playing. `device` is the graphics card the
-    /// frames will be drawn with.
-    pub fn new(hwnd: HWND, path: &Path, device: Option<ID3D11Device>) -> Result<Self> {
+    /// Opens a file and starts playing if `start` is set; otherwise it stays at
+    /// the first frame, ready to go. `device` is the graphics card the frames
+    /// will be drawn with.
+    pub fn new(hwnd: HWND, path: &Path, device: Option<ID3D11Device>, start: bool) -> Result<Self> {
         let mf = platform()?;
         // SAFETY: plain COM calls on live objects; `created` gets the
         // interfaces the functions are documented to return.
@@ -121,8 +129,14 @@ impl Player {
             let factory: IMFMediaEngineClassFactory =
                 CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
             let engine = factory.CreateInstance(0, &attributes)?;
-            let player =
-                Self { engine, device, screen: Screen::None, size: (0, 0), last: -1, wanted: None };
+            let player = Self {
+                path: path.to_owned(),
+                engine,
+                device,
+                screen: Screen::None,
+                size: (0, 0),
+                wanted: None,
+            };
             // Opened as a stream: in a URL, some characters of file names
             // would mean something else.
             let name = HSTRING::from(path.as_os_str());
@@ -130,7 +144,8 @@ impl Player {
             let exists = MF_OPENMODE_FAIL_IF_NOT_EXIST.0;
             let stream: IMFByteStream =
                 created(|p| (mf.file)(read, exists, 0, PCWSTR(name.as_ptr()), p))?;
-            player.engine.SetAutoPlay(true)?;
+            player.engine.SetAutoPlay(start)?;
+            player.engine.SetPreload(MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC)?;
             let engine: IMFMediaEngineEx = player.engine.cast()?;
             engine.SetSourceFromByteStream(&stream, &BSTR::from(name.to_string_lossy()))?;
             Ok(player)
@@ -155,13 +170,15 @@ impl Player {
             if w == 0 || h == 0 {
                 return Ok(None);
             }
-            let made = if self.size != (w, h) { Some(self.make_screen(g, w, h)?) } else { None };
-            // Reports the time of the frame that is due, also if it is no new one.
-            let time = self.engine.OnVideoStreamTick().unwrap_or(self.last);
-            if made.is_none() && time == self.last {
+            // Not through the usual method, which hides the answer "no new frame".
+            // The size is known long before the first one: until then there is
+            // nothing to show but black.
+            let mut time = 0;
+            let tick = Interface::vtable(&self.engine).OnVideoStreamTick;
+            if tick(Interface::as_raw(&self.engine), &mut time) != S_OK {
                 return Ok(None);
             }
-            self.last = time;
+            let made = if self.size != (w, h) { Some(self.make_screen(g, w, h)?) } else { None };
             let all = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
             match &self.screen {
                 Screen::None => {}
@@ -259,6 +276,22 @@ impl Player {
         }
         // SAFETY: as above.
         let _ = unsafe { if on { self.engine.Play() } else { self.engine.Pause() } };
+    }
+
+    /// Goes back to the first frame and waits there, ready to be played again.
+    pub fn rest(&mut self) {
+        (self.screen, self.size, self.wanted) = (Screen::None, (0, 0), None);
+        // SAFETY: as above.
+        unsafe {
+            let _ = self.engine.Pause();
+            let _ = self.engine.SetCurrentTime(0.0);
+        }
+    }
+
+    /// Closing takes a moment, which nobody has to wait for.
+    pub fn retire(mut self) {
+        self.screen = Screen::None;
+        std::thread::spawn(move || drop(self));
     }
 
     pub fn seek(&mut self, time: f64) {

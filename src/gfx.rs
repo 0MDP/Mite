@@ -59,6 +59,8 @@ pub enum Symbol {
     ZoomIn,
     ZoomOut,
     Sound,
+    SoundLess,
+    SoundLeast,
     Muted,
     OpenWith,
     Close,
@@ -68,6 +70,7 @@ pub enum Symbol {
     ScanText,
     Info,
     Slideshow,
+    Filmstrip,
     Print,
     Up,
     SubfoldersOff,
@@ -94,6 +97,8 @@ impl Symbol {
             Self::ZoomIn => '\u{E8A3}',
             Self::ZoomOut => '\u{E71F}',
             Self::Sound => '\u{E767}',
+            Self::SoundLess => '\u{E994}',
+            Self::SoundLeast => '\u{E993}',
             Self::Muted => '\u{E74F}',
             Self::OpenWith => '\u{E7AC}',
             Self::Close => '\u{E711}',
@@ -103,6 +108,7 @@ impl Symbol {
             Self::ScanText => '\u{E8FE}',
             Self::Info => '\u{E946}',
             Self::Slideshow => '\u{E786}',
+            Self::Filmstrip => '\u{E8B9}',
             Self::Print => '\u{E749}',
             Self::Up => '\u{E74A}',
             Self::SubfoldersOff => '\u{E739}',
@@ -491,13 +497,13 @@ impl Gfx {
         let _ = draw();
     }
 
-    /// Colour `c` that fades out smoothly, starting at `from` (0 to 1).
-    fn falloff(&self, c: Color, from: f32) -> Result<ID2D1GradientStopCollection> {
+    /// Colour `c` that fades out smoothly.
+    fn falloff(&self, c: Color) -> Result<ID2D1GradientStopCollection> {
         const STEPS: usize = 8;
         let stops: [D2D1_GRADIENT_STOP; STEPS + 1] = std::array::from_fn(|i| {
             let t = i as f32 / STEPS as f32;
             let color = Color { a: c.a * (1.0 - t) * (1.0 - t), ..c };
-            D2D1_GRADIENT_STOP { position: from + (1.0 - from) * t, color }
+            D2D1_GRADIENT_STOP { position: t, color }
         });
         let target: &ID2D1RenderTarget = &self.ctx;
         // SAFETY: plain COM call on a live object.
@@ -506,26 +512,9 @@ impl Gfx {
         }
     }
 
-    /// Fills `r` with a colour that fades out from the left or the right edge,
-    /// after having been even for the first part of the way.
-    pub fn fade(&self, r: Rect, from_left: bool, even: f32, c: Color) {
-        let (a, b) = if from_left { (r.x, r.right()) } else { (r.right(), r.x) };
-        let line = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-            startPoint: Vector2 { x: a, y: 0.0 },
-            endPoint: Vector2 { x: b, y: 0.0 },
-        };
-        let Ok(stops) = self.falloff(c, even) else { return };
-        // SAFETY: plain COM calls on live objects.
-        unsafe {
-            if let Ok(brush) = self.ctx.CreateLinearGradientBrush(&line, None, &stops) {
-                self.ctx.FillRectangle(&rect_f(r), &brush);
-            }
-        }
-    }
-
     /// A soft shadow of `r` that reaches `spread` beyond it on every side.
     pub fn shadow(&self, r: Rect, spread: f32, c: Color) {
-        let Ok(stops) = self.falloff(c, 0.0) else { return };
+        let Ok(stops) = self.falloff(c) else { return };
         let (x0, x1) = (r.x - spread, r.right() + spread);
         let (y0, y1) = (r.y - spread, r.bottom() + spread);
         let at = |x: f32, y: f32| Vector2 { x, y };
@@ -581,6 +570,21 @@ impl Gfx {
         }
     }
 
+    /// Blurs what is around `r`, less and less up to the distance `reach`.
+    pub fn halo(&self, r: Rect, radius: f32, reach: f32, shade: f32) {
+        const STEPS: usize = 10;
+        let Ok(brush) = self.blurred(r.inset(-reach - 24.0), 8.0) else { return };
+        // Each step covers a little more of what is sharp.
+        // SAFETY: plain COM call on a live object.
+        unsafe { brush.SetOpacity(0.2) };
+        for i in 0..STEPS {
+            let d = reach * (1.0 - i as f32 / STEPS as f32);
+            let ring = r.inset(-d);
+            self.fill_with(ring, radius + d, &brush);
+            self.fill(ring, radius + d, rgba(0.0, 0.0, 0.0, shade / STEPS as f32));
+        }
+    }
+
     /// A card of frosted glass with a soft shadow: what has been drawn below it
     /// so far, strongly blurred, under `tint`. Must not be used inside `clipped`.
     pub fn frosted(&self, r: Rect, radius: f32, tint: Color) {
@@ -620,60 +624,84 @@ impl Gfx {
         }
     }
 
-    /// Frosted glass over `end` of a card, which fades out from the left or the
-    /// right edge like `fade`. `below` is what gets blurred and goes on beyond
-    /// its edges, `a` how much there is of it all. Not to be used in `clipped`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn frosted_end(
+    /// Draws into `r` with an opacity that changes from `from` to `to`, by
+    /// `stops`: how far along (0 to 1), and how opaque it is there.
+    pub fn faded(
         &self,
-        (card, radius): (Rect, f32),
-        end: Rect,
-        below: Rect,
-        from_left: bool,
-        even: f32,
-        tint: Color,
-        a: f32,
+        r: Rect,
+        from: (f32, f32),
+        to: (f32, f32),
+        stops: &[(f32, f32)],
+        draw: impl FnOnce(),
     ) {
-        if a <= 0.0 {
-            return;
-        }
-        let Ok(brush) = self.blurred(below, 14.0) else {
-            return self.fade(end, from_left, even, Color { a: tint.a * a, ..tint });
-        };
-        let (from, to) = if from_left { (end.x, end.right()) } else { (end.right(), end.x) };
-        let line = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-            startPoint: Vector2 { x: from, y: 0.0 },
-            endPoint: Vector2 { x: to, y: 0.0 },
-        };
-        let Ok(stops) = self.falloff(rgba(0.0, 0.0, 0.0, a), even) else { return };
-        // SAFETY: push and pop are balanced; the masks outlive the layer.
+        let black = |a| rgba(0.0, 0.0, 0.0, a);
+        let stops: Vec<_> = stops.iter().map(|(at, a)| (*at, black(*a))).collect();
+        // SAFETY: pushes and pops are balanced; the mask outlives the layer.
         unsafe {
-            let shape = self.d2d.CreateRoundedRectangleGeometry(&rounded(card, radius));
-            let mask = self.ctx.CreateLinearGradientBrush(&line, None, &stops);
-            let (Ok(shape), Ok(mask)) = (shape, mask) else { return };
+            let Ok(mask) = self.gradient(from, to, &stops) else { return };
             let mut params = D2D1_LAYER_PARAMETERS1 {
-                contentBounds: rect_f(end),
-                geometricMask: ManuallyDrop::new(shape.cast().ok()),
+                contentBounds: rect_f(r),
+                geometricMask: ManuallyDrop::new(None),
                 maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                 maskTransform: Matrix3x2::identity(),
                 opacity: 1.0,
                 opacityBrush: ManuallyDrop::new(mask.cast().ok()),
                 layerOptions: D2D1_LAYER_OPTIONS1_NONE,
             };
+            self.ctx.PushAxisAlignedClip(&rect_f(r), D2D1_ANTIALIAS_MODE_ALIASED);
             self.ctx.PushLayer(&params, None::<&ID2D1Layer>);
-            // The gaps between the pictures leave the blur a little translucent.
-            // Twice, it is dense enough to hide the sharp edges below it.
-            self.ctx.FillRectangle(&rect_f(end), &brush);
-            self.ctx.FillRectangle(&rect_f(end), &brush);
-            self.fill(end, 0.0, tint);
+            draw();
             self.ctx.PopLayer();
-            ManuallyDrop::drop(&mut params.geometricMask);
+            self.ctx.PopAxisAlignedClip();
             ManuallyDrop::drop(&mut params.opacityBrush);
         }
     }
 
-    /// A brush with the blurred contents of the frame in `r`, in place.
-    fn blurred(&self, r: Rect, deviation: f32) -> Result<ID2D1ImageBrush> {
+    fn gradient(
+        &self,
+        from: (f32, f32),
+        to: (f32, f32),
+        stops: &[(f32, Color)],
+    ) -> Result<ID2D1LinearGradientBrush> {
+        let line = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 { x: from.0, y: from.1 },
+            endPoint: Vector2 { x: to.0, y: to.1 },
+        };
+        let stops: Vec<_> = stops
+            .iter()
+            .map(|(position, color)| D2D1_GRADIENT_STOP { position: *position, color: *color })
+            .collect();
+        let target: &ID2D1RenderTarget = &self.ctx;
+        // SAFETY: plain COM calls on live objects.
+        unsafe {
+            let stops = target.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
+            self.ctx.CreateLinearGradientBrush(&line, None, &stops)
+        }
+    }
+
+    /// Fills with what `blurred` or `frosted` made.
+    pub fn fill_with(&self, r: Rect, radius: f32, brush: &ID2D1ImageBrush) {
+        // SAFETY: plain COM call on live objects.
+        unsafe { self.ctx.FillRoundedRectangle(&rounded(r, radius), brush) }
+    }
+
+    /// Makes nothing in `r` brighter than a grey of `v`.
+    pub fn cap(&self, r: Rect, v: f32) {
+        // SAFETY: plain COM calls on live objects.
+        unsafe {
+            self.ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_MIN);
+            self.ctx.FillRectangle(&rect_f(r), self.paint(rgba(v, v, v, 1.0)));
+            self.ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+        }
+    }
+
+    /// What has been drawn in `r` so far, and where exactly that is. Must not
+    /// be used inside `clipped` or `faded`.
+    pub fn snapshot(&self, r: Rect) -> Result<(Rect, ID2D1Bitmap1)> {
         // SAFETY: plain COM calls on live objects.
         unsafe {
             let (mut dpi, mut dpi_y) = (0.0, 0.0);
@@ -690,9 +718,32 @@ impl Gfx {
             }
             let size = D2D_SIZE_U { width: from.right - from.left, height: from.bottom - from.top };
             let props = bitmap_props(D2D1_BITMAP_OPTIONS_NONE, dpi);
-            let below = self.ctx.CreateBitmap(size, None, 0, &props)?;
-            below.CopyFromRenderTarget(None, &self.ctx, Some(&from))?;
+            let copy = self.ctx.CreateBitmap(size, None, 0, &props)?;
+            copy.CopyFromRenderTarget(None, &self.ctx, Some(&from))?;
+            let (x, y) = (from.left as f32 / k, from.top as f32 / k);
+            Ok((Rect::new(x, y, size.width as f32 / k, size.height as f32 / k), copy))
+        }
+    }
 
+    /// Undoes whatever has been drawn since a snapshot was taken.
+    pub fn put_back(&self, (r, bitmap): &(Rect, ID2D1Bitmap1)) {
+        // SAFETY: plain COM calls on live objects.
+        unsafe {
+            if let Ok(bitmap) = bitmap.cast::<ID2D1Bitmap>() {
+                let mode = D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+                self.ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+                self.ctx.DrawBitmap(&bitmap, Some(&rect_f(*r)), 1.0, mode, None, None);
+                self.ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+            }
+        }
+    }
+
+    /// A brush with the blurred contents of the frame in `r`, in place. Goes on
+    /// beyond the edges of `r`. Like `snapshot`, not to be used inside layers.
+    pub fn blurred(&self, r: Rect, deviation: f32) -> Result<ID2D1ImageBrush> {
+        let (area, below) = self.snapshot(r)?;
+        // SAFETY: plain COM calls on live objects.
+        unsafe {
             let blur = self.ctx.CreateEffect(&CLSID_D2D1GaussianBlur)?;
             blur.SetInput(0, &below, true);
             for (prop, kind, value) in [
@@ -709,15 +760,14 @@ impl Gfx {
             ] {
                 blur.SetValue(prop.0 as u32, kind, &value)?;
             }
-            let area = Rect::new(0.0, 0.0, size.width as f32 / k, size.height as f32 / k);
             let props = D2D1_IMAGE_BRUSH_PROPERTIES {
-                sourceRectangle: rect_f(area),
+                sourceRectangle: rect_f(Rect::new(0.0, 0.0, area.w, area.h)),
                 extendModeX: D2D1_EXTEND_MODE_CLAMP,
                 extendModeY: D2D1_EXTEND_MODE_CLAMP,
                 interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
             };
             let brush = self.ctx.CreateImageBrush(&blur.GetOutput()?, &props, None)?;
-            brush.SetTransform(&Matrix3x2::translation(from.left as f32 / k, from.top as f32 / k));
+            brush.SetTransform(&Matrix3x2::translation(area.x, area.y));
             Ok(brush)
         }
     }

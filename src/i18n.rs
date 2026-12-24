@@ -41,6 +41,7 @@ strings! {
     close: "Close", "Закрыть";
     copy: "Copy", "Копировать";
     copy_path: "Copy as path", "Копировать как путь";
+    open: "Open", "Открыть";
     reveal: "Show in File Explorer", "Показать в проводнике";
     wallpaper: "Set as background", "Сделать фоном рабочего стола";
     properties: "Properties", "Свойства";
@@ -128,6 +129,15 @@ strings! {
     wheel_leafs_note: "Ctrl + wheel zooms", "С Ctrl — приближает";
     shades: "Glow behind pictures", "Свечение под фото";
     shades_note: "Shadow or light around them", "Тень или свет вокруг снимка";
+    rounded: "Rounded corners", "Скруглённые углы";
+    rounded_note: "Of the picture, very slightly", "Совсем немного, у самого снимка";
+    bars: "Buttons around a picture", "Кнопки при просмотре";
+    islands: "Islands", "Острова";
+    islands_note: "In groups, above and below", "Группами сверху и снизу";
+    floating: "Floating bar", "Плавающая панель";
+    floating_note: "One bar on the picture", "Одна полоска поверх снимка";
+    hide_bar: "Hide the bar", "Скрыть панель";
+    show_bar: "Show the bar", "Показать панель";
     icons_by: "Icons by Icons8", "Иконки: Icons8";
     plain: "Plain", "Обычный";
     plain_note: "One even colour", "Ровный цвет без эффектов";
