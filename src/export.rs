@@ -17,8 +17,9 @@ use windows::core::{GUID, HSTRING, Interface, PWSTR, Result, w};
 
 use crate::decode::{self, Orientation, Pixels};
 
-/// Longer side of what is shown before saving.
-const SHOWN: u32 = 1400;
+/// Longer side of what is shown before saving, and of what is enlarged there.
+pub const SHOWN: u32 = 1400;
+pub const SHOWN_LARGE: u32 = 6000;
 /// Pictures can be enlarged up to this many pixels.
 const MOST: f64 = 100e6;
 
@@ -139,6 +140,8 @@ pub struct Sample {
     pub ready: Ready,
     pub pixels: Pixels,
     pub profile: Option<Vec<u8>>,
+    /// The longer side it was made for.
+    pub shown: u32,
 }
 
 /// The size with one side given, in the proportions of `from` and within limits.
@@ -167,6 +170,7 @@ pub fn encode(
     f: &IWICImagingFactory,
     plan: &Plan,
     ready: Option<Ready>,
+    shown: u32,
 ) -> std::result::Result<Sample, String> {
     let run = || {
         let ready = match ready.filter(|r| r.suits(plan)) {
@@ -174,10 +178,30 @@ pub fn encode(
             None => Ready(Arc::new(load(f, plan)?)),
         };
         let data = write(f, plan, &ready.0)?;
-        let (pixels, profile) = decode::from_memory(f, &data, SHOWN)?;
-        Ok(Sample { data: Arc::new(data), ready, pixels, profile })
+        let (pixels, profile) = decode::from_memory(f, &data, shown)?;
+        Ok(Sample { data: Arc::new(data), ready, pixels, profile, shown })
     };
     run().map_err(|e: windows::core::Error| e.message())
+}
+
+/// Pixels as a JPEG, for somebody who does not get the file itself.
+pub fn jpeg(
+    f: &IWICImagingFactory,
+    pixels: Pixels,
+    profile: Option<Vec<u8>>,
+    quality: u8,
+) -> Result<Vec<u8>> {
+    let path = PathBuf::new();
+    let size = (pixels.w, pixels.h);
+    let plan =
+        Plan { path: path.clone(), turns: 0, format: Format::Jpeg, quality, size, exif: false };
+    let opaque = is_opaque(&pixels);
+    let from = Upright { path, turns: 0, pixels, opaque, profile, dpi: (96.0, 96.0), single: true };
+    write(f, &plan, &from)
+}
+
+fn is_opaque(p: &Pixels) -> bool {
+    p.data.as_chunks::<4>().0.iter().all(|p| p[3] == 255)
 }
 
 fn load(f: &IWICImagingFactory, plan: &Plan) -> Result<Upright> {
@@ -198,7 +222,7 @@ fn load(f: &IWICImagingFactory, plan: &Plan) -> Result<Upright> {
     Ok(Upright {
         path: plan.path.clone(),
         turns: plan.turns,
-        opaque: pixels.data.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
+        opaque: is_opaque(&pixels),
         pixels,
         profile: decode::profile(f, &frame),
         dpi: if known { how.apply_size((x, y)) } else { (96.0, 96.0) },
@@ -383,7 +407,7 @@ mod tests {
 
                 // Turned and smaller, as a picture that was opened.
                 (plan.turns, plan.size) = (1, (20, 40));
-                let made = encode(&f, &plan, None).unwrap();
+                let made = encode(&f, &plan, None, SHOWN).unwrap();
                 assert_eq!((made.pixels.w, made.pixels.h), (20, 40));
                 let p = &made.pixels;
                 assert!(p.data[(5 * 20 + 10) * 4 + 2] > 240, "red is above");
@@ -398,7 +422,7 @@ mod tests {
     #[test]
     fn camera_data_goes_along() {
         let f = factory();
-        let path = std::env::temp_dir().join(format!("mite-exif-{}.jpg", std::process::id()));
+        let path = std::env::temp_dir().join(format!("mite-exif-copy-{}.jpg", std::process::id()));
         // A JPEG with the name of a camera, a date and an orientation.
         let tiff = {
             let mut t = b"MM\0*\0\0\0\x08\0\x03".to_vec();
@@ -432,7 +456,7 @@ mod tests {
         plan.size = (40, 80);
         for (format, exif) in [(Format::Jpeg, true), (Format::Tiff, true), (Format::Jpeg, false)] {
             (plan.format, plan.exif) = (format, exif);
-            let made = encode(&f, &plan, None).unwrap();
+            let made = encode(&f, &plan, None, SHOWN).unwrap();
             let other = path.with_extension("made");
             std::fs::write(&other, &*made.data).unwrap();
             let (d, e) = (decode::decode(&f, &other, None).unwrap(), decode::exif(&f, &other));

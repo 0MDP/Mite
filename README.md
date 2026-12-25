@@ -9,6 +9,8 @@
 - **Gallery.** All pictures by date or a single folder, in rows that keep the
   shape of every picture or in squares; sorting, grouping, filters and search.
 - **GIFs and videos** play in place.
+- **On a TV.** Google Cast and DLNA, straight from your computer.
+- **Visual search** with Google, Yandex or Bing, in your browser.
 - English and Russian.
 
 Mite is young. Expect rough edges.
@@ -37,8 +39,9 @@ AVIF, RAW and some videos may need an extension from the Microsoft Store.
 | `F`, `F5` | full screen, slideshow |
 | `G`, `Ctrl+F` | gallery, search |
 | `Ctrl`+click | pick several files in the gallery |
-| `Ctrl`+wheel on the filmstrip | larger or smaller thumbnails |
+| `Ctrl`+wheel on the filmstrip | larger or smaller thumbnails (or drag its handle) |
 | `Ctrl+S` | save in another format or size |
+| `Delete`, `Ctrl+Z` | move to the Recycle Bin, bring back |
 | `Ctrl+L` | type or paste the path of a folder |
 | `T`, `I`, `O` | filmstrip, information, text in the picture or video frame |
 | `H` | hide or show the floating bar |

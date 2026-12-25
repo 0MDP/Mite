@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Graphics::Imaging::*;
-use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantToUInt64Vector};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, Result, w};
@@ -473,7 +473,30 @@ fn clear(canvas: &mut Pixels, (w, h): (u32, u32), (x0, y0): (u32, u32)) {
     }
 }
 
+/// Number of steps from dark to bright in `Tones`.
+pub const TONES: usize = 64;
+/// How often red, green and blue are how bright in a picture, up to 1.
+pub type Tones = [[f32; TONES]; 3];
+
 impl Pixels {
+    pub fn tones(&self) -> Option<Tones> {
+        let all = self.data.as_chunks::<4>().0;
+        // Some of them are enough. The odd step does not follow the columns.
+        let step = (all.len() / 60_000) | 1;
+        let mut out = [[0.0f32; TONES]; 3];
+        for p in all.iter().step_by(step).filter(|p| p[3] > 200) {
+            for (channel, v) in out.iter_mut().zip([p[2], p[1], p[0]]) {
+                channel[usize::from(v) * TONES / 256] += 1.0;
+            }
+        }
+        // Plain black and white would dwarf everything else.
+        let inner = out.iter().flat_map(|c| &c[1..TONES - 1]).copied().fold(0.0, f32::max);
+        let most =
+            if inner > 0.0 { inner } else { out.iter().flatten().copied().fold(0.0, f32::max) };
+        out.iter_mut().flatten().for_each(|v| *v = (*v / most.max(1.0)).min(1.0));
+        (most > 0.0).then_some(out)
+    }
+
     /// How bright the picture is along its edges, 0 to 1.
     pub fn edge_brightness(&self) -> f32 {
         let (w, h) = (self.w as usize, self.h as usize);
@@ -546,6 +569,13 @@ pub struct Exif {
     pub exposure: Option<f64>,
     pub iso: Option<u32>,
     pub focal: Option<f64>,
+    /// What that would be on 35 mm film.
+    pub focal_35: Option<f64>,
+    /// Exposure compensation.
+    pub bias: Option<f64>,
+    pub flash: Option<bool>,
+    /// Latitude and longitude.
+    pub place: Option<(f64, f64)>,
 }
 
 pub fn exif(f: &IWICImagingFactory, path: &Path) -> Exif {
@@ -563,6 +593,34 @@ pub fn exif(f: &IWICImagingFactory, path: &Path) -> Exif {
             .and_then(|v| f64::try_from(&v).ok())
             .filter(|v| v.is_finite() && *v > 0.0)
     };
+    // Degrees, minutes and seconds, and the direction in which they count. The
+    // former are pairs of numbers, to be divided by each other.
+    let angle = |[in_jpeg, elsewhere]: [PCWSTR; 2], sides: [PCWSTR; 2], negative, most: f64| {
+        let v = metadata(&r, in_jpeg).or_else(|| metadata(&r, elsewhere))?;
+        let (mut parts, mut n) = ([0u64; 3], 0);
+        // SAFETY: the count is that of `parts`, and all pointers are valid.
+        unsafe { PropVariantToUInt64Vector(&v, &mut parts, &mut n).ok()? };
+        let one = |v: u64| match (v as u32, (v >> 32) as u32) {
+            (0, _) => 0.0,
+            (a, b) => f64::from(a) / f64::from(b),
+        };
+        let v = one(parts[0]) + one(parts[1]) / 60.0 + one(parts[2]) / 3600.0;
+        let side = sides.into_iter().find_map(text)?;
+        let v = if side.starts_with(negative) { -v } else { v };
+        (v.is_finite() && v.abs() <= most).then_some(v)
+    };
+    let latitude = angle(
+        [w!("/app1/ifd/gps/{ushort=2}"), w!("/ifd/gps/{ushort=2}")],
+        [w!("/app1/ifd/gps/{ushort=1}"), w!("/ifd/gps/{ushort=1}")],
+        'S',
+        90.0,
+    );
+    let longitude = angle(
+        [w!("/app1/ifd/gps/{ushort=4}"), w!("/ifd/gps/{ushort=4}")],
+        [w!("/app1/ifd/gps/{ushort=3}"), w!("/ifd/gps/{ushort=3}")],
+        'W',
+        180.0,
+    );
     let maker = text(w!("System.Photo.CameraManufacturer"));
     let model = text(w!("System.Photo.CameraModel"));
     Exif {
@@ -582,6 +640,16 @@ pub fn exif(f: &IWICImagingFactory, path: &Path) -> Exif {
         exposure: real(w!("System.Photo.ExposureTime")),
         iso: metadata(&r, w!("System.Photo.ISOSpeed")).and_then(|v| u32::try_from(&v).ok()),
         focal: real(w!("System.Photo.FocalLength")),
+        focal_35: real(w!("System.Photo.FocalLengthInFilm")),
+        bias: metadata(&r, w!("System.Photo.ExposureBias"))
+            .and_then(|v| f64::try_from(&v).ok())
+            .filter(|v| v.is_finite()),
+        // The lowest bit says whether it fired, the others why.
+        flash: metadata(&r, w!("System.Photo.Flash"))
+            .and_then(|v| u32::try_from(&v).ok())
+            .map(|v| v & 1 == 1),
+        // Zero twice is in the sea, and what is written if nothing is known.
+        place: latitude.zip(longitude).filter(|p| *p != (0.0, 0.0)),
     }
 }
 
@@ -608,8 +676,112 @@ fn parse_date(s: &str) -> Option<[u16; 5]> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// A JPEG file with what a camera and its GPS receiver would write.
+    pub fn photo(f: &IWICImagingFactory, p: Pixels) -> Vec<u8> {
+        const TEXT: u16 = 2;
+        const SHORT: u16 = 3;
+        const LONG: u16 = 4;
+        const RATIO: u16 = 5;
+        const SIGNED_RATIO: u16 = 10;
+        let ratios = |all: &[(u32, u32)]| -> Vec<u8> {
+            all.iter().flat_map(|(a, b)| [a.to_le_bytes(), b.to_le_bytes()].concat()).collect()
+        };
+        let short = |v: u16| v.to_le_bytes().to_vec();
+        type Tag = (u16, u16, u32, Vec<u8>);
+        // The directory, and behind it what does not fit into its entries.
+        let directory = |at: usize, tags: &[Tag]| {
+            let mut data = at + 2 + tags.len() * 12 + 4;
+            let (mut out, mut behind) = (short(tags.len() as u16), Vec::new());
+            for (tag, kind, count, value) in tags {
+                out.extend([tag.to_le_bytes(), kind.to_le_bytes()].concat());
+                out.extend(count.to_le_bytes());
+                let mut value = value.clone();
+                if value.len() > 4 {
+                    out.extend((data as u32).to_le_bytes());
+                    data += value.len();
+                    behind.extend(value);
+                } else {
+                    value.resize(4, 0);
+                    out.extend(value);
+                }
+            }
+            out.extend([0; 4]);
+            out.extend(behind);
+            out
+        };
+        let (camera, date) = (b"Canon EOS R5\0".to_vec(), b"2025:05:12 14:05:30\0".to_vec());
+        let main = |exif: usize, gps: usize| {
+            directory(
+                8,
+                &[
+                    (0x010f, TEXT, 6, b"Canon\0".to_vec()),
+                    (0x0110, TEXT, camera.len() as u32, camera.clone()),
+                    (0x8769, LONG, 1, (exif as u32).to_le_bytes().to_vec()),
+                    (0x8825, LONG, 1, (gps as u32).to_le_bytes().to_vec()),
+                ],
+            )
+        };
+        let exif_at = 8 + main(0, 0).len();
+        let exif = directory(
+            exif_at,
+            &[
+                (0x829a, RATIO, 1, ratios(&[(1, 250)])),
+                (0x829d, RATIO, 1, ratios(&[(28, 10)])),
+                (0x8827, SHORT, 1, short(400)),
+                (0x9003, TEXT, date.len() as u32, date),
+                (0x9204, SIGNED_RATIO, 1, ratios(&[(7, 10)])),
+                (0x9209, SHORT, 1, short(1)),
+                (0x920a, RATIO, 1, ratios(&[(50, 1)])),
+                (0xa405, SHORT, 1, short(75)),
+            ],
+        );
+        let gps_at = exif_at + exif.len();
+        let gps = directory(
+            gps_at,
+            &[
+                (1, TEXT, 2, b"N\0".to_vec()),
+                (2, RATIO, 3, ratios(&[(55, 1), (45, 1), (18, 1)])),
+                (3, TEXT, 2, b"W\0".to_vec()),
+                (4, RATIO, 3, ratios(&[(37, 1), (30, 1), (0, 1)])),
+            ],
+        );
+        let tiff = [b"II*\0\x08\0\0\0".to_vec(), main(exif_at, gps_at), exif, gps].concat();
+        let jpeg = crate::export::jpeg(f, p, None, 90).unwrap();
+        let length = (tiff.len() as u16 + 8).to_be_bytes();
+        [&jpeg[..2], &[0xff, 0xe1], &length, b"Exif\0\0", &tiff, &jpeg[2..]].concat()
+    }
+
+    #[test]
+    fn what_a_camera_writes() {
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+        // SAFETY: first COM call of this thread.
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let f = factory().unwrap();
+        let path = std::env::temp_dir().join(format!("mite-exif-{}.jpg", std::process::id()));
+        std::fs::write(&path, photo(&f, sample())).unwrap();
+        let e = exif(&f, &path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(e.camera.as_deref(), Some("Canon EOS R5"));
+        assert_eq!(e.taken, Some([2025, 5, 12, 14, 5]));
+        assert_eq!(
+            (e.iso, e.flash, e.focal, e.focal_35),
+            (Some(400), Some(true), Some(50.0), Some(75.0))
+        );
+        assert!((e.bias.unwrap() - 0.7).abs() < 1e-6 && (e.aperture.unwrap() - 2.8).abs() < 1e-6);
+        let (lat, lon) = e.place.unwrap();
+        assert!((lat - 55.755).abs() < 1e-6 && (lon + 37.5).abs() < 1e-6, "{lat} {lon}");
+    }
+
+    #[test]
+    fn dark_and_bright() {
+        let p = Pixels { w: 4, h: 1, data: [[0, 0, 128, 255]; 4].concat() };
+        let [red, green, _] = p.tones().unwrap();
+        assert_eq!((red[32], red[0], green[0]), (1.0, 0.0, 1.0));
+        assert!(Pixels::default().tones().is_none());
+    }
 
     /// 2x3 picture whose pixels carry their own index.
     fn sample() -> Pixels {

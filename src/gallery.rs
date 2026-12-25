@@ -8,7 +8,7 @@ use crate::folder::{Entry, Kind};
 use crate::sizes;
 use crate::ui::Rect;
 
-/// Between pictures.
+/// Between folders, and between pictures of the usual size.
 pub const GAP: f32 = 9.0;
 /// Free space beside, above and below them.
 pub const PAD: f32 = 24.0;
@@ -19,13 +19,27 @@ const BAR_W: f32 = 14.0;
 
 /// Height of a row, which the user can change.
 pub const SIZE: f32 = 210.0;
-pub const SIZES: std::ops::RangeInclusive<f32> = 90.0..=560.0;
+pub const SIZES: std::ops::RangeInclusive<f32> = 44.0..=560.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
     /// Whole pictures in rows of equal width, instead of squares cut out of them.
     pub river: bool,
     pub size: f32,
+}
+
+impl Look {
+    /// How far apart and how round pictures of this size are: a little less
+    /// than usual if they are small, and more if they are large.
+    pub fn spread(self) -> f32 {
+        const MOST: f32 = 0.2;
+        let (least, most) = (*SIZES.start(), *SIZES.end());
+        if self.size < SIZE {
+            1.0 - MOST * ((SIZE - self.size) / (SIZE - least)).min(1.0)
+        } else {
+            1.0 + MOST * ((self.size - SIZE) / (most - SIZE)).min(1.0)
+        }
+    }
 }
 
 /// A month on the timeline.
@@ -70,6 +84,8 @@ pub struct Gallery {
     pub target: f32,
     pub marks: Vec<Mark>,
     area: Rect,
+    /// Between pictures of the current size.
+    gap: f32,
     /// Of the folders, and of the headings above them. These tell whether the
     /// folders below are suggested, and how many they are.
     folder_cells: Vec<Rect>,
@@ -94,6 +110,7 @@ impl Gallery {
             target: 0.0,
             marks: Vec::new(),
             area: Rect::default(),
+            gap: GAP,
             folder_cells: Vec::new(),
             folder_heads: Vec::new(),
             cells: Vec::new(),
@@ -129,6 +146,7 @@ impl Gallery {
             .filter(|(i, _)| *i < self.files().len());
 
         self.area = area;
+        self.gap = GAP * look.spread();
         let width = (area.w - 2.0 * PAD).max(1.0);
         let grouped = !self.list.groups.is_empty();
         let mut y = self.place_folders(width);
@@ -155,7 +173,7 @@ impl Gallery {
                 self.squares(end, y, width, look.size)
             };
         }
-        self.height = y - GAP + PAD;
+        self.height = y - self.gap + PAD;
         self.mark();
 
         if let Some((i, d)) = anchor
@@ -200,29 +218,31 @@ impl Gallery {
     }
 
     fn squares(&mut self, end: usize, mut y: f32, width: f32, size: f32) -> f32 {
-        let columns = ((width + GAP) / (size + GAP)).round().max(1.0);
-        let side = (width - (columns - 1.0) * GAP) / columns;
+        let gap = self.gap;
+        let columns = ((width + gap) / (size + gap)).round().max(1.0);
+        let side = (width - (columns - 1.0) * gap) / columns;
         let columns = columns as usize;
         let count = end - self.cells.len();
         for n in 0..count {
             if n > 0 && n % columns == 0 {
-                y += side + GAP;
+                y += side + gap;
             }
-            let x = PAD + (n % columns) as f32 * (side + GAP);
+            let x = PAD + (n % columns) as f32 * (side + gap);
             self.cells.push(Rect::new(x, y, side, side));
         }
-        if count > 0 { y + side + GAP } else { y }
+        if count > 0 { y + side + gap } else { y }
     }
 
     /// Fills rows that all end at the same edge, by varying their height.
     fn river(&mut self, end: usize, mut y: f32, width: f32, size: f32) -> f32 {
+        let gap = self.gap;
         while self.cells.len() < end {
             let first = self.cells.len();
             let (mut sum, mut n, mut full) = (0.0, 0, false);
             while first + n < end && !full {
                 let a = self.aspect(first + n);
-                let gaps = n as f32 * GAP;
-                let (now, next) = (sum * size + gaps - GAP, (sum + a) * size + gaps);
+                let gaps = n as f32 * gap;
+                let (now, next) = (sum * size + gaps - gap, (sum + a) * size + gaps);
                 full = next >= width;
                 // One more makes the row lower, stopping here makes it higher.
                 if full && n > 0 && next - width > width - now {
@@ -231,16 +251,16 @@ impl Gallery {
                 sum += a;
                 n += 1;
             }
-            let fitting = (width - (n - 1) as f32 * GAP) / sum;
+            let fitting = (width - (n - 1) as f32 * gap) / sum;
             // The end of a group does not have to fill its row.
             let h = if full { fitting } else { fitting.min(size) };
             let mut x = PAD;
             for i in first..first + n {
                 let w = self.aspect(i) * h;
                 self.cells.push(Rect::new(x, y, w, h));
-                x += w + GAP;
+                x += w + gap;
             }
-            y += h + GAP;
+            y += h + gap;
         }
         y
     }
@@ -543,7 +563,7 @@ mod tests {
 
     #[test]
     fn cells_stay_inside_and_apart() {
-        for look in [RIVER, SQUARES, Look { size: 90.0, ..RIVER }, Look { size: 560.0, ..RIVER }] {
+        for look in [RIVER, SQUARES, Look { size: 44.0, ..RIVER }, Look { size: 560.0, ..RIVER }] {
             let g = gallery(7, &[3, 11, 1, 40], look);
             for i in 1..7 {
                 let (p, r) = (g.folder(i - 1), g.folder(i));
@@ -559,11 +579,19 @@ mod tests {
                 assert!(r.y > g.folder(6).bottom() && r.h > 20.0);
                 if i > 0 {
                     let p = g.cell(i - 1);
-                    let apart = r.x >= p.right() + GAP - 0.1 || r.y >= p.bottom() + GAP - 0.1;
+                    let gap = GAP * look.spread() - 0.1;
+                    let apart = r.x >= p.right() + gap || r.y >= p.bottom() + gap;
                     assert!(apart, "{i} covers the one before");
                 }
             }
         }
+    }
+
+    #[test]
+    fn small_pictures_are_closer_together() {
+        let spread = |size| Look { size, ..RIVER }.spread();
+        assert_eq!([44.0, SIZE, 560.0].map(spread), [0.8, 1.0, 1.2]);
+        assert!(spread(100.0) > 0.8 && spread(100.0) < 1.0);
     }
 
     #[test]

@@ -33,12 +33,16 @@ use windows::Win32::System::Ole::{
     CF_DIB, CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_LINK, IDropSource, OleInitialize,
     OleUninitialize,
 };
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_ANY, RegGetValueW};
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, REG_SZ, RRF_RT_ANY, RegGetValueW, RegSetKeyValueW,
+};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Shell::Common::{COMDLG_FILTERSPEC, ITEMIDLIST};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON, SW_SHOWNORMAL};
-use windows::core::{GUID, HSTRING, Interface, PCWSTR, PWSTR, Result, factory, w};
+use windows::core::{
+    GUID, HRESULT, HSTRING, Interface, PCWSTR, PWSTR, Ref, Result, factory, implement, w,
+};
 use windows_collections::IIterable;
 
 use crate::decode::{self, Pixels};
@@ -57,6 +61,11 @@ fn take(s: PWSTR) -> String {
         CoTaskMemFree(Some(s.0 as _));
         text
     }
+}
+
+fn path_of(item: &IShellItem) -> Option<PathBuf> {
+    // SAFETY: plain COM call on a live object.
+    unsafe { item.GetDisplayName(SIGDN_FILESYSPATH).ok().map(|p| take(p).into()) }
 }
 
 fn item(path: &Path) -> Result<IShellItem> {
@@ -159,9 +168,132 @@ pub fn folder_dialog(owner: HWND) -> Option<PathBuf> {
     }
 }
 
+/// A file that is in the Recycle Bin now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Recycled {
+    /// Where it was.
+    pub from: PathBuf,
+    /// Its place in the bin.
+    pub now: PathBuf,
+}
+
+/// Writes down where deleted files go.
+#[implement(IFileOperationProgressSink)]
+struct Bin(Arc<Mutex<Vec<Recycled>>>);
+
+#[allow(non_snake_case)]
+impl IFileOperationProgressSink_Impl for Bin_Impl {
+    fn StartOperations(&self) -> Result<()> {
+        Ok(())
+    }
+    fn FinishOperations(&self, _: HRESULT) -> Result<()> {
+        Ok(())
+    }
+    fn PreRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn PostRenameItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Ref<IShellItem>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn PreMoveItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn PostMoveItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Ref<IShellItem>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn PreCopyItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn PostCopyItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Ref<IShellItem>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn PreDeleteItem(&self, _: u32, _: Ref<IShellItem>) -> Result<()> {
+        Ok(())
+    }
+    fn PostDeleteItem(
+        &self,
+        _: u32,
+        old: Ref<IShellItem>,
+        _: HRESULT,
+        new: Ref<IShellItem>,
+    ) -> Result<()> {
+        // Without the second one the file is gone for good.
+        if let (Some(old), Some(new)) = (old.as_ref(), new.as_ref())
+            && let (Some(from), Some(now)) = (path_of(old), path_of(new))
+        {
+            self.0.lock().unwrap().push(Recycled { from, now });
+        }
+        Ok(())
+    }
+    fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn PostNewItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+        _: &PCWSTR,
+        _: u32,
+        _: HRESULT,
+        _: Ref<IShellItem>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn UpdateProgress(&self, _: u32, _: u32) -> Result<()> {
+        Ok(())
+    }
+    fn ResetTimer(&self) -> Result<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> Result<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// Moves files to the Recycle Bin. Windows itself warns when a file is on a
-/// drive without one. Some may still be there afterwards.
-pub fn recycle(owner: HWND, paths: &[PathBuf]) {
+/// drive without one. Some may still be there afterwards. Returns those that can
+/// be brought back.
+pub fn recycle(owner: HWND, paths: &[PathBuf]) -> Vec<Recycled> {
+    let gone = Arc::new(Mutex::new(Vec::new()));
     let run = || -> Result<()> {
         // SAFETY: plain COM calls on live objects.
         unsafe {
@@ -170,13 +302,40 @@ pub fn recycle(owner: HWND, paths: &[PathBuf]) {
             op.SetOperationFlags(
                 FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE,
             )?;
+            let bin: IFileOperationProgressSink = Bin(gone.clone()).into();
+            let cookie = op.Advise(&bin)?;
             for file in paths.iter().flat_map(|p| item(p)) {
                 op.DeleteItem(&file, None::<&IFileOperationProgressSink>)?;
             }
-            op.PerformOperations()
+            let done = op.PerformOperations();
+            op.Unadvise(cookie)?;
+            done
         }
     };
     let _ = run();
+    std::mem::take(&mut *gone.lock().unwrap())
+}
+
+/// Puts files back to where they were deleted. Returns where they are now; those
+/// that have left the bin in the meantime are missing.
+pub fn restore(files: &[Recycled]) -> Vec<PathBuf> {
+    let back = |r: &Recycled| {
+        let dir = r.from.parent()?;
+        std::fs::create_dir_all(dir).ok()?;
+        // Never over something that has taken its name.
+        let (stem, ext) = (r.from.file_stem()?.to_string_lossy(), r.from.extension());
+        let ext = ext.map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        let mut others = (2u32..).map(|n| dir.join(format!("{stem} ({n}){ext}")));
+        let to = if r.from.exists() { others.find(|p| !p.exists())? } else { r.from.clone() };
+        std::fs::rename(&r.now, &to).ok()?;
+        // Beside "$Rname" there is an "$Iname" that says where it came from.
+        let name = r.now.file_name()?.to_str()?;
+        if let Some(rest) = name.strip_prefix("$R") {
+            let _ = std::fs::remove_file(r.now.with_file_name(format!("$I{rest}")));
+        }
+        Some(to)
+    };
+    files.iter().filter_map(back).collect()
 }
 
 /// A finished file that only has to be written.
@@ -279,7 +438,8 @@ pub fn edit(owner: HWND, path: &Path) -> bool {
         || execute(owner, w!("open"), &paint, &quoted)
 }
 
-pub fn open_link(owner: HWND, url: &'static str) -> bool {
+/// Only for addresses made here, never for something read from a file.
+pub fn open_link(owner: HWND, url: &str) -> bool {
     execute(owner, w!("open"), &HSTRING::from(url), &HSTRING::new())
 }
 
@@ -618,6 +778,40 @@ fn reg_read(key: PCWSTR, name: PCWSTR, buf: &mut [u8]) -> Option<usize> {
     r.is_ok().then_some(len as usize)
 }
 
+/// Files that open with Mite get an icon of their own in File Explorer: a sheet
+/// with a small Mite on it. Windows has made an entry for the program when the
+/// user chose it; without one there is nothing to do.
+pub fn set_file_icon() {
+    const PROGRAM: PCWSTR = w!("Software\\Classes\\Applications\\mite.exe\\shell\\open\\command");
+    const ICON: PCWSTR = w!("Software\\Classes\\Applications\\mite.exe\\DefaultIcon");
+    let text = |key| {
+        let mut buf = [0u8; 1040];
+        let n = reg_read(key, PCWSTR::null(), &mut buf)?;
+        let wide: Vec<u16> =
+            buf[..n].as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
+        Some(String::from_utf16_lossy(&wide).trim_end_matches('\0').to_owned())
+    };
+    let Ok(own) = std::env::current_exe() else { return };
+    let own = own.display().to_string();
+    // Another copy of the program may be the one that opens files.
+    let ours = |command: String| command.to_lowercase().contains(&own.to_lowercase());
+    // The number is that of the icon in `build.rs`.
+    let icon = format!("\"{own}\",-2");
+    if !text(PROGRAM).is_some_and(ours) || text(ICON).as_ref() == Some(&icon) {
+        return;
+    }
+    let value: Vec<u16> = icon.encode_utf16().chain([0]).collect();
+    let bytes = value.len() as u32 * 2;
+    // SAFETY: the value is as long as is said, and outlives the call.
+    unsafe {
+        let data = Some(value.as_ptr() as *const c_void);
+        let key = HKEY_CURRENT_USER;
+        if RegSetKeyValueW(key, ICON, PCWSTR::null(), REG_SZ.0, data, bytes).is_ok() {
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+        }
+    }
+}
+
 pub fn dark_mode() -> bool {
     let mut v = [0u8; 4];
     let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
@@ -706,5 +900,36 @@ mod tests {
         // A transparent pixel above a half-transparent (premultiplied) black one.
         let p = Pixels { w: 1, h: 2, data: vec![0, 0, 0, 0, 0, 0, 0, 128] };
         assert_eq!(bottom_up_on_white(&p), [127, 127, 127, 0, 255, 255, 255, 0]);
+    }
+
+    /// Leaves nothing in the Recycle Bin.
+    #[test]
+    fn deleted_files_come_back() {
+        // SAFETY: first COM call of this thread.
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        };
+        let dir = std::env::temp_dir().join(format!("mite-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = ["one.txt", "две фотографии.txt"].map(|n| dir.join(n));
+        files.iter().for_each(|f| std::fs::write(f, "old").unwrap());
+        let gone = recycle(HWND::default(), &files);
+        assert_eq!(
+            gone.iter().map(|r| &r.from).collect::<Vec<_>>(),
+            files.iter().collect::<Vec<_>>()
+        );
+        assert!(files.iter().all(|f| !f.exists()) && gone.iter().all(|r| r.now.exists()));
+        // Something else has taken the first name.
+        std::fs::write(&files[0], "new").unwrap();
+        let back = restore(&gone);
+        assert_eq!(back, [dir.join("one (2).txt"), files[1].clone()]);
+        assert!(back.iter().all(|f| std::fs::read(f).unwrap() == b"old"));
+        assert_eq!(std::fs::read(&files[0]).unwrap(), b"new");
+        assert!(gone.iter().all(|r| !r.now.exists()));
+        assert!(restore(&gone).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

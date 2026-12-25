@@ -3,11 +3,13 @@
 //! `window` owns the window and feeds input to `app`, which holds the state.
 //! `ui` and `view` compute where things go, `paint` draws them with `gfx`.
 //! `loader` runs `decode`, `ocr` and `folder` on background threads, and
-//! `shell` talks to the rest of Windows.
+//! `shell` talks to the rest of Windows. `cast` shows files on a TV and `search`
+//! looks for pictures on the web, both with the help of `web`.
 
 #![windows_subsystem = "windows"]
 
 mod app;
+mod cast;
 mod catalog;
 mod decode;
 mod export;
@@ -22,6 +24,7 @@ mod paint;
 mod remembered;
 #[cfg(test)]
 mod scenes;
+mod search;
 mod settings;
 mod shell;
 mod sizes;
@@ -30,6 +33,7 @@ mod trace;
 mod ui;
 mod video;
 mod view;
+mod web;
 mod window;
 
 use std::path::PathBuf;
@@ -107,6 +111,7 @@ fn run(path: Option<PathBuf>) -> Result<()> {
         None => app.open_gallery(Place::Home),
     }
     window::start(hwnd, app, maximized)?;
+    std::thread::spawn(shell::set_file_icon);
     window::message_loop();
     Ok(())
 }

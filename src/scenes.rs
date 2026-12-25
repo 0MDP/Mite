@@ -9,14 +9,16 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 
-use crate::app::{Action, App, Deed, Effect, ICONS_BY, MenuItem, Panel, TextScan, Timer};
+use crate::app::{Action, App, Deed, Does, Effect, ICONS_BY, MenuItem, Panel, TextScan, Timer};
+use crate::cast::Device;
 use crate::catalog::{Group, Place, Sort};
-use crate::decode::Pixels;
+use crate::decode::{self, Pixels};
 use crate::export::Format;
 use crate::field::Edit;
 use crate::gfx::{self, Gfx, Kind};
 use crate::loader::Loader;
 use crate::paint::Theme;
+use crate::search::Engine;
 use crate::settings::{Backdrop, Bars, Settings};
 use crate::ui::{Id, Rect};
 
@@ -273,7 +275,7 @@ fn window_background_can_be_chosen() {
     s.draw("settings");
     s.app.on_wheel(s.app.layout.settings.unwrap().center().0, 300.0, -99.0, false, false);
     s.click(Id::Credit);
-    assert!(s.app.effects.iter().any(|e| matches!(e, Effect::OpenLink(ICONS_BY))));
+    assert!(s.app.effects.iter().any(|e| matches!(e, Effect::OpenLink(u) if u == ICONS_BY)));
     // The default volume follows the pointer.
     let row = crate::ui::volume_track(s.app.layout.rect(Id::DefaultVolume).unwrap());
     s.app.on_mouse_down(row.x + row.w * 0.25, row.center().1);
@@ -1124,8 +1126,40 @@ fn several_files() {
     s.draw("several menu");
     s.app.act(Action::Escape);
     s.app.effects.clear();
+    let recycles = |s: &Scene, files: &[PathBuf]| {
+        s.app.effects.iter().any(|e| matches!(e, Effect::Recycle(f) if f == files))
+    };
+    // Several are asked about, until one does not want that any more.
     s.app.act(Action::Delete);
-    assert!(s.app.effects.iter().any(|e| matches!(e, Effect::Recycle(f) if *f == two)));
+    assert!(s.app.question.is_some() && !recycles(&s, &two));
+    s.hover(Id::NotAgain);
+    s.draw("question");
+    s.app.on_mouse_move(5.0, 300.0);
+    s.app.on_mouse_down(5.0, 300.0);
+    s.app.on_mouse_up(5.0, 300.0);
+    assert!(s.app.question.is_none() && !recycles(&s, &two) && s.app.chosen_count() == 2);
+    s.app.act(Action::Delete);
+    s.click(Id::NotAgain);
+    s.draw("question ticked");
+    s.click(Id::Yes);
+    assert!(s.app.question.is_none() && recycles(&s, &two) && !s.app.ask_delete);
+    s.app.effects.clear();
+    s.app.act(Action::Delete);
+    assert!(recycles(&s, &two));
+    s.app.act(Action::AskDelete);
+
+    // Undoing goes back step by step.
+    s.app.act(Action::Undo);
+    assert!(has_toast(&s, s.app.s.nothing_deleted));
+    let gone = |n: usize| crate::shell::Recycled { from: two[n].clone(), now: "x".into() };
+    s.app.on_recycled(vec![gone(0)]);
+    s.app.on_recycled(vec![gone(1)]);
+    s.app.act(Action::Undo);
+    let restores = |e: &Effect| matches!(e, Effect::Restore(f) if *f == [gone(1)]);
+    assert!(s.app.effects.iter().any(restores));
+    s.app.on_restored(&two[1..]);
+    assert!(has_toast(&s, s.app.s.restored));
+    s.app.toast = None;
     s.app.on_deleted(&two[0]);
     assert_eq!(s.app.chosen_count(), 1);
     s.app.act(Action::Escape);
@@ -1199,17 +1233,17 @@ fn picture_has_a_menu() {
     assert!(s.app.menu.is_none());
     assert!(s.app.effects.iter().any(|e| matches!(e, Effect::CopyText(..))));
 
-    // The programs are listed where the menu was, not at the button.
+    // The programs are listed beside the menu, not at the button.
     s.app.on_right_click(center.0, center.1);
     let menu = s.app.menu.as_ref().unwrap();
-    let at = (menu.rect.x, menu.rect.y);
+    let edge = menu.rect.right();
     let i = menu.items.iter().position(|i| i.action == Action::OpenWithMenu).unwrap();
     let (x, y) = menu.row(i).center();
     s.app.on_mouse_down(x, y);
     s.app.on_mouse_up(x, y);
     s.app.show_handlers(Vec::new());
     let menu = s.app.menu.as_ref().unwrap();
-    assert_eq!((menu.rect.x, menu.rect.y), at);
+    assert!((menu.rect.x - edge).abs() < 10.0 && menu.parent.is_some());
 }
 
 #[test]
@@ -1479,4 +1513,277 @@ fn paths_are_typed() {
     let pictures = &crate::shell::usual_folders()[0];
     let label = pictures.as_ref().map(|dir| s.app.folder_label(dir).0);
     assert!(label.is_none_or(|l| l == s.app.s.pictures));
+}
+
+fn row_of(app: &App, action: Action) -> (f32, f32) {
+    let menu = app.menu.as_ref().expect("no menu");
+    menu.row(menu.items.iter().position(|i| i.action == action).unwrap()).center()
+}
+
+fn has_toast(s: &Scene, text: &str) -> bool {
+    s.app.toast.as_deref().is_some_and(|t| t.contains(text))
+}
+
+#[test]
+fn searching_the_web() {
+    let folder = Folder::new("web");
+    let mut s = Scene::new(&folder.file(3), true, Backdrop::Mica);
+    let center = s.app.layout.canvas.center();
+    s.app.on_right_click(center.0, center.1);
+    // Resting on the item is enough.
+    let (x, y) = row_of(&s.app, Action::SearchMenu);
+    s.app.on_mouse_move(x, y);
+    s.app.on_timer(Timer::Tip);
+    let menu = s.app.menu.as_ref().unwrap();
+    assert_eq!(menu.items.len(), 3);
+    assert!(menu.parent.is_some() && menu.rect.x > center.0 && menu.rect.contains(menu.rect.x, y));
+    s.draw("menu search");
+
+    // Resting on another one brings the first menu back, and so does Escape.
+    let parent = s.app.menu.as_ref().unwrap().parent.as_ref().unwrap();
+    let other = parent.row(parent.items.len() - 1).center();
+    let lit = |s: &Scene| s.app.menu.as_ref().unwrap().parent.as_ref().unwrap().selected;
+    let before = lit(&s);
+    s.app.effects.clear();
+    s.app.on_mouse_move(other.0, other.1);
+    // The item is lit at once; the menu waits a moment, but only for this one.
+    assert!(lit(&s) != before && lit(&s).is_some());
+    s.draw("menu search other");
+    s.app.on_mouse_move(other.0 + 3.0, other.1);
+    let waits = |s: &Scene| {
+        let waits = |e: &&Effect| matches!(e, Effect::SetTimer(Timer::Menu, _));
+        s.app.effects.iter().filter(waits).count()
+    };
+    assert_eq!(waits(&s), 1);
+    s.app.on_timer(Timer::Menu);
+    let menu = s.app.menu.as_ref().unwrap();
+    assert!(menu.parent.is_none() && menu.selected == Some(menu.items.len() - 1));
+
+    // The same if the pointer leaves the menus, even the window. On the way over
+    // other items nothing closes.
+    for away in [Some((5.0, 400.0)), None] {
+        s.app.on_mouse_move(x, y);
+        s.app.on_timer(Timer::Tip);
+        let inside = s.app.menu.as_ref().unwrap().rect.center();
+        s.app.on_mouse_move(other.0, other.1);
+        s.app.on_mouse_move(inside.0, inside.1);
+        s.app.on_timer(Timer::Menu);
+        assert!(s.app.menu.as_ref().unwrap().parent.is_some());
+        match away {
+            Some((x, y)) => s.app.on_mouse_move(x, y),
+            None => s.app.on_mouse_leave(),
+        }
+        s.app.on_timer(Timer::Menu);
+        let menu = s.app.menu.as_ref().unwrap();
+        assert!(menu.parent.is_none() && menu.selected.is_none());
+    }
+    s.app.on_mouse_down(x, y);
+    s.app.on_mouse_up(x, y);
+    s.app.act(Action::Escape);
+    assert!(s.app.menu.as_ref().unwrap().parent.is_none());
+
+    s.app.on_mouse_down(x, y);
+    s.app.on_mouse_up(x, y);
+    let (x, y) = row_of(&s.app, Action::FindWith(Engine::Bing));
+    s.app.on_mouse_down(x, y);
+    s.app.on_mouse_up(x, y);
+    assert!(s.app.menu.is_none());
+    s.wait(|a| a.effects.iter().any(|e| matches!(e, Effect::OpenLink(_))));
+    let local = |e: &Effect| matches!(e, Effect::OpenLink(u) if u.starts_with("http://127.0.0.1:"));
+    assert!(s.app.effects.iter().any(local));
+}
+
+#[test]
+fn showing_on_a_tv() {
+    let folder = Folder::new("tv");
+    let mut s = Scene::new(&folder.file(3), true, Backdrop::Mica);
+    s.app.effects.clear();
+    s.click(Id::Cast);
+    assert!(s.app.effects.iter().any(|e| matches!(e, Effect::LookForDevices)));
+    s.draw("menu cast looking");
+    for name in ["Гостиная", "Kitchen TV"] {
+        s.app.on_device(Device::nowhere(name));
+        s.app.on_device(Device::nowhere(name));
+    }
+    let menu = s.app.menu.as_ref().unwrap();
+    assert_eq!(menu.items.len(), 3);
+    assert!(menu.rect.bottom() < s.app.layout.rect(Id::Cast).unwrap().y);
+    let (x, y) = row_of(&s.app, Action::CastTo(1));
+    s.app.on_mouse_down(x, y);
+    s.app.on_mouse_up(x, y);
+    assert!(s.app.tv.is_on() && has_toast(&s, "Kitchen TV"));
+    s.click(Id::Cast);
+    s.draw("menu cast");
+    s.app.act(Action::Escape);
+    // There is nobody.
+    s.wait(|a| !a.tv.is_on());
+    assert!(has_toast(&s, s.app.s.no_connection));
+}
+
+#[test]
+fn filmstrip_has_a_handle() {
+    let folder = Folder::new("grip");
+    let mut s = Scene::new(&folder.file(25), true, Backdrop::Mica);
+    let before = s.app.layout.film.unwrap();
+    let (x, y) = s.hover(Id::FilmGrip).center();
+    assert!(y < before.y && x > before.center().0);
+    s.draw("grip");
+    s.app.on_mouse_down(x, y);
+    s.app.on_mouse_move(x, y - 60.0);
+    s.app.on_mouse_up(x, y - 60.0);
+    let film = s.app.layout.film.unwrap();
+    assert!((film.h - before.h - 60.0).abs() < 1.0, "{} {}", film.h, before.h);
+    assert_eq!(film.bottom(), before.bottom());
+    s.settle();
+    s.draw("grip up");
+    // A click brings back the usual height, another one the largest.
+    s.click(Id::FilmGrip);
+    assert_eq!(s.app.layout.film.unwrap().h, before.h);
+    s.click(Id::FilmGrip);
+    assert!(s.app.layout.film.unwrap().h > film.h);
+    assert_eq!(s.app.current, Some(folder.file(25)));
+}
+
+#[test]
+fn information_about_a_photo() {
+    let folder = Folder::new("info");
+    let photo = folder.0.join("picture 03 photo.jpg");
+    // SAFETY: first COM call of this thread.
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let wic = decode::factory().unwrap();
+    std::fs::write(&photo, decode::tests::photo(&wic, painting(5, 1500, 1000))).unwrap();
+    for dark in [true, false] {
+        let mut s = Scene::new_with(&photo, dark, PICTURES + 1);
+        s.app.act(Action::Info);
+        s.wait(|a| a.exif.is_some());
+        s.settle();
+        let panel = s.app.layout.panel.unwrap();
+        let find = |s: &Scene, wanted: &dyn Fn(&Does) -> bool| {
+            let x = panel.x + 60.0;
+            let ys = (0..panel.h as i32).map(|y| panel.y + y as f32);
+            let there = |y: &f32| s.app.fact_at(x, *y).is_some_and(|d| wanted(&d));
+            let y = ys.clone().find(there)?;
+            Some((x, y + 5.0))
+        };
+        let click = |s: &mut Scene, (x, y): (f32, f32)| {
+            s.app.effects.clear();
+            s.app.on_mouse_move(x, y);
+            assert!(s.app.points_at_fact());
+            s.app.on_mouse_down(x, y);
+            s.app.on_mouse_up(x, y);
+            std::mem::take(&mut s.app.effects)
+        };
+        let name = find(&s, &|d| matches!(d, Does::Copy(_))).unwrap();
+        let done = click(&mut s, name);
+        let copied =
+            |e: &Effect| matches!(e, Effect::CopyText(t, _) if t == "picture 03 photo.jpg");
+        assert!(done.iter().any(copied));
+        s.app.toast = None;
+        s.draw(if dark { "info dark" } else { "info light" });
+        // Wider, everything about the camera fits into one row.
+        let height = s.app.info(s.app.gfx.as_ref()).height;
+        let (x, y) = s.hover(Id::PanelEdge).center();
+        s.app.on_mouse_down(x, y);
+        s.app.on_mouse_move(x - 150.0, y);
+        s.app.on_mouse_up(x - 150.0, y);
+        assert!((s.app.layout.panel.unwrap().w - panel.w - 150.0).abs() < 0.1);
+        assert!(s.app.info(s.app.gfx.as_ref()).height < height - 40.0);
+        s.settle();
+        s.draw(if dark { "info wide" } else { "info wide light" });
+        s.app.on_mouse_move(x - 150.0, y);
+        s.app.on_mouse_down(x - 150.0, y);
+        s.app.on_mouse_move(x, y);
+        s.app.on_mouse_up(x, y);
+        s.app.on_wheel(panel.x + 60.0, panel.center().1, -50.0, false, false);
+        s.draw(if dark { "info dark end" } else { "info light end" });
+        let map = find(&s, &|d| matches!(d, Does::Map(..))).unwrap();
+        let done = click(&mut s, map);
+        let link = |e: &Effect| matches!(e, Effect::OpenLink(u) if u.contains("mlat=55.755000"));
+        assert!(done.iter().any(link));
+        let folder = find(&s, &|d| matches!(d, Does::Reveal(_))).unwrap();
+        let done = click(&mut s, folder);
+        assert!(done.iter().any(|e| matches!(e, Effect::Reveal(p) if *p == photo)));
+        s.app.effects.clear();
+        s.click(Id::PanelCopy);
+        let all = |e: &Effect| matches!(e, Effect::CopyText(t, _) if t.contains("EOS R5") && t.contains("f/2"));
+        assert!(s.app.effects.iter().any(all));
+    }
+}
+
+#[test]
+fn tiny_pictures_in_the_gallery() {
+    let folder = Folder::new("tiny");
+    let mut s = Scene::new(&folder.file(3), true, Backdrop::Mica);
+    s.app.act(Action::Gallery);
+    s.wait(|a| a.gallery.files().len() == PICTURES);
+    let (x, y) = s.app.layout.canvas.center();
+    s.app.on_wheel(x, y, -30.0, false, true);
+    s.settle();
+    assert_eq!(s.app.look.size, 44.0);
+    s.draw("gallery tiny");
+    s.click(Id::Bug);
+    assert!(
+        s.app
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::OpenLink(u) if u.ends_with("/Mite/issues")))
+    );
+}
+
+#[test]
+fn preview_can_be_enlarged() {
+    let folder = Folder::new("preview");
+    let mut s = Scene::new(&folder.file(3), true, Backdrop::Mica);
+    s.app.act(Action::SaveAs);
+    s.wait(|a| a.export.as_ref().is_some_and(|e| e.is_ready()));
+    let whole = s.app.preview_place().unwrap();
+    let (x, y) = s.app.layout.dialog.unwrap().preview.center();
+    let zoomed = |s: &Scene| s.app.preview_place().unwrap().w / whole.w;
+    // With Ctrl it would leaf, and there is nothing to leaf through.
+    s.app.on_wheel(x, y, 5.0, false, true);
+    assert_eq!(zoomed(&s), 1.0);
+    s.app.wheel_leafs = true;
+    s.app.on_wheel(x, y, 5.0, false, true);
+    s.settle();
+    assert!(zoomed(&s) > 2.9);
+    s.app.on_mouse_move(x, y);
+    s.app.on_mouse_down(x, y);
+    s.app.on_mouse_move(x + 40.0, y);
+    s.app.on_mouse_up(x + 40.0, y);
+    assert!((s.app.preview_place().unwrap().center().0 - whole.center().0 - 40.0).abs() < 0.1);
+    s.draw("save enlarged");
+    // Another size shows the same part.
+    let before = s.app.preview_place().unwrap();
+    s.click(Id::Percent(50));
+    s.wait(|a| a.export.as_ref().is_some_and(|e| e.is_ready()));
+    assert_eq!(s.app.preview_place().unwrap(), before);
+    s.click(Id::PreviewFit);
+    assert!(s.app.preview_place().unwrap().w <= whole.w);
+    assert!(s.app.export.as_ref().unwrap().view.fit);
+}
+
+#[test]
+fn gifs_move_in_the_filmstrip() {
+    let folder = Folder::new("film gif");
+    // SAFETY: first COM call of this thread.
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    // Two frames of one pixel.
+    let frame = |color: u8| {
+        let (time, image) = ([0x21, 0xf9, 4, 0, 5, 0, 0, 0], [0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0]);
+        let data = [2, 2, if color == 0 { 0x44 } else { 0x4c }, 1, 0];
+        [&time[..], &image, &data].concat()
+    };
+    let head = [&b"GIF89a"[..], &[1, 0, 1, 0, 0x80, 0, 0, 255, 0, 0, 0, 0, 255]].concat();
+    let gif = folder.0.join("picture 03 moving.gif");
+    std::fs::write(&gif, [head, frame(0), frame(1), vec![0x3b]].concat()).unwrap();
+    let mut s = Scene::new_with(&folder.file(3), true, PICTURES + 1);
+    s.wait(|a| a.is_moving(&gif));
+    s.draw("film gif");
+    s.app.effects.clear();
+    s.app.act(Action::Autoplay);
+    let waits =
+        |s: &Scene| s.app.effects.iter().any(|e| matches!(e, Effect::SetTimer(Timer::Moving, _)));
+    assert!(!waits(&s));
+    s.app.act(Action::Autoplay);
+    assert!(waits(&s));
 }

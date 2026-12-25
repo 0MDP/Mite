@@ -6,26 +6,29 @@
 //! back to our own window while they run.
 
 mod address;
+mod deletion;
 mod export;
+mod info;
+mod outside;
 
 use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::UI::Shell::IAssocHandler;
 
 use crate::catalog::{Filters, Group, How, Known, Listing, Place, Query, Sort, within};
-use crate::decode::{Decoded, Exif, Frame, Orientation, Pixels};
+use crate::decode::{Decoded, Exif, Frame, Orientation, Pixels, Tones};
 use crate::field::{Edit, Field};
 use crate::folder::{self, Entry};
 use crate::gallery::{Gallery, Look, SIZE, SIZES};
 use crate::gfx::{Font, Gfx, Icon, Symbol, Texture};
 use crate::i18n::Strings;
-use crate::loader::{Done, Job, Loader, MOVING_THREADS, Shot, THUMBS};
+use crate::loader::{Done, Job, Loader, MOVING_THREADS, Shot, THUMBS, TINY};
 use crate::paint::Theme;
+use crate::search::Engine;
 use crate::settings::{Backdrop, Bars, Settings};
 use crate::strip::Strip;
 use crate::ui::{self, Id, Layout, Rect};
@@ -33,7 +36,12 @@ use crate::video::Player;
 use crate::view::{self, Stage, View};
 use crate::{ocr, shell, sizes};
 pub use address::{MAX_RECENT, shortened};
+pub use deletion::Question;
 pub use export::{Export, PERCENTS, Step};
+#[cfg(test)]
+pub use info::Does;
+pub use info::{Block, INFO_TOP};
+use outside::Tv;
 
 /// Pictures decoded ahead on either side of the current one.
 const PREFETCH: usize = 2;
@@ -62,6 +70,8 @@ const AWAKE: Duration = Duration::from_secs(20);
 const SLIDE_TIME: Duration = Duration::from_secs(4);
 const TOAST_TIME: Duration = Duration::from_millis(1800);
 const TIP_DELAY: Duration = Duration::from_millis(550);
+/// The same until a menu opens beside another one.
+const MENU_DELAY: Duration = Duration::from_millis(260);
 /// How long the full-screen controls stay after the pointer stops.
 const CONTROLS_TIME: Duration = Duration::from_millis(2500);
 /// The same once the pointer has left the video.
@@ -79,15 +89,17 @@ pub enum Timer {
     Toast,
     Play,
     Slow,
-    /// The next frame of a GIF in the gallery.
+    /// The next frame of a GIF in the gallery or the filmstrip.
     Moving,
     Caret,
     /// Get the videos next to the current file ready.
     Prepare,
+    /// The pointer has left the menu that another one opened.
+    Menu,
 }
 
 impl Timer {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Animation,
         Self::Slide,
         Self::Tip,
@@ -98,6 +110,7 @@ impl Timer {
         Self::Moving,
         Self::Caret,
         Self::Prepare,
+        Self::Menu,
     ];
 }
 
@@ -112,6 +125,8 @@ pub enum Effect {
     Capture(bool),
     ShowOpenDialog,
     Recycle(Vec<PathBuf>),
+    /// Bring files back, and tell `on_restored`.
+    Restore(Vec<shell::Recycled>),
     /// Let the user drag files to another program.
     DragOut(Vec<PathBuf>),
     /// Let the user choose a folder and give it to `exclude`.
@@ -135,7 +150,8 @@ pub enum Effect {
     /// With the pixels, if it is a single picture.
     CopyFiles(Vec<PathBuf>, Option<Pixels>),
     /// Open a page in the browser.
-    OpenLink(&'static str),
+    OpenLink(String),
+    LookForDevices,
     /// Open a video, start it if videos start at once, and give it to `on_player`.
     Play(PathBuf),
     /// Open a video without playing it and give it to `on_prepared`.
@@ -154,6 +170,17 @@ pub enum Action {
     OpenWithMenu,
     OpenWith(usize),
     ChooseApp,
+    /// Where to search the web for the picture.
+    SearchMenu,
+    FindWith(Engine),
+    /// The devices files can be shown on.
+    CastMenu,
+    LookAgain,
+    CastTo(usize),
+    StopCasting,
+    WirelessDisplay,
+    /// Opens the page where problems are reported.
+    Issues,
     OpenFile,
     Copy,
     CopyPath,
@@ -201,6 +228,13 @@ pub enum Action {
     ZoomSlider,
     /// Videos start as soon as they are opened, or wait.
     Autoplay,
+    /// Whether deleting several files has to be confirmed.
+    AskDelete,
+    /// What to do about the question on screen.
+    Answer(bool),
+    NotAgain,
+    /// Brings back what was deleted last.
+    Undo,
     /// Asks for a folder that no gallery is to show.
     Exclude,
     /// Shows the excluded folder with this number again.
@@ -280,6 +314,8 @@ pub struct Picture {
     pub full: bool,
     /// Brightness along the edges, if it was looked at.
     edge: Option<f32>,
+    /// Of photos, for the information about them.
+    pub tones: Option<Tones>,
     animation: Option<Animation>,
 }
 
@@ -328,6 +364,12 @@ pub struct Menu {
     pub tip: bool,
     pub items: Vec<MenuItem>,
     pub selected: Option<usize>,
+    /// The menu beside it, from which it was opened.
+    pub parent: Option<Box<Menu>>,
+    /// The item of that menu which leads to this one.
+    from: usize,
+    /// The pointer is elsewhere, so this one is about to close.
+    leaving: bool,
     /// Height of all items together, and how far they are scrolled.
     height: f32,
     scroll: f32,
@@ -335,6 +377,7 @@ pub struct Menu {
 
 /// Their licence asks for a link in the application.
 pub const ICONS_BY: &str = "https://icons8.com";
+pub const ISSUES: &str = "https://github.com/0MDP/Mite/issues";
 
 pub const MENU_ROW: f32 = 36.0;
 pub const MENU_PAD: f32 = 5.0;
@@ -356,8 +399,22 @@ impl Menu {
         Rect { y, h: MENU_ROW, ..all }
     }
 
+    fn covers(&self, x: f32, y: f32) -> bool {
+        self.rect.contains(x, y) || self.parent.as_ref().is_some_and(|p| p.covers(x, y))
+    }
+
+    /// Another item of the menu beside it.
+    fn other_in_parent(&self, x: f32, y: f32) -> Option<usize> {
+        let p = self.parent.as_ref().filter(|_| !self.rect.contains(x, y))?;
+        p.at(x, y).filter(|i| *i != self.from)
+    }
+
     fn scroll_to(&mut self, scroll: f32) {
         self.scroll = scroll.clamp(0.0, (self.height - self.rect.h).max(0.0));
+    }
+
+    fn leads_on(&self, index: usize) -> bool {
+        self.items[index].action.leads_on()
     }
 
     fn at(&self, x: f32, y: f32) -> Option<usize> {
@@ -388,6 +445,19 @@ enum Drag {
     Volume,
     DefaultVolume,
     Quality,
+    /// The picture in the window for saving.
+    Preview {
+        from: (f32, f32),
+    },
+    /// Holds the edge of the panel this far from where it is.
+    PanelEdge {
+        grip: f32,
+    },
+    /// The handle of the filmstrip, taken at this height of the strip and `y`.
+    FilmGrip {
+        from: (f32, f32),
+        moved: bool,
+    },
 }
 
 /// Part of the path above a gallery.
@@ -532,6 +602,7 @@ pub struct App {
     pub filmstrip: bool,
     /// The height it is to have, if the window has room for that.
     film_h: f32,
+    panel_w: f32,
     pub film_scroll: f32,
     film_target: f32,
     pub panel: Option<Panel>,
@@ -539,12 +610,20 @@ pub struct App {
     pub text: TextScan,
     /// Number of frames of videos that were read so far.
     shots: u64,
+    /// The same for the web.
+    finds: u64,
     pub text_scroll: f32,
     pub menu: Option<Menu>,
-    /// Where the menu was from which the next one is opened.
-    beside: Option<(f32, f32)>,
+    /// The menu beside which the next one is to open.
+    beside: Option<Menu>,
+    pub tv: Tv,
     /// A picture is about to be saved in another format or size.
     pub export: Option<Export>,
+    /// Whether to delete several files, and whether that is asked at all.
+    pub question: Option<Question>,
+    pub ask_delete: bool,
+    /// What can be brought back, the last at the end.
+    recycled: Vec<Vec<shell::Recycled>>,
     /// Files are being replaced; what is in the folder has to wait.
     saving: bool,
     programs: Vec<Program>,
@@ -642,16 +721,22 @@ impl App {
             view: View::default(),
             filmstrip: settings.filmstrip,
             film_h: settings.film_h,
+            panel_w: settings.panel_w,
             film_scroll: 0.0,
             film_target: 0.0,
             panel: None,
             exif: None,
             text: TextScan::None,
             shots: 0,
+            finds: 0,
             text_scroll: 0.0,
             menu: None,
             beside: None,
+            tv: Tv::default(),
             export: None,
+            question: None,
+            ask_delete: settings.ask_delete,
+            recycled: Vec::new(),
             saving: false,
             programs: Vec::new(),
             mouse: None,
@@ -684,6 +769,8 @@ impl App {
             how: self.how.clone(),
             look: self.look,
             film_h: self.film_h,
+            panel_w: self.panel_w,
+            ask_delete: self.ask_delete,
             volume: self.default_volume,
             volumes: self.volumes.clone(),
             autoplay: self.autoplay,
@@ -723,6 +810,11 @@ impl App {
             film_h: self.film_height(),
             film_length: self.strip.length(),
             panel: self.panel.is_some(),
+            panel_w: self.panel_w,
+            panel_copy: match (self.panel, &self.text) {
+                (Some(Panel::Text), TextScan::Done(lines)) => !lines.is_empty(),
+                (panel, _) => panel == Some(Panel::Info),
+            },
             settings: self.panel == Some(Panel::Settings),
             settings_scroll: self.settings_scroll,
             excluded: self.excluded.len(),
@@ -750,6 +842,12 @@ impl App {
             let (w, h) = (self.width(), self.height());
             ui::dialog(&mut self.layout, w, h, e.format, &PERCENTS);
         }
+        if self.question.is_some() {
+            let (w, h) = (self.width(), self.height());
+            let buttons = [self.s.cancel, self.s.delete_all].map(|s| label(s, 40.0).max(96.0));
+            ui::question(&mut self.layout, w, h, buttons);
+        }
+        self.fit_preview();
         self.settings_scroll = self.settings_scroll.min(self.layout.settings_room);
         self.dirty = true;
         if self.browsing {
@@ -776,10 +874,13 @@ impl App {
 
     /// Makes the filmstrip larger or smaller; what is at `x` stays there.
     fn zoom_film(&mut self, ticks: f32, x: f32) {
-        let Some(film) = self.layout.film.filter(|_| !self.files.is_empty()) else { return };
-        let (least, most) = (*ui::FILM_HS.start(), *ui::FILM_HS.end());
         // Goes on from what is seen: more than fits would only be made up for.
-        self.film_h = (self.film_height() * 1.12f32.powf(ticks)).clamp(least, most);
+        self.resize_film(self.film_height() * 1.12f32.powf(ticks), x);
+    }
+
+    fn resize_film(&mut self, h: f32, x: f32) {
+        let Some(film) = self.layout.film.filter(|_| !self.files.is_empty()) else { return };
+        self.film_h = h.clamp(*ui::FILM_HS.start(), *ui::FILM_HS.end());
         self.film_h = self.film_height();
         let far = |i: &usize| {
             let (middle, _) = self.strip.cell(film, self.film_target, *i).center();
@@ -792,6 +893,16 @@ impl App {
             self.film_target = self.strip.clamp(film, self.strip.middle(held) - at);
             self.film_scroll = self.film_target;
         }
+        self.load();
+    }
+
+    /// Puts the left edge of the panel at `x`.
+    fn resize_panel(&mut self, x: f32) {
+        let Some(p) = self.layout.panel else { return };
+        let most = ui::panel_most(self.width());
+        self.panel_w = (p.right() - x).clamp(*ui::PANEL_WS.start(), most);
+        self.relayout();
+        self.text_scroll = self.text_scroll.min(self.text_room());
         self.load();
     }
 
@@ -905,7 +1016,12 @@ impl App {
 
     pub fn stage(&self) -> Option<Stage> {
         let (w, h) = self.shown_size()?;
-        Some(Stage { image: (w as f32, h as f32), viewport: self.layout.canvas, dpi: self.scale })
+        Some(Stage {
+            image: (w as f32, h as f32),
+            viewport: self.layout.canvas,
+            dpi: self.scale,
+            max_fit: view::MAX_FIT_ZOOM,
+        })
     }
 
     pub fn index(&self) -> Option<usize> {
@@ -940,6 +1056,7 @@ impl App {
         self.aspects.clear();
         self.source = None;
         self.end_search();
+        self.question = None;
         self.leave_gallery();
         self.queue(Job::Folder(path.clone()), false);
         self.show(path);
@@ -959,6 +1076,7 @@ impl App {
         }
         self.stop_typing();
         self.end_export();
+        self.question = None;
         self.text = TextScan::None;
         self.menu = None;
         self.drag = None;
@@ -1563,13 +1681,16 @@ impl App {
         let was_video = self.is_video();
         self.current = Some(path.clone());
         self.text = TextScan::None;
-        self.text_scroll = 0.0;
+        if self.panel != Some(Panel::Info) {
+            self.text_scroll = 0.0;
+        }
         if self.panel == Some(Panel::Text) {
             self.panel = None;
             self.relayout();
         }
         self.drag = None;
         self.menu = None;
+        self.cast_current();
         self.view = View::default();
         if let Some(stage) = self.stage() {
             self.view.reset(&stage);
@@ -1612,7 +1733,7 @@ impl App {
         let ready = self.prepared.iter().position(|p| self.current.as_ref() == Some(&p.path));
         if let Some(i) = ready.filter(|_| play) {
             let mut player = self.prepared.swap_remove(i);
-            player.set_volume(self.volume, self.muted);
+            player.set_volume(self.volume, self.is_silent());
             player.play(self.autoplay);
             self.waited = false;
             self.effects.push(Effect::StopTimer(Timer::Play));
@@ -1670,7 +1791,7 @@ impl App {
             // One has been faster.
             if self.video.is_none() && self.can_play && !self.browsing {
                 let player = player.map(|mut p| {
-                    p.set_volume(self.volume, self.muted);
+                    p.set_volume(self.volume, self.is_silent());
                     p.play(self.autoplay);
                     p
                 });
@@ -1718,7 +1839,7 @@ impl App {
         }
         match player {
             Ok(p) => {
-                p.set_volume(self.volume, self.muted);
+                p.set_volume(self.volume, self.is_silent());
                 self.video = Some(p);
             }
             Err(e) => self.video_failed(path, e.message().to_string()),
@@ -1755,6 +1876,7 @@ impl App {
                 size,
                 orientation: Orientation::default(),
                 edge: None,
+                tones: None,
                 format: folder::video_format(&path),
                 bytes: meta.as_ref().map_or(0, |m| m.len()),
                 modified: meta.and_then(|m| m.modified().ok()),
@@ -1854,7 +1976,7 @@ impl App {
 
     fn tell_volume(&self) {
         if let Some(v) = &self.video {
-            v.set_volume(self.volume, self.muted);
+            v.set_volume(self.volume, self.is_silent());
         }
     }
 
@@ -1900,8 +2022,17 @@ impl App {
 
     fn end_drag(&mut self) -> bool {
         let drag = self.drag.take();
-        if let (Some(Drag::Seek { playing: true }), Some(v)) = (&drag, &mut self.video) {
-            v.play(true);
+        if let Some(Drag::Seek { playing }) = drag {
+            if let Some(v) = self.video.as_mut().filter(|_| playing) {
+                v.play(true);
+            }
+            self.cast_seek();
+        }
+        if let Some(Drag::FilmGrip { moved: false, .. }) = drag {
+            // Only a click: up as far as possible, or back.
+            let usual = self.film_height() > ui::FILM_H + 2.0;
+            let to = if usual { ui::FILM_H } else { *ui::FILM_HS.end() };
+            self.resize_film(to, self.layout.film.map_or(0.0, |f| f.center().0));
         }
         drag.is_some()
     }
@@ -1974,41 +2105,59 @@ impl App {
         self.load_moving();
     }
 
-    // ---- GIFs in the gallery ----
+    // ---- GIFs in the gallery and the filmstrip ----
 
-    /// Has the visible GIFs decoded, a few at a time, and forgets distant ones.
+    /// The GIFs that can be seen, or are about to be, and where they are. Those of
+    /// the filmstrip play only if videos do as well.
+    fn gifs(&self, coming: bool) -> Vec<(PathBuf, Rect)> {
+        let is_gif = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+        let mut out = Vec::new();
+        if self.browsing {
+            let g = &self.gallery;
+            for i in g.visible(if coming { g.target } else { g.scroll }) {
+                let path = &g.files()[i].path;
+                if is_gif(path) {
+                    out.push((path.clone(), g.cell(i)));
+                }
+            }
+        } else if let Some(film) = self.layout.film.filter(|_| self.autoplay) {
+            let scroll = if coming { self.film_target } else { self.film_scroll };
+            for i in self.strip.visible(film, scroll) {
+                // The files may have changed a moment ago.
+                let path = self.files.get(i).map(|e| &e.path).filter(|p| is_gif(p));
+                out.extend(path.map(|p| (p.clone(), self.strip.cell(film, scroll, i))));
+            }
+        }
+        out
+    }
+
+    /// Has them decoded, a few at a time, and forgets distant ones.
     fn load_moving(&mut self) {
-        let g = &self.gallery;
-        let is_gif = |i: &usize| {
-            g.files()[*i].path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"))
-        };
-        let seen: Vec<usize> = g.visible(g.target).filter(is_gif).collect();
-        let near: HashSet<&Path> =
-            g.nearby(g.target).filter(is_gif).map(|i| g.files()[i].path.as_path()).collect();
-        self.moving.retain(|p, _| near.contains(p.as_path()));
+        let seen = self.gifs(true);
+        if self.browsing {
+            let g = &self.gallery;
+            let near = g.nearby(g.target).map(|i| g.files()[i].path.as_path());
+            let near: HashSet<&Path> = near.collect();
+            self.moving.retain(|p, _| near.contains(p.as_path()));
+        }
         let mut total: usize = self.moving.values().map(|m| m.bytes()).sum();
         if total > MAX_MOVING {
-            let seen: HashSet<&Path> = seen.iter().map(|i| g.files()[*i].path.as_path()).collect();
-            self.moving.retain(|p, _| seen.contains(p.as_path()));
+            self.moving.retain(|p, _| seen.iter().any(|(s, _)| s == p));
             total = self.moving.values().map(|m| m.bytes()).sum();
         }
         let mut busy = self.pending.iter().filter(|j| matches!(j, Job::Moving(..))).count();
-        let mut wanted = Vec::new();
-        for i in seen {
+        for (path, cell) in seen {
             if busy >= MOVING_THREADS || total > MAX_MOVING {
                 break;
             }
-            let (cell, path) = (g.cell(i), &g.files()[i].path);
             let sharp = cell.w.max(cell.h) * self.scale * 0.75 <= THUMBS[0] as f32;
             let side = if sharp { THUMBS[0] } else { THUMBS[1] };
-            let job = Job::Moving(path.clone(), side);
-            if self.moving.get(path).is_none_or(|m| m.side < side) && !self.pending.contains(&job) {
+            let known = self.moving.get(&path).is_some_and(|m| m.side >= side);
+            let job = Job::Moving(path, side);
+            if !known && !self.pending.contains(&job) {
                 busy += 1;
-                wanted.push(job);
+                self.queue(job, false);
             }
-        }
-        for job in wanted {
-            self.queue(job, false);
         }
         self.move_on();
     }
@@ -2016,13 +2165,12 @@ impl App {
     /// Shows the frames that are due and waits for the next one.
     fn move_on(&mut self) {
         self.effects.push(Effect::StopTimer(Timer::Moving));
-        let Some(gfx) = self.gfx.as_ref().filter(|_| self.browsing && !self.minimized) else {
-            return;
-        };
+        let seen = self.gifs(false);
+        let Some(gfx) = self.gfx.as_ref().filter(|_| !self.minimized) else { return };
         let now = Instant::now();
         let mut next: Option<Instant> = None;
-        for i in self.gallery.visible(self.gallery.scroll) {
-            let Some(m) = self.moving.get_mut(&self.gallery.files()[i].path) else { continue };
+        for (path, _) in seen {
+            let Some(m) = self.moving.get_mut(&path) else { continue };
             if m.frames.is_empty() {
                 continue;
             }
@@ -2074,7 +2222,8 @@ impl App {
             // What does not fit into the cell is cut off.
             let longest = w.max(h) * (cell.w / w.max(1.0)).max(cell.h / h.max(1.0));
             let needed = longest * self.scale * 0.85;
-            let side = THUMBS.into_iter().find(|s| *s as f32 >= needed).unwrap_or(THUMBS[2]);
+            let mut sides = [TINY].into_iter().chain(THUMBS);
+            let side = sides.find(|s| *s as f32 >= needed).unwrap_or(THUMBS[2]);
             // Windows had nothing larger the last time.
             let small = (w.max(h) as i32) < t.have * 9 / 10;
             if side > t.asked && !small {
@@ -2125,6 +2274,7 @@ impl App {
         self.request_thumbs(wanted);
         self.sharpen_film();
         self.sharpen_poster();
+        self.load_moving();
     }
 
     fn sharpen_poster(&mut self) {
@@ -2135,9 +2285,12 @@ impl App {
     }
 
     fn request_thumbs(&mut self, wanted: Vec<PathBuf>) {
+        // Thousands of tiny ones fit on the screen.
+        let tiny = self.browsing && self.look.size * self.scale < TINY as f32 * 0.8;
+        let side = if tiny { TINY } else { THUMBS[0] };
         for path in wanted {
             if !self.thumbs.contains_key(&path) {
-                self.request_thumb(path, THUMBS[0]);
+                self.request_thumb(path, side);
             }
         }
     }
@@ -2190,11 +2343,9 @@ impl App {
                 }
                 Done::Moving(path, side, frames) => {
                     self.pending.remove(&Job::Moving(path.clone(), side));
-                    if self.browsing {
-                        let m = Moving { side, frames, at: 0, due: Instant::now(), bitmap: None };
-                        self.moving.insert(path, m);
-                        moving = true;
-                    }
+                    let m = Moving { side, frames, at: 0, due: Instant::now(), bitmap: None };
+                    self.moving.insert(path, m);
+                    moving = true;
                 }
                 Done::Sizes(list, found) => sized |= self.on_sizes(list, found),
                 Done::Folder(file, list, aspects) => {
@@ -2242,6 +2393,10 @@ impl App {
                         self.text = lines.map_or(TextScan::Failed, TextScan::Done);
                     }
                 }
+                Done::Find(job, page) => self.on_found(job, page),
+                Done::Device(device) => self.on_device(device),
+                Done::Looked => self.on_looked(),
+                Done::Cast(number, news) => self.on_cast_news(number, news),
                 Done::OcrFrame(shot, lines) => {
                     // Nothing asks for the same one again.
                     let number = shot.0;
@@ -2253,7 +2408,11 @@ impl App {
             }
             self.dirty = true;
         }
-        if moving && self.browsing {
+        if self.panel == Some(Panel::Text) && self.layout.panel_plate.1.is_empty() {
+            // What was read can be copied now.
+            self.relayout();
+        }
+        if moving {
             self.load_moving();
         }
         if thumbs || sized {
@@ -2284,11 +2443,13 @@ impl App {
             let detail = d.pixels.w as f32 / d.size.0.max(1) as f32;
             let full = d.is_full();
             let edge = Some(d.pixels.edge_brightness());
+            let tones = d.pixels.tones();
             let texture = gfx.upload(d.pixels, d.profile).map_err(|e| e.message().to_string())?;
             Ok(Picture {
                 detail,
                 full,
                 edge,
+                tones,
                 size: d.size,
                 orientation: d.orientation,
                 format: d.format,
@@ -2367,6 +2528,11 @@ impl App {
     }
 
     /// The window was activated: other programs may have changed the folder.
+    /// Lists that are being made lack what has just appeared.
+    fn forget_lists(&mut self) {
+        self.pending.retain(|j| !matches!(j, Job::Folder(_) | Job::Gallery(_)));
+    }
+
     pub fn refresh(&mut self) {
         let job = match &self.current {
             _ if self.browsing => self.gallery_job(self.gallery.place.clone(), None),
@@ -2471,6 +2637,7 @@ impl App {
                 if let Some(m) = &mut self.menu {
                     m.tip = m.selected.is_some_and(|i| i < m.buttons);
                 }
+                self.follow_pointer_in_menus();
             }
             Timer::Controls => {
                 (self.controls, self.leaving) = (false, false);
@@ -2486,6 +2653,7 @@ impl App {
                     self.effects.push(Effect::Play(path));
                 }
             }
+            Timer::Menu => self.leave_menu(),
             Timer::Prepare => self.prepare_videos(),
             Timer::Slow => self.slow = true,
             Timer::Moving => self.move_on(),
@@ -2503,6 +2671,55 @@ impl App {
         self.dirty = true;
     }
 
+    /// The pointer rests on an item that leads to another menu.
+    fn follow_pointer_in_menus(&mut self) {
+        let Some((x, y)) = self.mouse else { return };
+        let there = |m: &mut Menu| m.at(x, y).is_some_and(|i| m.leads_on(i));
+        let Some(menu) = self.menu.take_if(there) else { return };
+        if let Some(i) = menu.at(x, y) {
+            self.choose(menu, i);
+        }
+    }
+
+    /// The pointer has been away from a menu for a moment: back to the one that
+    /// opened it, and on to the next if it points at an item that leads there.
+    fn leave_menu(&mut self) {
+        let Some(menu) = self.menu.take_if(|m| m.leaving && m.parent.is_some()) else { return };
+        let Some(mut parent) = menu.parent.map(|p| *p) else { return };
+        let at = self.mouse.and_then(|(x, y)| parent.at(x, y));
+        parent.selected = at;
+        match at.filter(|i| parent.leads_on(*i)) {
+            Some(i) => self.choose(parent, i),
+            None => {
+                if at.is_some_and(|i| i < parent.buttons) {
+                    self.effects.push(Effect::SetTimer(Timer::Tip, TIP_DELAY));
+                }
+                self.menu = Some(parent);
+            }
+        }
+    }
+
+    /// Lights the item below the pointer in the menu that opened this one. Where
+    /// the pointer only passes on its way over, nothing closes yet.
+    fn point_beside_menu(&mut self) {
+        let Some(menu) = &mut self.menu else { return };
+        let Some(parent) = &mut menu.parent else { return };
+        let at = self.mouse.filter(|(x, y)| !menu.rect.contains(*x, *y));
+        let inside = self.mouse.is_some() && at.is_none();
+        let on = at.and_then(|(x, y)| parent.at(x, y));
+        let lit = Some(on.unwrap_or(menu.from));
+        self.dirty |= parent.selected != lit;
+        parent.selected = lit;
+        let away = !inside && on != Some(menu.from);
+        if away != menu.leaving {
+            menu.leaving = away;
+            self.effects.push(match away {
+                true => Effect::SetTimer(Timer::Menu, MENU_DELAY),
+                false => Effect::StopTimer(Timer::Menu),
+            });
+        }
+    }
+
     /// Advances all animations; returns whether another frame is needed.
     pub fn step(&mut self) -> bool {
         let now = Instant::now();
@@ -2510,6 +2727,7 @@ impl App {
         let dt = self.last_frame.map_or(1.0 / 60.0, |t| (now - t).as_secs_f32().min(0.05));
         let mut moving = self.view.step(dt);
         moving |= self.step_video();
+        moving |= self.export.as_mut().is_some_and(|e| e.view.step(dt));
 
         let k = 1.0 - (-dt * 18.0).exp();
         let d = self.film_target - self.film_scroll;
@@ -2636,6 +2854,24 @@ impl App {
             Some(Drag::Volume) => return self.volume_to(x),
             Some(Drag::DefaultVolume) => return self.default_volume_to(x),
             Some(Drag::Quality) => return self.quality_to(x),
+            Some(Drag::Preview { from }) => {
+                let (dx, dy) = (x - from.0, y - from.1);
+                *from = (x, y);
+                return self.drag_preview(dx, dy);
+            }
+            Some(Drag::PanelEdge { grip }) => {
+                let left = x - *grip;
+                return self.resize_panel(left);
+            }
+            Some(Drag::FilmGrip { from, moved }) => {
+                let (h, held) = *from;
+                *moved |= (y - held).abs() > 2.0;
+                if *moved {
+                    let middle = self.layout.film.map_or(0.0, |f| f.center().0);
+                    self.resize_film(h + held - y, middle);
+                }
+                return;
+            }
             None => {}
         }
         let (px, py) = self.pressed_at;
@@ -2648,18 +2884,22 @@ impl App {
             self.effects.extend([Effect::Capture(false), Effect::DragOut(files)]);
             return;
         }
-        let in_menu = self.menu.as_ref().is_some_and(|m| m.rect.contains(x, y));
+        let in_menu = self.menu.as_ref().is_some_and(|m| m.covers(x, y));
         self.set_hover(if in_menu { None } else { self.hit(x, y) });
         if let Some(menu) = &mut self.menu {
             let at = menu.at(x, y);
             if at != menu.selected {
                 (menu.selected, menu.tip) = (at, false);
-                if at.is_some_and(|i| i < menu.buttons) {
-                    self.effects.push(Effect::SetTimer(Timer::Tip, TIP_DELAY));
-                }
+                let wait = if at.is_some_and(|i| i < menu.buttons) {
+                    Some(TIP_DELAY)
+                } else {
+                    at.filter(|i| menu.leads_on(*i)).map(|_| MENU_DELAY)
+                };
+                self.effects.extend(wait.map(|t| Effect::SetTimer(Timer::Tip, t)));
                 self.dirty = true;
             }
         }
+        self.point_beside_menu();
         // Highlights inside these depend on the exact position.
         if matches!(self.hover, Some(Id::Film | Id::Panel | Id::Canvas | Id::Timeline)) {
             self.dirty = true;
@@ -2669,6 +2909,7 @@ impl App {
     pub fn on_mouse_leave(&mut self) {
         self.mouse = None;
         self.set_hover(None);
+        self.point_beside_menu();
         if self.video.is_some() {
             self.leave_controls();
         }
@@ -2677,7 +2918,7 @@ impl App {
     pub fn on_mouse_down(&mut self, x: f32, y: f32) {
         self.tip = None;
         self.dirty = true;
-        let in_menu = self.menu.as_ref().is_some_and(|m| m.rect.contains(x, y));
+        let in_menu = self.menu.as_ref().is_some_and(|m| m.covers(x, y));
         if self.path.active && !in_menu && self.hit(x, y) == Some(Id::Path) {
             return self.click_path(x);
         }
@@ -2692,6 +2933,15 @@ impl App {
         if let Some(menu) = self.menu.take() {
             if let Some(i) = menu.at(x, y) {
                 return self.choose(menu, i);
+            }
+            if let Some(i) = menu.other_in_parent(x, y)
+                && let Some(parent) = menu.parent
+            {
+                return self.choose(*parent, i);
+            }
+            if menu.covers(x, y) && !menu.rect.contains(x, y) {
+                // The item it was opened from.
+                return self.menu = Some(menu);
             }
             // Clicking the button again only closes its menu.
             if menu.rect.contains(x, y) || self.layout.hit(x, y) == Some(menu.owner) {
@@ -2744,6 +2994,16 @@ impl App {
             Some(Id::DefaultVolume) => {
                 self.drag = Some(Drag::DefaultVolume);
                 self.default_volume_to(x);
+            }
+            Some(Id::Preview) => self.grab_preview((x, y)),
+            Some(Id::PanelEdge) => {
+                if let Some(p) = self.layout.panel {
+                    self.drag = Some(Drag::PanelEdge { grip: x - p.x });
+                }
+            }
+            Some(Id::FilmGrip) => {
+                let from = (self.film_height(), y);
+                self.drag = Some(Drag::FilmGrip { from, moved: false });
             }
             Some(Id::Volume) => {
                 self.drag = Some(Drag::Volume);
@@ -2802,6 +3062,11 @@ impl App {
                 if let Some(i) = self.film_index_at(x, y) {
                     let path = self.files[i].path.clone();
                     self.show(path);
+                }
+            }
+            Some(Id::Panel) if self.panel == Some(Panel::Info) => {
+                if let Some(does) = self.fact_at(x, y) {
+                    self.follow_fact(does);
                 }
             }
             Some(Id::Panel) => {
@@ -2866,9 +3131,17 @@ impl App {
         self.menu = None;
         self.dirty = true;
         if let Some(e) = &self.export {
-            if self.layout.hit(x, y) == Some(Id::Quality) {
-                self.set_quality(f32::from(e.quality) + ticks * 5.0);
+            match self.hit(x, y) {
+                Some(Id::Quality) => self.set_quality(f32::from(e.quality) + ticks * 5.0),
+                // As for the picture outside.
+                Some(Id::Preview | Id::PreviewFit) if ctrl == self.wheel_leafs => {
+                    self.zoom_preview(ticks, (x, y));
+                }
+                _ => {}
             }
+            return;
+        }
+        if self.question.is_some() {
             return;
         }
         if self.layout.settings.is_some_and(|area| area.contains(x, y)) {
@@ -2882,7 +3155,7 @@ impl App {
             Some(Id::Film | Id::FilmBar | Id::FilmPrev | Id::FilmNext) => {
                 self.scroll_film(self.film_target - ticks * 160.0);
             }
-            Some(Id::Panel | Id::PanelClose | Id::PanelCopy) => {
+            Some(Id::Panel | Id::PanelClose | Id::PanelCopy | Id::PanelEdge) => {
                 self.text_scroll = (self.text_scroll - ticks * 60.0).clamp(0.0, self.text_room());
             }
             Some(Id::Volume | Id::Mute) => self.act(Action::Louder(ticks * 0.05)),
@@ -2934,6 +3207,9 @@ impl App {
         match hit {
             Some(Id::FilmPrev) if before < 1.0 => Some(Id::Film),
             Some(Id::FilmNext) if after < 1.0 => Some(Id::Film),
+            Some(Id::PreviewFit) if self.export.as_ref().is_some_and(|e| e.view.fit) => {
+                Some(Id::Preview)
+            }
             _ => hit,
         }
     }
@@ -2993,8 +3269,15 @@ impl App {
         (0..lines.len()).find(|i| self.panel_row(*i).contains(x, y))
     }
 
+    /// Something would happen on a click in the panel.
+    pub fn points_at_fact(&self) -> bool {
+        self.panel == Some(Panel::Info)
+            && self.mouse.is_some_and(|(x, y)| self.fact_at(x, y).is_some())
+    }
+
     fn text_room(&self) -> f32 {
         match (&self.text, self.panel, self.layout.panel) {
+            (_, Some(Panel::Info), Some(p)) => (self.info(self.gfx.as_ref()).height - p.h).max(0.0),
             (TextScan::Done(lines), Some(Panel::Text), Some(p)) => {
                 (lines.len() as f32 * 30.0 + 88.0 - p.h).max(0.0)
             }
@@ -3021,6 +3304,11 @@ impl App {
     }
 
     #[cfg(test)]
+    pub fn is_moving(&self, path: &Path) -> bool {
+        self.moving.get(path).is_some_and(|m| m.bitmap.is_some())
+    }
+
+    #[cfg(test)]
     pub fn set_silent(&mut self) {
         self.muted = true;
     }
@@ -3041,6 +3329,8 @@ impl App {
             Id::Share => Action::Share,
             Id::More => Action::MoreMenu,
             Id::OpenWith => Action::OpenWithMenu,
+            Id::Bug => Action::Issues,
+            Id::Cast => Action::CastMenu,
             Id::Minimize => Action::Minimize,
             Id::Maximize => Action::Maximize,
             Id::Close => Action::Close,
@@ -3055,6 +3345,12 @@ impl App {
             Id::Bars(b) => Action::Bars(b),
             Id::TrayToggle => Action::TrayToggle,
             Id::Autoplay => Action::Autoplay,
+            Id::AskDelete => Action::AskDelete,
+            Id::Yes => Action::Answer(true),
+            Id::No => Action::Answer(false),
+            Id::Around if self.question.is_some() => Action::Answer(false),
+            Id::NotAgain => Action::NotAgain,
+            Id::PreviewFit => Action::Export(Step::WholePreview),
             Id::Exclude => Action::Exclude,
             Id::Include(n) => Action::Include(n),
             Id::Credit => Action::Credit,
@@ -3104,6 +3400,9 @@ impl App {
             | Id::Seek
             | Id::Volume
             | Id::DefaultVolume
+            | Id::FilmGrip
+            | Id::PanelEdge
+            | Id::Preview
             | Id::Search
             | Id::Path => {
                 return None;
@@ -3117,6 +3416,15 @@ impl App {
             match action {
                 Action::Export(step) => return self.act_in_export(step),
                 Action::Minimize | Action::Maximize | Action::Close | Action::Escape => {}
+                _ => return,
+            }
+        }
+        if let Some(q) = &mut self.question {
+            match action {
+                Action::NotAgain => return q.not_again = !q.not_again,
+                Action::Answer(yes) => return self.answer(yes),
+                Action::Escape => return self.answer(false),
+                Action::Minimize | Action::Maximize | Action::Close => {}
                 _ => return,
             }
         }
@@ -3149,7 +3457,16 @@ impl App {
                 self.load();
                 return self.show_tray();
             }
-            Action::Autoplay => return self.autoplay = !self.autoplay,
+            Action::Autoplay => {
+                self.autoplay = !self.autoplay;
+                // Those in the filmstrip start or stop with the videos.
+                return self.load_moving();
+            }
+            Action::AskDelete => return self.ask_delete = !self.ask_delete,
+            Action::Answer(_) | Action::NotAgain => return,
+            // In a field it would mean something else.
+            Action::Undo if self.typing() => return,
+            Action::Undo => return self.undo(),
             Action::Exclude => return self.effects.push(Effect::AskFolder),
             Action::Include(n) => {
                 if usize::from(n) < self.excluded.len() {
@@ -3160,7 +3477,8 @@ impl App {
             }
             Action::On(deed) => return self.act_on(deed),
             Action::Export(_) => return,
-            Action::Credit => return self.effects.push(Effect::OpenLink(ICONS_BY)),
+            Action::Credit => return self.effects.push(Effect::OpenLink(ICONS_BY.to_owned())),
+            Action::Issues => return self.effects.push(Effect::OpenLink(ISSUES.to_owned())),
             Action::ClosePanel => {
                 self.panel = None;
                 self.text = TextScan::None;
@@ -3186,6 +3504,7 @@ impl App {
                 self.forget_text();
                 if let Some(v) = &mut self.video {
                     v.play(!v.is_playing());
+                    self.cast_play();
                     self.show_controls();
                 }
             }
@@ -3193,6 +3512,7 @@ impl App {
                 self.forget_text();
                 if let Some(v) = &mut self.video {
                     v.seek(v.time() + f64::from(d));
+                    self.cast_seek();
                     self.show_controls();
                 }
             }
@@ -3222,10 +3542,19 @@ impl App {
                     self.effects.push(Effect::OpenWith(p.open.clone(), path));
                 }
             }
+            Action::SearchMenu => self.search_menu(),
+            Action::FindWith(engine) => self.find_with(engine),
+            Action::CastMenu | Action::LookAgain => self.cast_menu(),
+            Action::CastTo(i) => self.cast_to(i),
+            Action::StopCasting => self.stop_casting(),
+            Action::WirelessDisplay => self.wireless_display(),
             Action::CopyPath => self.copy_paths(&[path]),
             Action::Copy => {
                 let turns = self.turns.get(&path).copied().unwrap_or(0);
                 self.queue(Job::Copy(path, turns), true);
+            }
+            Action::CopyAllText if self.panel == Some(Panel::Info) => {
+                self.effects.push(Effect::CopyText(self.info_text(), self.s.copied));
             }
             Action::CopyAllText => {
                 if let TextScan::Done(lines) = &self.text
@@ -3246,6 +3575,7 @@ impl App {
                     self.panel = None;
                 }
                 self.view.fit = true;
+                self.cast_current();
                 self.relayout();
             }
             Action::Filmstrip => {
@@ -3257,6 +3587,7 @@ impl App {
             Action::Info => {
                 self.panel = (self.panel != Some(Panel::Info)).then_some(Panel::Info);
                 self.text = TextScan::None;
+                self.text_scroll = 0.0;
                 self.relayout();
                 self.load();
             }
@@ -3270,12 +3601,9 @@ impl App {
             Action::Ocr => {
                 let turns = self.turns.get(&path).copied().unwrap_or(0);
                 let job = if video {
-                    // Without a frame there is nothing to read yet.
-                    let Some(v) = self.video.as_mut().filter(|v| v.has_frame()) else { return };
-                    v.play(false);
-                    let Ok(frame) = v.frame() else { return self.notify(self.s.failed) };
+                    let Some(frame) = self.still() else { return };
                     self.shots += 1;
-                    Job::OcrFrame(Shot(self.shots, Arc::new(frame)), turns)
+                    Job::OcrFrame(Shot(self.shots, frame), turns)
                 } else {
                     Job::Ocr(path, turns)
                 };
@@ -3345,9 +3673,14 @@ impl App {
             | Action::Rounded
             | Action::Bars(_)
             | Action::Autoplay
+            | Action::AskDelete
+            | Action::Answer(_)
+            | Action::NotAgain
+            | Action::Undo
             | Action::Exclude
             | Action::Include(_)
             | Action::Credit
+            | Action::Issues
             | Action::On(_)
             | Action::Export(_)
             | Action::ClosePanel
@@ -3356,7 +3689,8 @@ impl App {
     }
 
     fn escape(&mut self) {
-        if self.menu.take().is_some() {
+        if let Some(menu) = self.menu.take() {
+            self.menu = menu.parent.map(|p| *p);
         } else if self.export.is_some() {
             self.end_export();
         } else if self.fullscreen {
@@ -3524,6 +3858,7 @@ impl App {
             items.push(item(Symbol::Resize, s.resize, "", Action::Resize, false));
         }
         items.push(item(Symbol::OpenWith, s.open_with, "", Action::OpenWithMenu, true));
+        items.push(item(Symbol::VisualSearch, s.visual_search, "", Action::SearchMenu, false));
         if photo {
             let action = Action::Wallpaper;
             items.push(item(Symbol::Wallpaper, s.wallpaper, "Ctrl+B", action, false));
@@ -3543,6 +3878,28 @@ impl App {
         self.show_menu(owner, rect, items, buttons, all);
     }
 
+    /// Opens a menu beside the one whose item leads to it, or else at a button.
+    fn open_beside(&mut self, button: Id, items: Vec<MenuItem>) {
+        let Some(mut parent) = self.beside.take() else {
+            let button = self.layout.rect(button).map_or(Id::More, |_| button);
+            return self.open_menu(button, items);
+        };
+        let Some((w, all)) = self.menu_size(&items, 0) else { return };
+        let height = all.min(self.height() - 16.0);
+        let (r, row) = (parent.rect, parent.row(parent.selected.unwrap_or(0)));
+        // They overlap a little: that way the pointer cannot get lost between them.
+        let right = r.right() - 5.0;
+        let x = if right + w > self.width() - 8.0 { r.x + 5.0 - w } else { right };
+        let y = (row.y - MENU_PAD).min(self.height() - 8.0 - height).max(8.0);
+        parent.tip = false;
+        let rect = Rect::new(x.max(8.0), y, w, height);
+        self.show_menu(parent.owner, rect, items, 0, all);
+        if let Some(m) = &mut self.menu {
+            m.from = parent.selected.unwrap_or(0);
+            m.parent = Some(Box::new(parent));
+        }
+    }
+
     fn show_menu(
         &mut self,
         owner: Id,
@@ -3551,9 +3908,22 @@ impl App {
         buttons: usize,
         height: f32,
     ) {
-        let (selected, tip, scroll) = (None, false, 0.0);
+        let (selected, tip, parent, scroll) = (None, false, None, 0.0);
+        let (from, leaving) = (0, false);
         self.tip = None;
-        self.menu = Some(Menu { owner, rect, buttons, tip, items, selected, height, scroll });
+        self.menu = Some(Menu {
+            owner,
+            rect,
+            buttons,
+            tip,
+            items,
+            selected,
+            parent,
+            from,
+            leaving,
+            height,
+            scroll,
+        });
         self.dirty = true;
     }
 
@@ -3591,14 +3961,6 @@ impl App {
         self.effects.push(Effect::CopyText(quoted.join("\r\n"), self.s.path_copied));
     }
 
-    fn delete(&mut self, paths: Vec<PathBuf>) {
-        // Lets go of the files.
-        self.video = self.video.take().filter(|v| !paths.contains(&v.path));
-        self.prepared.retain(|p| !paths.contains(&p.path));
-        self.preparing.retain(|p| !paths.contains(p));
-        self.effects.push(Effect::Recycle(paths));
-    }
-
     /// The thumbnail in the filmstrip whose menu is open.
     pub fn film_target(&self) -> Option<usize> {
         self.menu.as_ref().filter(|m| m.owner == Id::Film)?;
@@ -3615,7 +3977,7 @@ impl App {
         let width = items
             .iter()
             .map(|i| {
-                let keys = if i.keys.is_empty() { 0.0 } else { 28.0 };
+                let keys = if i.keys.is_empty() && !i.action.leads_on() { 0.0 } else { 28.0 };
                 gfx.text_width(&i.label, Font::Body) + gfx.text_width(&i.keys, Font::Caption) + keys
             })
             .fold(0.0, f32::max)
@@ -3665,6 +4027,7 @@ impl App {
             let mut first = true;
             for (id, icon, label, keys, action) in [
                 (Id::OpenWith, Symbol::OpenWith, s.open_with, "", Action::OpenWithMenu),
+                (Id::Cast, Symbol::Cast, s.cast, "", Action::CastMenu),
                 (Id::Rotate, Symbol::Rotate, s.rotate, "R", Action::Rotate(1)),
                 (Id::Print, Symbol::Print, s.print, "Ctrl+P", Action::Print),
                 (Id::Share, Symbol::Share, s.share, "", Action::Share),
@@ -3685,9 +4048,11 @@ impl App {
                 item(Symbol::Reveal.into(), s.reveal, "Ctrl+E", Action::Reveal, false),
                 item(Symbol::Info.into(), s.properties, "Alt+Enter", Action::Properties, false),
             ]);
+            let icon = Symbol::VisualSearch.into();
+            items.push(item(icon, s.visual_search, "", Action::SearchMenu, true));
             if !self.is_video() && self.picture().is_some() {
                 let icon = Symbol::SaveAs.into();
-                items.push(item(icon, s.save_as, "Ctrl+S", Action::SaveAs, true));
+                items.push(item(icon, s.save_as, "Ctrl+S", Action::SaveAs, false));
                 items.push(item(Symbol::Resize.into(), s.resize, "", Action::Resize, false));
             }
             if !self.is_video() {
@@ -3701,6 +4066,9 @@ impl App {
             }
         }
         items.push(item(Symbol::Settings.into(), s.settings, "Ctrl+,", Action::Settings, true));
+        if self.layout.rect(Id::Bug).is_none() {
+            items.push(item(Symbol::Bug.into(), s.report, "", Action::Issues, false));
+        }
         self.open_menu(Id::More, items);
     }
 
@@ -3758,11 +4126,7 @@ impl App {
         let programs =
             handlers.into_iter().map(|h| Program { icon: h.icon.and_then(upload), open: h.open });
         self.programs = programs.collect();
-        if let Some(at) = self.beside.take() {
-            return self.place_menu(Id::Canvas, items, 0, at);
-        }
-        let button = self.layout.rect(Id::OpenWith).map_or(Id::More, |_| Id::OpenWith);
-        self.open_menu(button, items);
+        self.open_beside(Id::OpenWith, items);
     }
 
     // The menus above the gallery.
@@ -3840,21 +4204,27 @@ impl App {
     }
 
     /// Does what a menu item says. Some menus stay for the next choice.
-    fn choose(&mut self, menu: Menu, index: usize) {
+    fn choose(&mut self, mut menu: Menu, index: usize) {
         let action = menu.items[index].action;
-        self.beside = (menu.owner == Id::Canvas && action == Action::OpenWithMenu)
-            .then_some((menu.rect.x, menu.rect.y));
+        let (owner, scroll) = (menu.owner, menu.scroll);
+        self.beside = if action.leads_on() {
+            menu.selected = Some(index);
+            Some(menu)
+        } else {
+            // The same menu opens again.
+            menu.parent.filter(|_| action == Action::LookAgain).map(|p| *p)
+        };
         self.act(action);
         if !matches!(action, Action::Format(_) | Action::Kind { .. } | Action::ZoomStep(_)) {
             return;
         }
-        self.act(match menu.owner {
+        self.act(match owner {
             Id::Formats => Action::FormatMenu,
             _ => Action::LookMenu,
         });
         if let Some(m) = &mut self.menu {
             m.selected = Some(index);
-            m.scroll_to(menu.scroll);
+            m.scroll_to(scroll);
         }
     }
 
@@ -3866,7 +4236,7 @@ impl App {
             if let (Some(i), Some(menu)) = (menu.selected, self.menu.take()) {
                 self.choose(menu, i);
             }
-            self.menu = self.menu.take().filter(|m| m.selected.is_some());
+            self.menu.take_if(|m| m.selected.is_none() && m.parent.is_none());
             return true;
         }
         let n = menu.items.len() as isize;
@@ -3887,6 +4257,10 @@ impl App {
             // This one carries a label unless the window is narrow.
             Id::Edit if self.layout.compact => (s.edit, "E"),
             Id::OpenWith => (s.open_with, ""),
+            Id::Bug => (s.report, ""),
+            Id::Cast => (s.cast, ""),
+            Id::FilmGrip if self.drag.is_none() => (s.film_height, ""),
+            Id::PreviewFit => (s.fit, ""),
             Id::Rotate => (s.rotate, "R"),
             Id::Delete => (s.delete, "Del"),
             Id::Print => (s.print, "Ctrl+P"),
@@ -3930,7 +4304,7 @@ impl App {
             Id::PanelClose => (s.close, "Esc"),
             Id::SaveMenu => (s.more_ways, ""),
             Id::Include(_) => (s.show_again, ""),
-            Id::PanelCopy if self.panel == Some(Panel::Text) => (s.copy, ""),
+            Id::PanelCopy => (s.copy, ""),
             _ => return None,
         };
         Some(if keys.is_empty() { name.to_owned() } else { format!("{name} ({keys})") })
@@ -3958,6 +4332,13 @@ impl App {
 
 fn is_slider(item: &MenuItem) -> bool {
     item.action == Action::ZoomSlider
+}
+
+impl Action {
+    /// Opens another menu beside the one it is in.
+    pub fn leads_on(self) -> bool {
+        matches!(self, Self::OpenWithMenu | Self::SearchMenu | Self::CastMenu)
+    }
 }
 
 impl MenuItem {

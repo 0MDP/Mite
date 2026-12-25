@@ -5,7 +5,7 @@
 use std::path::Path;
 
 /// In the order of `gfx::Symbol`.
-const SYMBOLS: [&str; 56] = [
+const SYMBOLS: [&str; 65] = [
     "edit",
     "rotate",
     "delete",
@@ -62,12 +62,23 @@ const SYMBOLS: [&str; 56] = [
     "save-as",
     "resize",
     "wallpaper",
+    "visual-search",
+    "double-up",
+    "cast",
+    "bug",
+    "taken",
+    "modified",
+    "camera",
+    "dimensions",
+    "google",
 ];
 
 fn main() {
     println!("cargo:rerun-if-changed=assets");
     let mut r = winresource::WindowsResource::new();
     r.set_icon_with_id("assets/app.ico", "1");
+    // Of the files that Mite opens, see `shell::set_file_icon`.
+    r.set_icon_with_id("assets/file.ico", "2");
     r.set_manifest_file("assets/app.manifest");
     r.set("ProductName", "Mite");
     r.set("FileDescription", "Mite");

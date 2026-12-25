@@ -12,19 +12,23 @@ use windows::Win32::Graphics::Imaging::IWICImagingFactory;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
+use crate::cast::{self, Caster, Device, News};
 use crate::catalog::{self, Known, Listing, Place, Query};
 use crate::decode::{self, Decoded, Exif, Frame, Orientation, Pixels};
 use crate::export::{self, Plan, Ready, Sample};
 use crate::folder::{self, Entry};
 use crate::ocr;
 use crate::remembered;
+use crate::search::{self, Engine};
 use crate::shell;
 use crate::sizes::{self, Sizes};
 
 /// Posted to the window when `take` has something to return.
 pub const WM_LOADED: u32 = WM_APP + 1;
 
-/// Longer sides of thumbnails. Windows keeps the smallest one ready.
+/// Longer side of thumbnails in a gallery of tiny pictures, which are many.
+pub const TINY: i32 = 96;
+/// Longer sides of all others. Windows keeps the smallest one ready.
 pub const THUMBS: [i32; 3] = [256, 512, 1024];
 /// GIFs that are decoded for the gallery at the same time.
 pub const MOVING_THREADS: usize = 2;
@@ -54,6 +58,13 @@ impl std::fmt::Debug for Shot {
     }
 }
 
+/// Something to be searched for on the web.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Subject {
+    File(PathBuf),
+    Frame(Shot),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Job {
     /// Decode for display, no larger than the screen.
@@ -64,10 +75,13 @@ pub enum Job {
     Copy(PathBuf, u8),
     Exif(PathBuf),
     /// Write a picture into memory, from pixels that may be there already.
-    Encode(Plan, Option<Ready>),
+    /// The last one is the longer side of what is to be shown.
+    Encode(Plan, Option<Ready>, u32),
     Ocr(PathBuf, u8),
     /// Read the text on a frame of a video, turned this often.
     OcrFrame(Shot, u8),
+    /// Get a search for this picture ready, turned this often.
+    Find(Engine, Subject, u8),
     /// List the folder this file is in.
     Folder(PathBuf),
     /// List the folders inside this one.
@@ -99,6 +113,13 @@ pub enum Done {
     Encode(Plan, Result<Sample, String>),
     Ocr(PathBuf, u8, Result<Vec<ocr::Line>, String>),
     OcrFrame(Shot, Result<Vec<ocr::Line>, String>),
+    /// With the address of the page that begins the search.
+    Find(Job, Result<String, String>),
+    /// Something files can be shown on, and that there will be no more.
+    Device(Device),
+    Looked,
+    /// From the connection with this number.
+    Cast(u64, News),
     /// With the proportions of the files.
     Folder(PathBuf, Vec<Entry>, Vec<f32>),
     Inside(PathBuf, Vec<PathBuf>),
@@ -233,7 +254,7 @@ impl Loader {
                     } else if let Job::Thumb(path, side) = job {
                         let pixels = shell::thumbnail(&path, side);
                         // Only asked for once.
-                        let first = side == THUMBS[0] && folder::is_video(&path);
+                        let first = side <= THUMBS[0] && folder::is_video(&path);
                         let length = if first { shell::duration(&path) } else { None };
                         s.finish(Done::Thumb { path, side, pixels, length });
                     }
@@ -313,6 +334,7 @@ impl Loader {
                     | Job::Encode(..)
                     | Job::Ocr(..)
                     | Job::OcrFrame(..)
+                    | Job::Find(..)
                     | Job::Folder(_)
                     | Job::Inside(_)
                     | Job::Gallery(_)
@@ -327,6 +349,23 @@ impl Loader {
             });
         }
         dropped
+    }
+
+    /// Looks for devices files can be shown on, for a few seconds.
+    pub fn look_for_devices(&self) {
+        let s = self.0.clone();
+        std::thread::spawn(move || {
+            // SAFETY: the thread keeps COM for its whole life.
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            cast::look(|device| s.finish(Done::Device(device)));
+            s.finish(Done::Looked);
+        });
+    }
+
+    /// Connects to one of them. Its news come with this number.
+    pub fn caster(&self, device: Device, number: u64) -> Caster {
+        let s = self.0.clone();
+        Caster::new(device, move |news| s.finish(Done::Cast(number, news)))
     }
 
     /// Drops all waiting questions for proportions.
@@ -353,8 +392,8 @@ fn run(wic: &IWICImagingFactory, job: Job, shared: &Shared) -> Option<Done> {
             let exif = decode::exif(wic, &path);
             Done::Exif(path, exif)
         }
-        Job::Encode(plan, ready) => {
-            let sample = export::encode(wic, &plan, ready);
+        Job::Encode(plan, ready, shown) => {
+            let sample = export::encode(wic, &plan, ready, shown);
             Done::Encode(plan, sample)
         }
         Job::Ocr(path, turns) => {
@@ -369,6 +408,16 @@ fn run(wic: &IWICImagingFactory, job: Job, shared: &Shared) -> Option<Done> {
                 .map_err(|e| e.message())
                 .and_then(|p| ocr::read(&p.oriented(turned)));
             Done::OcrFrame(shot, lines)
+        }
+        Job::Find(engine, subject, turns) => {
+            let picture = match &subject {
+                Subject::File(path) => upright(wic, path, turns, Some(shared.screen)),
+                Subject::Frame(shot) => {
+                    Ok(shot.1.as_ref().clone().oriented(Orientation::default().rotated(turns)))
+                }
+            };
+            let page = picture.and_then(|p| search::prepare(wic, engine, &p));
+            Done::Find(Job::Find(engine, subject, turns), page)
         }
         Job::Folder(file) => {
             let list = file.parent().map(folder::list).unwrap_or_default();

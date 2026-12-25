@@ -103,6 +103,15 @@ pub enum Symbol {
     SaveAs,
     Resize,
     Wallpaper,
+    VisualSearch,
+    DoubleUp,
+    Cast,
+    Bug,
+    Taken,
+    Modified,
+    Camera,
+    Dimensions,
+    Google,
 }
 
 impl Symbol {
@@ -163,6 +172,14 @@ impl Symbol {
             Self::SaveAs => '\u{E792}',
             Self::Resize => '\u{E744}',
             Self::Wallpaper => '\u{E771}',
+            Self::VisualSearch => '\u{E721}',
+            Self::DoubleUp => '\u{E70E}',
+            Self::Cast => '\u{EC15}',
+            Self::Bug => '\u{EBE8}',
+            Self::Taken | Self::Modified => '\u{E787}',
+            Self::Camera => '\u{E722}',
+            Self::Dimensions => '\u{E799}',
+            Self::Google => '\u{E774}',
         }
     }
 }
@@ -172,6 +189,7 @@ impl Symbol {
 pub enum Icon {
     Font(char),
     Drawn(Symbol),
+    Letter(&'static str),
 }
 
 impl From<char> for Icon {
@@ -629,16 +647,21 @@ impl Gfx {
         }
     }
 
-    /// A card of frosted glass with a soft shadow: what has been drawn below it
-    /// so far, strongly blurred, under `tint`. Must not be used inside `clipped`.
-    pub fn frosted(&self, r: Rect, radius: f32, tint: Color) {
-        // The blur looks this far around each pixel.
-        let blurred = self.blurred(r.inset(-3.0 * 20.0), 20.0);
+    /// The soft shadow of something that floats a little above the rest.
+    pub fn lift(&self, r: Rect, radius: f32) {
         for i in (1..=6).rev() {
             let d = i as f32 * 2.0;
             let shadow = Rect::new(r.x - d, r.y - d + 4.0, r.w + 2.0 * d, r.h + 2.0 * d);
             self.fill(shadow, radius + d, rgba(0.0, 0.0, 0.0, 0.028));
         }
+    }
+
+    /// A card of frosted glass with a soft shadow: what has been drawn below it
+    /// so far, strongly blurred, under `tint`. Must not be used inside `clipped`.
+    pub fn frosted(&self, r: Rect, radius: f32, tint: Color) {
+        // The blur looks this far around each pixel.
+        let blurred = self.blurred(r.inset(-3.0 * 20.0), 20.0);
+        self.lift(r, radius);
         let Ok(brush) = blurred else {
             return self.fill(r, radius, Color { a: 1.0, ..tint });
         };

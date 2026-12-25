@@ -11,9 +11,11 @@ macro_rules! strings {
             pub decimal: char,
             /// Which of the forms of a word goes with a number.
             form: fn(usize) -> usize,
+            pub north_south: [&'static str; 2],
+            pub east_west: [&'static str; 2],
         }
-        static EN: Strings = Strings { $($name: $en,)* decimal: '.', form: |n| usize::from(n != 1) };
-        static RU: Strings = Strings { $($name: $ru,)* decimal: ',', form: russian };
+        static EN: Strings = Strings { $($name: $en,)* decimal: '.', form: |n| usize::from(n != 1), north_south: ["N", "S"], east_west: ["E", "W"] };
+        static RU: Strings = Strings { $($name: $ru,)* decimal: ',', form: russian, north_south: ["с. ш.", "ю. ш."], east_west: ["в. д.", "з. д."] };
     };
 }
 
@@ -76,12 +78,38 @@ strings! {
     original_stays: "The original stays", "Исходный файл останется";
     saved: "Saved", "Сохранено";
     properties: "Properties", "Свойства";
+    visual_search: "Visual search", "Визуальный поиск";
+    google: "Google", "Google";
+    yandex: "Yandex", "Яндекс";
+    bing: "Bing", "Bing";
+    opening_browser: "Opening the browser…", "Открываю в браузере…";
+    cast: "Show on a TV", "Показать на телевизоре";
+    looking_for_devices: "Looking for devices…", "Ищу устройства…";
+    no_devices: "None found. Look again", "Не найдено. Искать ещё раз";
+    wireless_display: "Wireless display (Miracast)", "Беспроводной дисплей (Miracast)";
+    stop_casting: "Stop showing", "Остановить трансляцию";
+    connecting: "Connecting", "Подключаюсь";
+    casting_to: "Now on", "Показываю на";
+    casting_stopped: "No longer shown on the TV", "Трансляция остановлена";
+    cannot_cast: "The TV can’t show this file", "Телевизор не смог показать этот файл";
+    no_connection: "Can’t reach the TV", "Не удалось подключиться к телевизору";
+    report: "Report a problem", "Сообщить об ошибке";
+    film_height: "Height of the filmstrip", "Высота ленты";
     choose_app: "Choose another app…", "Выбрать другое приложение…";
     drop_hint: "Drop a picture here or open one", "Перетащите изображение сюда или откройте файл";
     pictures: "Pictures", "Изображения";
     copied: "Copied", "Скопировано";
     path_copied: "Path copied", "Путь скопирован";
     text_copied: "Text copied", "Текст скопирован";
+    delete_all: "Delete", "Удалить";
+    delete_note: "They go to the Recycle Bin. Ctrl+Z brings them back", "Они попадут в корзину, Ctrl+Z их вернёт";
+    not_again: "Don’t ask again", "Больше не спрашивать";
+    deleting: "Deleting", "Удаление";
+    ask_delete: "Ask before deleting", "Спрашивать перед удалением";
+    ask_delete_note: "If several files are selected", "Если выбрано несколько файлов";
+    restored: "Restored", "Возвращено";
+    cannot_restore: "It is no longer in the Recycle Bin", "В корзине этого уже нет";
+    nothing_deleted: "Nothing to restore", "Возвращать нечего";
     recycled: "Moved to the Recycle Bin", "Перемещено в корзину";
     wallpaper_set: "Desktop background changed", "Фон рабочего стола изменён";
     failed: "That didn’t work", "Не получилось";
@@ -91,13 +119,19 @@ strings! {
     no_text: "No text found", "Текст не найден";
     text_title: "Text", "Текст";
     text_hint: "Click a line to copy it", "Нажмите на строку, чтобы скопировать";
-    file: "File", "Файл";
     taken: "Date taken", "Дата съёмки";
     modified: "Date modified", "Дата изменения";
     dimensions: "Dimensions", "Размеры";
     megapixels: "MP", "Мп";
     camera: "Camera", "Камера";
-    exposure: "Exposure", "Экспозиция";
+    aperture: "Aperture", "Диафрагма";
+    exposure: "Exposure", "Выдержка";
+    focal: "Focal length", "Фокус";
+    in_35mm: "on 35 mm film", "в 35-мм экв.";
+    with_flash: "With flash", "Со вспышкой";
+    no_flash: "No flash", "Без вспышки";
+    place: "Place", "Место съёмки";
+    show_on_map: "Show on a map", "Показать на карте";
     seconds: "s", "с";
     millimetres: "mm", "мм";
     folder: "Folder", "Папка";

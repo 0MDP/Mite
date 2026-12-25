@@ -89,3 +89,28 @@
 - Filmstrip: `Ctrl`+wheel makes the pictures larger or smaller.
 - Buttons at the sides of the window are as far from its edge as from the top.
 - New icons for settings, playing, pausing, adding and ticks.
+- Visual search: Google, Yandex or Bing look for the picture, or for the frame of a
+  video, in the browser. Nothing is sent before one of them is chosen.
+- Pictures and videos can be shown on a TV: with Google Cast (Chromecast, Android
+  TV, Google TV) and on DLNA devices. The TV follows when one leafs, pauses or
+  goes to another moment. For wireless displays (Miracast) the list of Windows
+  opens. Not tried with real devices yet.
+- Menus that lead to another one open it beside them.
+- Filmstrip: a small handle at its upper edge changes its height.
+- Gallery: pictures can be made half as large as before.
+- A button leads to the page where problems are reported.
+- File Explorer shows files that open with Mite as a sheet with its icon.
+- The information about a file is in groups like the settings, with the brightness
+  of the picture, both dates, proportions, flash, exposure compensation and the
+  place, which opens on a map. A click copies a value or shows the folder.
+- Deleting several files has to be confirmed, unless this is switched off there or
+  in the settings. `Ctrl+Z` brings back what was deleted last.
+- File info: the panel can be made wider or narrower by its left edge, the camera's
+  settings take two rows if one is too narrow, and the folder stands out more.
+- Filmstrip: GIFs play in it if videos begin by themselves, and videos show their
+  length. Its handle is smaller and closer to the corner.
+- Saving in another format: the preview can be enlarged with the wheel and moved.
+- Gallery: small pictures are closer together and less round, large ones the other
+  way round. Selected ones are marked with a rounded square.
+- Menus: a submenu closes when the pointer goes elsewhere, and other items light up
+  while it is open.

@@ -10,6 +10,7 @@ use crate::gfx::{Symbol, Texture};
 use crate::loader::Job;
 use crate::shell;
 use crate::ui::{Id, Rect};
+use crate::view::{Stage, View};
 
 /// Sizes that are offered, in percent.
 pub const PERCENTS: [u8; 4] = [100, 75, 50, 25];
@@ -22,7 +23,11 @@ pub enum Step {
     Percent(u8),
     Exif,
     Menu,
-    Save { copy: bool },
+    /// Shows all of the preview again.
+    WholePreview,
+    Save {
+        copy: bool,
+    },
     Cancel,
 }
 
@@ -42,6 +47,10 @@ pub struct Export {
     pub exif: bool,
     /// Width and height, as they are typed.
     pub sides: [Field; 2],
+    /// Which part of the preview is seen.
+    pub view: View,
+    /// The longer side it has to be made for.
+    shown: u32,
 
     ready: Option<Ready>,
     running: bool,
@@ -56,6 +65,7 @@ pub struct Made {
     plan: Plan,
     data: Arc<Vec<u8>>,
     pub texture: Option<Texture>,
+    shown: u32,
 }
 
 impl Made {
@@ -149,6 +159,8 @@ impl App {
             size: from,
             exif: true,
             sides: Default::default(),
+            view: View::default(),
+            shown: export::SHOWN,
             ready: None,
             running: false,
             made: None,
@@ -181,13 +193,14 @@ impl App {
     pub(super) fn encode(&mut self) {
         let Some(e) = &mut self.export else { return };
         self.dirty = true;
-        if e.running || e.is_ready() {
+        let sharp = e.made.as_ref().is_some_and(|m| m.shown >= e.shown);
+        if e.running || (e.is_ready() && sharp) {
             return;
         }
         let plan = e.plan();
         e.running = true;
         let ready = e.ready.clone().filter(|r| r.suits(&plan));
-        self.loader.urgent(Job::Encode(plan, ready));
+        self.loader.urgent(Job::Encode(plan, ready, e.shown));
     }
 
     pub(super) fn on_encoded(&mut self, plan: Plan, sample: Result<Sample, String>) {
@@ -202,7 +215,7 @@ impl App {
                 e.failed = false;
                 e.ready = Some(s.ready);
                 let texture = self.gfx.as_ref().and_then(|g| g.upload(s.pixels, s.profile).ok());
-                e.made = Some(Made { plan, data: s.data, texture });
+                e.made = Some(Made { plan, data: s.data, texture, shown: s.shown });
             }
             Err(_) if current => {
                 (e.failed, e.saving, e.made) = (true, None, None);
@@ -214,6 +227,58 @@ impl App {
             self.encode();
         } else if let Some(copy) = e.saving.take() {
             self.save_export(copy);
+        } else if !e.failed {
+            // It may have been enlarged in the meantime.
+            self.encode();
+        }
+    }
+
+    // ---- The preview ----
+
+    /// Measured in pixels of the original: that way the same part of the picture
+    /// stays in view when the size changes.
+    fn preview_stage(&self) -> Option<Stage> {
+        let (e, d) = (self.export.as_ref()?, self.layout.dialog?);
+        let (w, h) = (e.from.0 as f32, e.from.1 as f32);
+        // Not enlarged by itself: one should see when it gets small.
+        let max_fit = e.size.0 as f32 / w.max(1.0);
+        Some(Stage { image: (w, h), viewport: d.preview.inset(10.0), dpi: self.scale, max_fit })
+    }
+
+    pub fn preview_place(&self) -> Option<Rect> {
+        Some(self.export.as_ref()?.view.image_rect(&self.preview_stage()?))
+    }
+
+    pub(super) fn fit_preview(&mut self) {
+        if let (Some(stage), Some(e)) = (self.preview_stage(), &mut self.export) {
+            e.view.relayout(&stage);
+        }
+    }
+
+    pub(super) fn zoom_preview(&mut self, ticks: f32, at: (f32, f32)) {
+        let (Some(stage), Some(e)) = (self.preview_stage(), &mut self.export) else { return };
+        let scale = e.view.target_scale() * 1.25f32.powf(ticks);
+        if scale <= stage.fit_scale() * 1.001 {
+            return e.view.zoom_to_fit(&stage);
+        }
+        e.view.zoom_at(&stage, scale, at);
+        // Now every pixel counts.
+        e.shown = export::SHOWN_LARGE;
+        self.encode();
+    }
+
+    pub(super) fn grab_preview(&mut self, from: (f32, f32)) {
+        if let (Some(stage), Some(e)) = (self.preview_stage(), &self.export)
+            && e.view.can_drag(&stage)
+        {
+            self.drag = Some(Drag::Preview { from });
+        }
+    }
+
+    pub(super) fn drag_preview(&mut self, dx: f32, dy: f32) {
+        if let (Some(stage), Some(e)) = (self.preview_stage(), &mut self.export) {
+            e.view.drag(&stage, dx, dy);
+            self.dirty = true;
         }
     }
 
@@ -253,8 +318,7 @@ impl App {
         }
         let name = to.file_name().unwrap_or_default().to_string_lossy().into_owned();
         self.notify(&format!("{}: {name}", self.s.saved));
-        // Lists made in the meantime may be missing something.
-        self.pending.retain(|j| !matches!(j, Job::Folder(_) | Job::Gallery(_)));
+        self.forget_lists();
         self.refresh();
         self.load();
         self.relayout();
@@ -275,6 +339,12 @@ impl App {
                     checked: None,
                 };
                 return self.open_menu(Id::SaveMenu, vec![item]);
+            }
+            Step::WholePreview => {
+                if let (Some(stage), Some(e)) = (self.preview_stage(), &mut self.export) {
+                    e.view.zoom_to_fit(&stage);
+                }
+                return;
             }
             Step::Format(format) => e.format = format,
             Step::Exif => e.exif = !e.exif,
@@ -346,6 +416,7 @@ impl App {
         }
         e.read_side(side);
         e.failed = false;
+        self.fit_preview();
         self.show_caret();
         self.encode();
     }

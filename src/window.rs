@@ -129,14 +129,20 @@ fn run(hwnd: HWND, effect: Effect) {
                 with(hwnd, |a| a.on_saved(s.path, saved.ok().flatten()));
             }
             Effect::Recycle(files) => {
-                shell::recycle(hwnd, &files);
+                let gone = shell::recycle(hwnd, &files);
+                with(hwnd, |a| a.on_recycled(gone));
                 for p in files.iter().filter(|p| !p.exists()) {
                     with(hwnd, |a| a.on_deleted(p));
                 }
                 with(hwnd, |a| a.resume_video());
             }
+            Effect::Restore(files) => {
+                let back = shell::restore(&files);
+                with(hwnd, |a| a.on_restored(&back));
+            }
             Effect::Edit(p) => ok = shell::edit(hwnd, &p),
-            Effect::OpenLink(url) => ok = shell::open_link(hwnd, url),
+            Effect::OpenLink(url) => ok = shell::open_link(hwnd, &url),
+            Effect::LookForDevices => drop(with(hwnd, |a| a.loader.look_for_devices())),
             Effect::Print(p) => ok = shell::print(hwnd, &p),
             Effect::Share(p) => ok = shell::share(hwnd, &p).is_ok(),
             Effect::Reveal(p) => ok = shell::reveal(&p),
@@ -646,6 +652,7 @@ fn key_action(key: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> Option<Ac
         (VK_O, true, _, false) => Action::OpenFile,
         (VK_F, true, _, false) => Action::Search,
         (VK_L, true, _, false) => Action::EditPath,
+        (VK_Z, true, false, false) => Action::Undo,
         (VK_P, true, _, false) => Action::Print,
         (VK_E, true, _, false) => Action::Reveal,
         (VK_S, true, _, false) => Action::SaveAs,
@@ -762,6 +769,15 @@ fn on_key(hwnd: HWND, key: VIRTUAL_KEY) -> bool {
     let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0.into()) } < 0;
     let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
     with(hwnd, |a| {
+        if a.question.is_some() && !alt {
+            match key {
+                VK_ESCAPE => a.act(Action::Answer(false)),
+                VK_RETURN => a.act(Action::Answer(true)),
+                VK_SPACE => a.act(Action::NotAgain),
+                _ => {}
+            }
+            return true;
+        }
         if a.export.is_some() && !alt {
             export_key(a, key, ctrl);
             return true;
@@ -1034,6 +1050,9 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
                 let shape = match a.hover {
                     Some(Id::Search | Id::Path) => Some(IDC_IBEAM),
                     Some(Id::Credit) => Some(IDC_HAND),
+                    Some(Id::FilmGrip) => Some(IDC_SIZENS),
+                    Some(Id::PanelEdge) => Some(IDC_SIZEWE),
+                    Some(Id::Panel) if a.points_at_fact() => Some(IDC_HAND),
                     _ => None,
                 };
                 (a.fullscreen && !a.controls, shape)
@@ -1084,7 +1103,9 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
             None
         }
         WM_DESTROY => {
-            APP.with(|a| a.borrow_mut().take());
+            if let Some(mut app) = APP.with(|a| a.borrow_mut().take()) {
+                app.leave_tv();
+            }
             OUTPUT.with(|o| o.borrow_mut().take());
             // SAFETY: ends the message loop.
             unsafe { PostQuitMessage(0) };

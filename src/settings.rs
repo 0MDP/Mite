@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use crate::app::{MAX_RECENT, MAX_VOLUMES};
 use crate::catalog::{Filters, Group, How, Place, Sort};
 use crate::gallery::{Look, SIZE, SIZES};
-use crate::ui::{FILM_H, FILM_HS};
+use crate::ui::{FILM_H, FILM_HS, PANEL_W, PANEL_WS};
 
 /// What is behind the window's contents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -63,6 +63,10 @@ pub struct Settings {
     pub look: Look,
     /// Height of the filmstrip.
     pub film_h: f32,
+    /// Width of the panel with information.
+    pub panel_w: f32,
+    /// Deleting several files has to be confirmed.
+    pub ask_delete: bool,
     /// Of videos, 0 to 1, unless one has a volume of its own.
     pub volume: f32,
     /// Videos that were made louder or quieter, the last one first.
@@ -117,6 +121,8 @@ impl Default for Settings {
             how: How::default(),
             look: Look { river: true, size: SIZE },
             film_h: FILM_H,
+            panel_w: PANEL_W,
+            ask_delete: true,
             volume: 0.8,
             volumes: Vec::new(),
             autoplay: true,
@@ -195,6 +201,11 @@ impl Settings {
                     let h = value.parse().ok().filter(|v| FILM_HS.contains(v));
                     s.film_h = h.unwrap_or(s.film_h);
                 }
+                "panel-size" => {
+                    let w = value.parse().ok().filter(|v| PANEL_WS.contains(v));
+                    s.panel_w = w.unwrap_or(s.panel_w);
+                }
+                "ask-delete" => s.ask_delete = value == "1",
                 "volume" => {
                     s.volume = volume(value).unwrap_or(s.volume);
                 }
@@ -256,6 +267,8 @@ impl Settings {
         out += &format!("river={}\n", u8::from(self.look.river));
         out += &format!("size={}\n", self.look.size);
         out += &format!("film-size={}\n", self.film_h);
+        out += &format!("panel-size={}\n", self.panel_w);
+        out += &format!("ask-delete={}\n", u8::from(self.ask_delete));
         out += &format!("volume={}\nmuted={}\n", self.volume, u8::from(self.muted));
         out += &format!("autoplay={}\n", u8::from(self.autoplay));
         out += &format!("glow={}\n", u8::from(self.glow));
@@ -299,6 +312,8 @@ mod tests {
                 how,
                 look,
                 film_h: 123.5,
+                panel_w: 456.5,
+                ask_delete: false,
                 volume: 0.25,
                 volumes: vec![("D:\\a|b=c.mp4".into(), 0.5), ("D:\\d.mkv".into(), 0.0)],
                 autoplay: false,
@@ -325,7 +340,7 @@ mod tests {
 
     #[test]
     fn damaged_files_are_harmless() {
-        let text = "window=1,2,x\nwindow=9,9,1,1\nbackdrop=glass\nnonsense\n=\nsize=NaN\nfilm-size=9\nsort=x\nvolume=7\nvolume-of=x|a\nvolume-of=1\nexclude=\nformats=,+,x\n";
+        let text = "window=1,2,x\nwindow=9,9,1,1\nbackdrop=glass\nnonsense\n=\nsize=NaN\nfilm-size=9\npanel-size=9\nsort=x\nvolume=7\nvolume-of=x|a\nvolume-of=1\nexclude=\nformats=,+,x\n";
         assert_eq!(Settings::parse(text), Settings::default());
     }
 }

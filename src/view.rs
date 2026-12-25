@@ -8,7 +8,7 @@ use crate::ui::Rect;
 /// Largest zoom, as display pixels per image pixel.
 pub const MAX_ZOOM: f32 = 40.0;
 /// Small pictures grow to fill the window, but not beyond this.
-const MAX_FIT_ZOOM: f32 = 4.0;
+pub const MAX_FIT_ZOOM: f32 = 4.0;
 /// Smallest zoom, unless the picture has to be even smaller to fit.
 const MIN_ZOOM: f32 = 0.05;
 
@@ -36,6 +36,8 @@ pub struct Stage {
     pub viewport: Rect,
     /// Display pixels per layout unit.
     pub dpi: f32,
+    /// Largest zoom at which the whole picture is shown.
+    pub max_fit: f32,
 }
 
 impl Stage {
@@ -44,7 +46,7 @@ impl Stage {
         if w <= 0.0 || h <= 0.0 {
             return 1.0;
         }
-        (self.viewport.w / w).min(self.viewport.h / h).min(MAX_FIT_ZOOM / self.dpi).max(1e-5)
+        (self.viewport.w / w).min(self.viewport.h / h).min(self.max_fit / self.dpi).max(1e-5)
     }
 
     pub fn scale_range(&self) -> (f32, f32) {
@@ -178,7 +180,8 @@ mod tests {
     use super::*;
 
     fn stage(w: f32, h: f32) -> Stage {
-        Stage { image: (w, h), viewport: Rect::new(0.0, 0.0, 800.0, 600.0), dpi: 1.0 }
+        let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
+        Stage { image: (w, h), viewport, dpi: 1.0, max_fit: MAX_FIT_ZOOM }
     }
 
     /// The image point under a window position.
