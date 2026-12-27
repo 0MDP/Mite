@@ -22,7 +22,7 @@ use crate::loader::Loader;
 use crate::paint::Theme;
 use crate::search::Engine;
 use crate::settings::{Backdrop, Bars, Language, Repeat, Settings};
-use crate::ui::{Extra, Id, Rect};
+use crate::ui::{Extra, Id, Rect, Room};
 
 const PICTURES: usize = 50;
 /// Index of the white picture most scenes show.
@@ -143,7 +143,9 @@ impl Scene {
         self.wait(|a| a.thumbs_ready());
         let begun = Instant::now();
         while begun.elapsed() < Duration::from_secs(5) {
-            if !self.app.step() {
+            // The light around a picture that is worked on goes on until then.
+            let busy = self.app.editor.as_ref().is_some_and(|e| e.busy.is_some());
+            if !self.app.step() || busy {
                 return;
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -385,7 +387,7 @@ fn a_drawing_is_copied_or_discarded() {
     let red = pixels.data.as_chunks::<4>().0.iter().filter(|p| p[2] > 200 && p[1] < 90).count();
     assert!(red > 100, "{red}");
 
-    // It asks first; "no" keeps everything, a second Escape does not.
+    // It asks first; "no" keeps everything, and so does a second Escape.
     s.app.act(Action::Escape);
     s.settle();
     s.draw("discard question");
@@ -394,6 +396,9 @@ fn a_drawing_is_copied_or_discarded() {
     assert!(s.app.question.is_none() && s.app.strokes().len() == 1 && s.app.board.open);
     s.app.act(Action::Escape);
     s.app.act(Action::Escape);
+    assert!(s.app.question.is_none() && s.app.strokes().len() == 1 && s.app.board.open);
+    s.app.act(Action::Escape);
+    s.app.act(Action::Answer(true));
     assert!(s.app.question.is_none() && s.app.strokes().is_empty() && !s.app.board.open);
     assert!(!s.app.unsaved() && s.app.may_close());
 }
@@ -2423,5 +2428,363 @@ fn scrolling_fast() {
             w[n * 99 / 100],
             w[n - 1]
         );
+    }
+}
+
+impl Scene {
+    /// Lets the editor finish what it was asked for.
+    fn edited(&mut self) {
+        self.wait(|a| a.editor.as_ref().is_some_and(|e| e.is_ready()));
+        self.settle();
+    }
+
+    /// The file that is to be written.
+    fn saved(&mut self) -> crate::shell::Save {
+        self.wait(|a| a.effects.iter().any(|e| matches!(e, Effect::Save(_))));
+        let save = self.app.effects.drain(..).find_map(|e| match e {
+            Effect::Save(save) => Some(save),
+            _ => None,
+        });
+        save.unwrap()
+    }
+}
+
+#[test]
+fn a_photo_is_edited() {
+    let folder = Folder::new("editing");
+    let file = folder.file(4);
+    let mut s = Scene::new(&file, true, Backdrop::Mica);
+    s.app.act(Action::Edit);
+    s.edited();
+    assert!(s.app.layout.rect(Id::Keep).is_none(), "nothing to save yet");
+    let middle = s.app.layout.canvas.center();
+    let before = at(&s.draw("edit light"), middle);
+
+    // Exposure up, by turning the scale to the left.
+    let (x, y) = s.app.layout.rect(Id::Ruler).unwrap().center();
+    drag(&mut s, &[(x, y), (x - 100.0, y), (x - 200.0, y)]);
+    s.edited();
+    let shot = s.draw("edit brighter");
+    let after = at(&shot, middle);
+    assert!(after[1] > before[1], "{before:?} {after:?}");
+    assert!(s.app.layout.rect(Id::Keep).is_some());
+    s.app.hold_original(true);
+    assert!(at(&s.draw("edit held"), middle)[1].abs_diff(before[1]) < 3);
+    s.app.hold_original(false);
+    s.click(Id::Compare);
+    let (x, y) = s.app.layout.canvas.center();
+    drag(&mut s, &[(x, y), (x + 100.0, y)]);
+    s.draw("edit compared");
+    s.click(Id::Compare);
+    s.app.act(Action::Undo);
+    s.edited();
+    assert!(at(&s.draw("edit undone"), middle)[1].abs_diff(before[1]) < 3);
+    s.app.act(Action::Redo);
+
+    for (room, name) in [
+        (Room::Color, "edit colour"),
+        (Room::Look, "edit look"),
+        (Room::Erase, "edit erase offer"),
+        (Room::Behind, "edit background offer"),
+    ] {
+        s.click(Id::Room(room));
+        s.edited();
+        if room == Room::Look {
+            s.click(Id::Cell(5));
+            s.edited();
+        }
+        s.draw(name);
+    }
+
+    // What is taken back by hand leaves no step.
+    s.click(Id::Room(Room::Color));
+    let steps = s.app.editor.as_ref().unwrap().steps.len();
+    s.app.act(Action::Go(4));
+    assert_eq!(s.app.editor.as_ref().unwrap().steps.len(), steps + 1);
+    s.app.act(Action::Go(-4));
+    assert_eq!(s.app.editor.as_ref().unwrap().steps.len(), steps);
+
+    // Small spots need no network.
+    s.click(Id::Room(Room::Erase));
+    s.click(Id::Later);
+    let (x, y) = s.app.layout.canvas.center();
+    s.draw("edit erase");
+    drag(&mut s, &[(x, y), (x + 40.0, y)]);
+    std::thread::sleep(Duration::from_millis(400));
+    s.draw("edit erasing");
+    s.edited();
+    assert_eq!(s.app.editor.as_ref().unwrap().recipe.patches.len(), 1);
+
+    s.click(Id::Room(Room::Hide));
+    drag(&mut s, &[(x - 200.0, y - 60.0), (x - 60.0, y + 60.0)]);
+    s.edited();
+    s.draw("edit hidden");
+
+    s.click(Id::Room(Room::Draw));
+    drag(&mut s, &[(x - 100.0, y - 100.0), (x + 100.0, y - 60.0), (x + 200.0, y - 120.0)]);
+    s.edited();
+    s.draw("edit drawing");
+
+    // Half as wide.
+    s.click(Id::Room(Room::Crop));
+    s.edited();
+    let c = s.app.crop_on_screen().unwrap();
+    drag(&mut s, &[(c.right(), c.center().1), (c.center().0, c.center().1)]);
+    s.edited();
+    s.draw("edit crop");
+    let e = s.app.editor.as_ref().unwrap();
+    let (w, h) = e.recipe.geometry.result(e.size);
+    assert!(w.abs_diff(450) <= 4 && h == 600, "{w} × {h}");
+    s.click(Id::Room(Room::Light));
+    s.edited();
+    s.draw("edit cropped");
+
+    // Nothing is lost without asking.
+    s.app.act(Action::Escape);
+    s.draw("edit question");
+    assert!(s.app.question.is_some());
+    // The second time it only leads back.
+    s.app.act(Action::Escape);
+    assert!(s.app.question.is_none() && s.app.editor.is_some());
+    assert!(s.app.editor.is_some() && !s.app.may_close());
+    s.click(Id::No);
+
+    s.app.effects.clear();
+    s.app.act(Action::Keep { copy: false });
+    let save = s.saved();
+    assert!(save.replace && save.format == Format::Bmp);
+    std::fs::write(&file, save.data.as_slice()).unwrap();
+    s.app.on_saved(file.clone(), Some(file.clone()));
+    assert!(s.app.editor.is_none());
+    s.wait(|a| a.picture().is_some_and(|p| p.size == (w, h)));
+    s.settle();
+    s.draw("edit saved");
+    assert!(s.app.may_close());
+}
+
+#[test]
+fn a_tall_photo_is_edited() {
+    let folder = Folder::new("editing-tall");
+    let mut s = Scene::new(&folder.file(5), false, Backdrop::Mica);
+    // What was drawn outside goes on in the editor.
+    s.click(Id::Draw);
+    let (x, y) = s.app.layout.canvas.center();
+    drag(&mut s, &[(x - 80.0, y), (x + 80.0, y)]);
+    s.app.act(Action::Edit);
+    s.edited();
+    assert_eq!(s.app.editor.as_ref().unwrap().recipe.strokes.len(), 1);
+    s.draw("tall light");
+    for (room, name) in [
+        (Room::Crop, "tall crop"),
+        (Room::Color, "tall colour"),
+        (Room::Look, "tall look"),
+        (Room::Draw, "tall draw"),
+        (Room::Erase, "tall erase"),
+        (Room::Hide, "tall hide"),
+    ] {
+        s.click(Id::Room(room));
+        s.edited();
+        s.draw(name);
+    }
+    // Nothing new was done, so there is nothing to ask.
+    s.app.act(Action::Escape);
+    assert!(s.app.editor.is_none() && s.app.question.is_none());
+    assert_eq!(s.app.strokes().len(), 1);
+
+    // Turned before: it is edited as it is seen.
+    s.app.act(Action::Rotate(1));
+    s.settle();
+    s.app.act(Action::Edit);
+    s.edited();
+    let e = s.app.editor.as_ref().unwrap();
+    assert_eq!(e.recipe.geometry.result(e.size), (900, 600));
+    s.draw("tall turned");
+}
+
+#[test]
+fn edits_are_applied_to_many() {
+    let folder = Folder::new("editing-many");
+    let mut s = Scene::new(&folder.file(0), true, Backdrop::Mica);
+    s.app.act(Action::Edit);
+    s.edited();
+    s.app.act(Action::Go(5));
+    s.edited();
+    s.app.act(Action::CopyEdits);
+    s.app.effects.clear();
+    s.app.apply_for_test(vec![folder.file(1), folder.file(2)]);
+    for n in [1, 2] {
+        let save = s.saved();
+        assert_eq!(save.path, folder.file(n));
+        assert!(save.replace && save.format == Format::Bmp);
+        assert!(!save.data.as_slice().is_empty());
+        s.draw("applying");
+        s.app.on_saved(folder.file(n), Some(folder.file(n)));
+    }
+    assert!(s.app.notice().is_some_and(|n| n.ended == Some(true)));
+    s.draw("applied");
+}
+
+#[test]
+fn downloads_are_told() {
+    use crate::fetch::{Brain, Progress};
+    let folder = Folder::new("downloads");
+    let mut s = Scene::new(&folder.file(4), true, Backdrop::Mica);
+    s.app.act(Action::Edit);
+    s.edited();
+    s.click(Id::Room(Room::Erase));
+    let going = Progress::Loading { done: 91_000_000, speed: 7.4e6 };
+    s.app.fetch_for_test(Brain::Eraser, going);
+    s.draw("download in the editor");
+    assert!(s.app.is_getting(Brain::Eraser));
+    // It goes on after leaving.
+    s.app.act(Action::Escape);
+    s.settle();
+    s.draw("download outside");
+    s.app.act(Action::Gallery);
+    s.settle();
+    s.draw("download gallery");
+    assert!(s.app.layout.rect(Id::NoticeStop).is_some());
+    s.app.fetch_for_test(Brain::Eraser, Progress::Failed);
+    s.draw("download failed");
+    assert!(s.app.notice().is_some_and(|n| n.ended == Some(false)));
+    s.app.on_timer(Timer::News);
+    assert!(s.app.notice().is_none());
+}
+
+/// Needs both networks in the folder `MITE_MODELS`.
+#[test]
+#[ignore]
+fn the_networks_are_used() {
+    let folder = Folder::new("networks");
+    let mut s = Scene::new(&folder.file(4), true, Backdrop::Mica);
+    s.app.act(Action::Settings);
+    s.settle();
+    s.draw("settings stored");
+    s.app.act(Action::Edit);
+    s.edited();
+    s.click(Id::Room(Room::Behind));
+    s.click(Id::Cell(2));
+    s.draw("network cutting");
+    s.edited();
+    assert!(s.app.editor.as_ref().unwrap().recipe.is_transparent());
+    s.draw("network cut");
+    s.click(Id::Cell(1));
+    s.edited();
+    s.draw("network blurred");
+    s.click(Id::Cell(0));
+    s.edited();
+    s.click(Id::Room(Room::Erase));
+    let r = s.app.layout.canvas;
+    let (x, y) = (r.x + r.w * 0.64, r.y + r.h * 0.28);
+    let spot: Vec<_> =
+        (0..40).map(|i| (x + 60.0 * (i as f32 * 0.9).sin(), y - 50.0 + 2.5 * i as f32)).collect();
+    drag(&mut s, &spot);
+    s.draw("network erasing");
+    s.edited();
+    s.draw("network erased");
+    s.click(Id::Room(Room::Hide));
+    s.click(Id::Cell(3));
+    s.edited();
+    s.click(Id::Cell(4));
+    s.edited();
+}
+
+/// Needs a new folder `MITE_ORIGINALS`, and leaves files in the Recycle Bin.
+#[test]
+#[ignore]
+fn the_original_comes_back() {
+    let folder = Folder::new("originals");
+    let file = folder.file(0);
+    let first = std::fs::read(&file).unwrap();
+    let mut s = Scene::new(&file, true, Backdrop::Mica);
+    let owner = windows::Win32::Foundation::HWND::default();
+    for _ in 0..2 {
+        s.app.act(Action::Edit);
+        s.edited();
+        s.app.act(Action::Go(10));
+        s.edited();
+        s.app.effects.clear();
+        s.app.act(Action::Keep { copy: false });
+        let save = s.saved();
+        let to = crate::shell::save(owner, &save).unwrap();
+        assert_eq!(to.as_ref(), Some(&file));
+        s.app.on_saved(file.clone(), to);
+        s.wait(|a| a.picture().is_some());
+        s.settle();
+        assert_ne!(std::fs::read(&file).unwrap(), first);
+        assert!(s.app.has_original());
+    }
+    s.app.effects.clear();
+    s.app.act(Action::Revert);
+    assert!(s.app.effects.iter().any(|e| matches!(e, Effect::Revert(p) if *p == file)));
+    assert!(crate::shell::revert(owner, &file));
+    s.app.on_reverted(&file);
+    assert_eq!(std::fs::read(&file).unwrap(), first);
+    assert!(!s.app.has_original());
+}
+
+/// Colours of one photo on another: `MITE_COLORS` is a list of pairs, and what
+/// comes of them is put where the frames go.
+#[test]
+#[ignore]
+fn colours_of_photos() {
+    use crate::edit::{Borrowed, Recipe, palette};
+    // SAFETY: first COM call of this thread.
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let f = decode::factory().unwrap();
+    for (n, pair) in std::env::var("MITE_COLORS").unwrap().split(';').enumerate() {
+        let (a, b) = pair.split_once(',').unwrap();
+        let open = |p: &str| decode::decode(&f, Path::new(p), Some((900, 900))).unwrap();
+        let (a, b) = (open(a).pixels, open(b).pixels);
+        let borrowed =
+            Some(std::sync::Arc::new(Borrowed { palette: palette(&b), name: String::new() }));
+        let r = Recipe { borrowed, ..Recipe::default() };
+        let begun = Instant::now();
+        let new = r.colored(&a, (a.w, a.h));
+        eprintln!("{:?}", begun.elapsed());
+        for (p, name) in [(&a, "a"), (&b, "b"), (&new, "c")] {
+            let out = std::env::var("MITE_SHOTS").unwrap();
+            let path = Path::new(&out).join(format!("colours {n}{name}.raw"));
+            let mut data = [p.w.to_le_bytes(), p.h.to_le_bytes()].concat();
+            data.extend(&p.data);
+            std::fs::write(path, data).unwrap();
+        }
+    }
+}
+
+/// Needs `target/faces/selfie.jpg`, a photo with a crowd.
+#[test]
+#[ignore]
+fn faces_are_hidden() {
+    let folder = Folder::new("faces");
+    let file = folder.0.join("picture 60.jpg");
+    std::fs::copy("target/faces/selfie.jpg", &file).unwrap();
+    let mut s = Scene::with(&file, true, Backdrop::Mica, PICTURES + 1);
+    s.app.act(Action::Edit);
+    s.edited();
+    s.click(Id::Room(Room::Hide));
+    s.click(Id::Cell(1));
+    s.click(Id::Cell(3));
+    s.edited();
+    assert!(s.app.editor.as_ref().unwrap().recipe.hidden.len() > 100);
+    s.draw("faces hidden");
+}
+
+#[test]
+fn an_edited_photo_stays_where_it_is() {
+    for n in [4, 5] {
+        let folder = Folder::new(&format!("rooms-{n}"));
+        let mut s = Scene::new(&folder.file(n), true, Backdrop::Mica);
+        s.app.act(Action::Edit);
+        s.edited();
+        let mut places = Vec::new();
+        for room in Room::ALL {
+            s.click(Id::Room(room));
+            s.edited();
+            let e = s.app.editor.as_ref().unwrap();
+            let r = e.view.image_rect(&s.app.edit_stage().unwrap());
+            places.push([r.x, r.y, r.w, r.h].map(f32::round));
+        }
+        assert!(places.iter().all(|p| *p == places[0]), "{places:?}");
     }
 }

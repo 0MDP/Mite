@@ -5,6 +5,8 @@
 //! `loader` runs `decode`, `ocr` and `folder` on background threads, and
 //! `shell` talks to the rest of Windows. `cast` shows files on a TV and `search`
 //! looks for pictures on the web, both with the help of `web`.
+//! `edit` changes pictures, `studio` has that done in the background, `model` runs
+//! the networks some of it needs, and `fetch` downloads them.
 
 #![windows_subsystem = "windows"]
 
@@ -13,14 +15,18 @@ mod cast;
 mod catalog;
 mod decode;
 mod drawing;
+mod edit;
 mod export;
+mod fetch;
 mod field;
 mod folder;
 mod gallery;
 mod gfx;
 mod i18n;
 mod loader;
+mod model;
 mod ocr;
+mod originals;
 mod paint;
 mod remembered;
 mod rescue;
@@ -32,6 +38,7 @@ mod shell;
 mod sizes;
 mod sound;
 mod strip;
+mod studio;
 mod trace;
 mod ui;
 mod video;

@@ -71,7 +71,7 @@ impl Format {
         matches!(self, Self::Jpeg | Self::Tiff)
     }
 
-    fn holds_transparency(self) -> bool {
+    pub fn holds_transparency(self) -> bool {
         matches!(self, Self::Png | Self::Tiff)
     }
 
@@ -94,7 +94,7 @@ pub struct Plan {
     pub format: Format,
     /// Of a JPEG, up to 100.
     pub quality: u8,
-    /// Of the upright picture.
+    /// Of the upright picture; nothing if it is to stay as large as it is.
     pub size: (u32, u32),
     /// Keep what the camera wrote.
     pub exif: bool,
@@ -258,19 +258,28 @@ fn load(f: &IWICImagingFactory, plan: &Plan) -> Result<Upright> {
             single: false,
         });
     }
+    let recipe = layer.and_then(|l| l.recipe.as_ref());
     let d = decode::open(f, &plan.path)?;
     // SAFETY: plain COM calls on live objects.
     let (container, count) = unsafe { (d.GetContainerFormat()?, d.GetFrameCount()?) };
     let frame = decode::main_frame(&d, &container)?;
     let src: IWICBitmapSource = frame.cast()?;
     let how: Orientation = decode::orientation(&frame, &container).rotated(plan.turns);
-    let want = how.apply_size(plan.size);
+    let whole = decode::size_of(&src)?;
+    // What is edited is only made smaller in the end.
+    let want = if recipe.is_some() { whole } else { how.apply_size(plan.size) };
     if u32::try_from(u64::from(want.0) * u64::from(want.1) * 4).is_err() {
         return Err(E_OUTOFMEMORY.into());
     }
     let mut pixels = decode::resized(f, &src, want)?.oriented(how);
     if let Some(layer) = layer {
-        drawing::draw_on(f, &mut pixels, &layer.strokes, decode::size_of(&src)?, how)?;
+        drawing::draw_on(f, &mut pixels, &layer.strokes, whole, how)?;
+    }
+    if let Some(recipe) = recipe {
+        pixels = recipe.finished(f, pixels)?;
+        if plan.size != (0, 0) && plan.size != (pixels.w, pixels.h) {
+            pixels = decode::resized(f, &decode::source(f, &pixels)?, plan.size)?;
+        }
     }
     let (mut x, mut y) = (0.0, 0.0);
     // SAFETY: both pointers are valid for the call.

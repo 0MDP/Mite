@@ -5,7 +5,7 @@
 use std::path::Path;
 
 /// In the order of `gfx::Symbol`.
-const SYMBOLS: [&str; 77] = [
+const SYMBOLS: [&str; 95] = [
     "edit",
     "rotate",
     "delete",
@@ -83,6 +83,24 @@ const SYMBOLS: [&str; 77] = [
     "palette",
     "repeat-all",
     "repeat-one",
+    "crop",
+    "light",
+    "color",
+    "looks",
+    "behind",
+    "hide",
+    "undo",
+    "redo",
+    "flip",
+    "aspect",
+    "reset",
+    "auto",
+    "compare",
+    "history",
+    "face",
+    "blocks",
+    "blur",
+    "black",
 ];
 
 fn main() {

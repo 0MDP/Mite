@@ -16,8 +16,10 @@ pub enum About {
     Deleting(Vec<PathBuf>),
     /// Closing the window although something that was drawn has not been saved.
     Leaving,
-    /// Forgetting what was drawn on the current picture.
+    /// Forgetting what was drawn on the current picture, or how it was edited.
     Discarding,
+    /// Whether the copied edits are to be applied to these files.
+    Applying(Vec<PathBuf>),
 }
 
 pub struct Question {
@@ -31,6 +33,7 @@ impl Question {
         match self.about {
             About::Deleting(_) => [s.cancel, s.delete_all],
             About::Leaving => [s.cancel, s.close],
+            About::Applying(_) => [s.cancel, s.apply],
             // "Cancel" could mean either of the two here.
             About::Discarding => [s.go_back, s.discard],
         }
@@ -65,6 +68,8 @@ impl App {
         match q.about {
             _ if !yes => {}
             About::Leaving => self.give_up_drawing(),
+            About::Applying(files) => self.apply_to(files),
+            About::Discarding if self.editor.is_some() => self.leave_editor(),
             About::Discarding => {
                 self.discard_drawing();
                 // There may be others.

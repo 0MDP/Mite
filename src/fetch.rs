@@ -1,0 +1,479 @@
+//! Downloads the files of the neural networks, once somebody wants them.
+//!
+//! Not every server can be reached from everywhere, so there are several with
+//! the same file. All are tried at once, and the quickest one is used; should it
+//! fail on the way, the next one goes on from there. What comes is checked, so
+//! it does not matter who it is from.
+
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{ERROR_CRC, WININET_E_INVALID_SERVER_RESPONSE};
+use windows::Win32::Networking::WinHttp::*;
+use windows::Win32::Security::Cryptography::*;
+use windows::core::{Error, HSTRING, PCWSTR, PWSTR, Result, w};
+
+/// A neural network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Brain {
+    /// Fills in what is behind something that was erased.
+    Eraser,
+    /// Tells the foreground from the background.
+    Cutter,
+}
+
+/// A file that several servers have.
+#[derive(Clone, Debug)]
+pub struct Source {
+    pub name: String,
+    pub bytes: u64,
+    pub sha256: String,
+    pub mirrors: Vec<String>,
+}
+
+impl Brain {
+    pub const ALL: [Self; 2] = [Self::Eraser, Self::Cutter];
+
+    pub fn source(self) -> Source {
+        const LAMA: &str = "Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx";
+        const BIREFNET: &str =
+            "onnx-community/BiRefNet_lite-ONNX/resolve/main/onnx/model_fp16.onnx";
+        let everywhere = |path: &str| {
+            ["https://huggingface.co", "https://hf-mirror.com"].map(|s| format!("{s}/{path}"))
+        };
+        match self {
+            Self::Eraser => Source {
+                name: "lama.onnx".to_owned(),
+                bytes: 208_044_816,
+                sha256: "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6"
+                    .to_owned(),
+                mirrors: everywhere(LAMA).to_vec(),
+            },
+            Self::Cutter => {
+                let mut mirrors = everywhere(BIREFNET).to_vec();
+                mirrors.push(
+                    "https://www.modelscope.cn/models/onnx-community/BiRefNet_lite-ONNX\
+                     /resolve/master/onnx/model_fp16.onnx"
+                        .to_owned(),
+                );
+                Source {
+                    name: "birefnet-lite.onnx".to_owned(),
+                    bytes: 114_538_221,
+                    sha256: "d39b897ceb16ae654c1731f3dba0cf9b368d9cae74b5a57459b455cc8bfec402"
+                        .to_owned(),
+                    mirrors,
+                }
+            }
+        }
+    }
+
+    pub fn file(self, dir: &Path) -> PathBuf {
+        dir.join(self.source().name)
+    }
+
+    /// Whether it has been downloaded.
+    pub fn is_here(self, dir: &Path) -> bool {
+        let size = std::fs::metadata(self.file(dir)).map(|m| m.len());
+        size.is_ok_and(|n| n == self.source().bytes)
+    }
+}
+
+/// Where these files are kept.
+pub fn folder() -> Option<PathBuf> {
+    if cfg!(test) {
+        // What is on the computer must not make a difference.
+        return std::env::var_os("MITE_MODELS").map(PathBuf::from);
+    }
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(base).join(crate::APP_ID).join("models"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Progress {
+    /// Trying the servers.
+    Looking,
+    /// Bytes that are here, and how many there are per second.
+    Loading {
+        done: u64,
+        speed: f64,
+    },
+    /// Everything has arrived and is being looked at.
+    Checking,
+    Finished,
+    Cancelled,
+    Failed,
+}
+
+/// Longest wait for a server that does not answer.
+const PATIENCE: i32 = 12_000;
+/// What is read from each of them to see how quick it is.
+const SAMPLE: u64 = 384 << 10;
+
+/// Gets the file into `dir`. Returns the last progress it has reported.
+pub fn fetch(s: &Source, dir: &Path, stop: &AtomicBool, report: &dyn Fn(Progress)) -> Progress {
+    let how = match try_all(s, dir, stop, report) {
+        Ok(true) => Progress::Finished,
+        Ok(false) => Progress::Cancelled,
+        Err(_) => Progress::Failed,
+    };
+    report(how);
+    how
+}
+
+fn try_all(s: &Source, dir: &Path, stop: &AtomicBool, report: &dyn Fn(Progress)) -> Result<bool> {
+    std::fs::create_dir_all(dir)?;
+    let part = dir.join(format!("{}.part", s.name));
+    report(Progress::Looking);
+    let mut last = Error::from(WININET_E_INVALID_SERVER_RESPONSE);
+    let order = quickest(s, stop);
+    // Twice, in case a connection was only lost for a moment.
+    for url in order.iter().chain(&order) {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        match load(s, url, &part, stop, report) {
+            Ok(false) => return Ok(false),
+            Ok(true) => {
+                report(Progress::Checking);
+                if sum(&part)?.eq_ignore_ascii_case(&s.sha256) {
+                    std::fs::rename(&part, dir.join(&s.name))?;
+                    return Ok(true);
+                }
+                // Something else than it should be; from the start with another.
+                std::fs::remove_file(&part)?;
+                last = ERROR_CRC.into();
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// The servers that have the file, the quickest one first.
+fn quickest(s: &Source, stop: &AtomicBool) -> Vec<String> {
+    let (tell, told) = mpsc::channel();
+    for url in &s.mirrors {
+        let (tell, url, bytes) = (tell.clone(), url.clone(), s.bytes);
+        std::thread::spawn(move || {
+            let begun = Instant::now();
+            let works = (|| {
+                let mut r = Response::get(&url, 0, Some(SAMPLE.min(bytes) - 1))?;
+                let mut buffer = vec![0u8; 64 << 10];
+                let mut left = SAMPLE.min(bytes);
+                while left > 0 {
+                    let n = r.read(&mut buffer)?;
+                    if n == 0 {
+                        break;
+                    }
+                    left = left.saturating_sub(n as u64);
+                }
+                Ok::<_, Error>(left == 0 && r.total == Some(bytes))
+            })();
+            let _ = tell.send((url, begun.elapsed(), works.unwrap_or(false)));
+        });
+    }
+    drop(tell);
+    let begun = Instant::now();
+    let mut found: Vec<(String, Duration)> = Vec::new();
+    loop {
+        // Once one works, the others only get a little more time.
+        let limit =
+            found.first().map_or(Duration::from_secs(20), |f| f.1 * 2 + Duration::from_millis(400));
+        match told.recv_timeout(Duration::from_millis(100)) {
+            Ok((url, time, true)) => found.push((url, time)),
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if begun.elapsed() > limit || stop.load(Ordering::Relaxed) {
+            break;
+        }
+    }
+    found.sort_by_key(|f| f.1);
+    let mut all: Vec<String> = found.into_iter().map(|f| f.0).collect();
+    // The rest may still turn out to work.
+    let rest: Vec<_> = s.mirrors.iter().filter(|m| !all.contains(m)).cloned().collect();
+    all.extend(rest);
+    all
+}
+
+/// Goes on with the file from one server. Returns whether all of it is there now
+/// and not, that is, whether it was stopped.
+fn load(
+    s: &Source,
+    url: &str,
+    part: &Path,
+    stop: &AtomicBool,
+    report: &dyn Fn(Progress),
+) -> Result<bool> {
+    let mut file = File::options().create(true).write(true).truncate(false).open(part)?;
+    let mut done = file.metadata()?.len();
+    if done > s.bytes {
+        file.set_len(0)?;
+        done = 0;
+    }
+    if done == s.bytes {
+        return Ok(true);
+    }
+    let mut r = Response::get(url, done, None)?;
+    if r.total != Some(s.bytes) {
+        return Err(WININET_E_INVALID_SERVER_RESPONSE.into());
+    }
+    // Not every server can start in the middle.
+    done = r.from;
+    file.set_len(done)?;
+    file.seek(SeekFrom::Start(done))?;
+    let mut buffer = vec![0u8; 128 << 10];
+    let (mut speed, mut before, mut since) = (0.0f64, done, Instant::now());
+    report(Progress::Loading { done, speed });
+    while done < s.bytes {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let n = r.read(&mut buffer)?;
+        if n == 0 {
+            return Err(WININET_E_INVALID_SERVER_RESPONSE.into());
+        }
+        file.write_all(&buffer[..n])?;
+        done += n as u64;
+        let time = since.elapsed().as_secs_f64();
+        if time > 0.25 {
+            let now = (done - before) as f64 / time;
+            // Without jumping up and down.
+            speed = if speed == 0.0 { now } else { speed * 0.75 + now * 0.25 };
+            (before, since) = (done, Instant::now());
+            report(Progress::Loading { done, speed });
+        }
+    }
+    file.sync_all()?;
+    Ok(done == s.bytes)
+}
+
+fn sum(file: &Path) -> Result<String> {
+    let mut file = File::open(file)?;
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut out = [0u8; 32];
+    // SAFETY: the handle is used only here, and destroyed at the end.
+    unsafe {
+        let mut hash = BCRYPT_HASH_HANDLE::default();
+        BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut hash, None, None, 0).ok()?;
+        let mut run = || -> Result<()> {
+            loop {
+                let n = file.read(&mut buffer)?;
+                if n == 0 {
+                    return BCryptFinishHash(hash, &mut out, 0).ok();
+                }
+                BCryptHashData(hash, &buffer[..n], 0).ok()?;
+            }
+        };
+        let done = run();
+        let _ = BCryptDestroyHash(hash);
+        done?;
+    }
+    Ok(out.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// A handle of WinHTTP that is closed in the end.
+struct Handle(*mut core::ffi::c_void);
+
+impl Handle {
+    fn new(h: *mut core::ffi::c_void) -> Result<Self> {
+        if h.is_null() { Err(Error::from_thread()) } else { Ok(Self(h)) }
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: ours, and not used any more.
+        let _ = unsafe { WinHttpCloseHandle(self.0) };
+    }
+}
+
+struct Response {
+    request: Handle,
+    // They have to go after the request.
+    _connection: Handle,
+    _session: Handle,
+    /// The first byte that will be read, and how many the whole file has.
+    from: u64,
+    total: Option<u64>,
+}
+
+impl Response {
+    fn get(url: &str, from: u64, to: Option<u64>) -> Result<Self> {
+        let url: Vec<u16> = url.encode_utf16().collect();
+        let (mut host, mut path) = ([0u16; 256], [0u16; 2048]);
+        // SAFETY: the buffers are as long as they are said to be, and all strings
+        // outlive the calls.
+        unsafe {
+            let mut parts = URL_COMPONENTS {
+                dwStructSize: size_of::<URL_COMPONENTS>() as u32,
+                lpszHostName: PWSTR(host.as_mut_ptr()),
+                dwHostNameLength: host.len() as u32,
+                lpszUrlPath: PWSTR(path.as_mut_ptr()),
+                dwUrlPathLength: path.len() as u32,
+                ..Default::default()
+            };
+            WinHttpCrackUrl(&url, 0, &mut parts)?;
+            let agent = HSTRING::from(concat!("Mite/", env!("CARGO_PKG_VERSION")));
+            let how = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+            let session = Handle::new(WinHttpOpen(&agent, how, None, None, 0))?;
+            WinHttpSetTimeouts(session.0, PATIENCE, PATIENCE, PATIENCE, PATIENCE)?;
+            let connection =
+                Handle::new(WinHttpConnect(session.0, PCWSTR(host.as_ptr()), parts.nPort, 0))?;
+            let flags = if parts.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS {
+                WINHTTP_FLAG_SECURE
+            } else {
+                Default::default()
+            };
+            let path = PCWSTR(path.as_ptr());
+            let none = std::ptr::null();
+            let request =
+                WinHttpOpenRequest(connection.0, w!("GET"), path, None, None, none, flags);
+            let request = Handle::new(request)?;
+            let end = to.map(|v| v.to_string()).unwrap_or_default();
+            let range: Vec<u16> = format!("Range: bytes={from}-{end}").encode_utf16().collect();
+            WinHttpSendRequest(request.0, Some(&range), None, 0, 0, 0)?;
+            WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;
+            let text = |what: u32| {
+                let mut value = [0u16; 128];
+                let mut size = size_of_val(&value) as u32;
+                let to = Some(value.as_mut_ptr().cast());
+                WinHttpQueryHeaders(request.0, what, None, to, &mut size, std::ptr::null_mut())
+                    .ok()?;
+                Some(String::from_utf16_lossy(&value[..(size as usize / 2).min(value.len())]))
+            };
+            let number = |s: &str| s.trim().parse::<u64>().ok();
+            let (from, total) = match text(WINHTTP_QUERY_STATUS_CODE).as_deref() {
+                Some("200") => (0, text(WINHTTP_QUERY_CONTENT_LENGTH).and_then(|t| number(&t))),
+                Some("206") => {
+                    // "bytes 0-99/1234"
+                    let range = text(WINHTTP_QUERY_CONTENT_RANGE).unwrap_or_default();
+                    let start = range.trim_start_matches("bytes ").split('-').next();
+                    if start.and_then(number) != Some(from) {
+                        return Err(WININET_E_INVALID_SERVER_RESPONSE.into());
+                    }
+                    (from, range.rsplit('/').next().and_then(number))
+                }
+                _ => return Err(WININET_E_INVALID_SERVER_RESPONSE.into()),
+            };
+            Ok(Self { request, _connection: connection, _session: session, from, total })
+        }
+    }
+
+    /// Returns 0 at the end.
+    fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
+        let mut read = 0;
+        // SAFETY: the buffer is as long as the call is told.
+        unsafe {
+            let to = buffer.as_mut_ptr().cast();
+            WinHttpReadData(self.request.0, to, buffer.len() as u32, &mut read)?;
+        }
+        Ok(read as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+
+    /// Serves these bytes, but breaks off after `most` of them.
+    fn server(data: Vec<u8>, most: usize) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/file", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let (mut from, mut to) = (0, data.len() - 1);
+                for line in BufReader::new(stream.try_clone().unwrap()).lines() {
+                    let Ok(line) = line else { break };
+                    if let Some(range) = line.strip_prefix("Range: bytes=") {
+                        let (a, b) = range.split_once('-').unwrap();
+                        from = a.parse().unwrap();
+                        to = b.parse().unwrap_or(to);
+                    }
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes \
+                     {from}-{to}/{}\r\nConnection: close\r\n\r\n",
+                    to + 1 - from,
+                    data.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&data[from..=to.min(from + most)]);
+            }
+        });
+        address
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mite-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn data() -> Vec<u8> {
+        (0..3_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect()
+    }
+
+    fn source(dir: &Path, mirrors: Vec<String>) -> Source {
+        std::fs::write(dir.join("right"), data()).unwrap();
+        let sha256 = sum(&dir.join("right")).unwrap();
+        Source { name: "file".to_owned(), bytes: 3_000_000, sha256, mirrors }
+    }
+
+    #[test]
+    fn another_server_goes_on() {
+        let dir = folder("mirrors");
+        let mut wrong = data();
+        wrong[2_000_000] ^= 1;
+        let mirrors = vec![
+            "http://127.0.0.1:1/file".to_owned(),
+            // Would be the end of it, were it the only one.
+            server(data(), 1_000_000),
+            server(data(), usize::MAX - 3_000_000),
+        ];
+        let s = source(&dir, mirrors);
+        let seen = Mutex::new(Vec::new());
+        let stop = AtomicBool::new(false);
+        let how = fetch(&s, &dir, &stop, &|p| seen.lock().unwrap().push(p));
+        assert_eq!(how, Progress::Finished);
+        assert!(std::fs::read(dir.join("file")).unwrap() == data());
+        assert_eq!(seen.lock().unwrap()[0], Progress::Looking);
+
+        // Of the right size, but not the right file.
+        std::fs::remove_file(dir.join("file")).unwrap();
+        let s = Source { mirrors: vec![server(wrong, usize::MAX - 3_000_000)], ..s };
+        assert_eq!(fetch(&s, &dir, &stop, &|_| ()), Progress::Failed);
+        assert!(!dir.join("file").exists());
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(fetch(&s, &dir, &stop, &|_| ()), Progress::Cancelled);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Asks the real servers for a small part: `cargo test real_mirrors -- --ignored`.
+    #[test]
+    #[ignore]
+    fn real_mirrors() {
+        for brain in Brain::ALL {
+            let s = brain.source();
+            let asked = s.mirrors.iter().map(|url| {
+                let r = Response::get(url, 1000, Some(2000)).map(|r| (r.from, r.total));
+                println!("{url}: {r:?}");
+                r.is_ok_and(|r| r == (1000, Some(s.bytes)))
+            });
+            // Not each of them can be reached from everywhere.
+            assert!(asked.filter(|works| *works).count() >= 1);
+            println!("quickest: {:?}", quickest(&s, &AtomicBool::new(false)));
+        }
+    }
+}

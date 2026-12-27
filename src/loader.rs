@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Imaging::IWICImagingFactory;
@@ -16,6 +16,7 @@ use crate::cast::{self, Caster, Device, News};
 use crate::catalog::{self, Known, Listing, Place, Query};
 use crate::decode::{self, Decoded, Exif, Frame, Orientation, Pixels};
 use crate::export::{self, Plan, Ready, Sample};
+use crate::fetch::{self, Brain, Progress};
 use crate::folder::{self, Entry};
 use crate::ocr;
 use crate::remembered;
@@ -23,6 +24,7 @@ use crate::rescue::{self, Rescued};
 use crate::search::{self, Engine};
 use crate::shell;
 use crate::sizes::{self, Sizes};
+use crate::studio::{Made, Studio};
 
 /// Posted to the window when `take` has something to return.
 pub const WM_LOADED: u32 = WM_APP + 1;
@@ -150,6 +152,9 @@ pub enum Done {
     },
     /// None if it does not move.
     Moving(PathBuf, i32, Vec<Frame>),
+    /// For the editor.
+    Studio(Made),
+    Fetch(Brain, Progress),
 }
 
 #[derive(Default)]
@@ -177,6 +182,8 @@ struct Shared {
     /// Work nobody is waiting for.
     slow: Queue,
     sizes: Mutex<Option<Sizes>>,
+    /// Started when a picture is edited for the first time.
+    studio: OnceLock<Studio>,
     done: Mutex<Vec<Done>>,
     hwnd: AtomicIsize,
     /// The window has been told about what is in `done`.
@@ -239,6 +246,7 @@ impl Loader {
             moving: Queue::default(),
             slow: Queue::default(),
             sizes: Mutex::default(),
+            studio: OnceLock::new(),
             done: Mutex::default(),
             hwnd: AtomicIsize::new(0),
             told: AtomicBool::new(false),
@@ -387,6 +395,32 @@ impl Loader {
     pub fn caster(&self, device: Device, number: u64) -> Caster {
         let s = self.0.clone();
         Caster::new(device, move |news| s.finish(Done::Cast(number, news)))
+    }
+
+    /// Where pictures are edited.
+    pub fn studio(&self) -> Studio {
+        let start = || {
+            // Not the other way round as well: that would keep both for ever.
+            let s = Arc::downgrade(&self.0);
+            Studio::new(move |made| {
+                if let Some(s) = s.upgrade() {
+                    s.finish(Done::Studio(made));
+                }
+            })
+        };
+        self.0.studio.get_or_init(start).clone()
+    }
+
+    /// Downloads a network, unless it is told to stop.
+    pub fn fetch(&self, brain: Brain, stop: Arc<AtomicBool>) {
+        let s = self.0.clone();
+        std::thread::spawn(move || {
+            let tell = |progress| s.finish(Done::Fetch(brain, progress));
+            match fetch::folder() {
+                Some(dir) => drop(fetch::fetch(&brain.source(), &dir, &stop, &tell)),
+                None => tell(Progress::Failed),
+            }
+        });
     }
 
     /// Drops all waiting questions for proportions.

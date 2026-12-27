@@ -143,6 +143,8 @@ pub struct Settings {
     pub glow: bool,
     /// Round corners of the picture.
     pub rounded: bool,
+    /// One can draw on a picture without opening the editor.
+    pub quick_draw: bool,
     pub bars: Bars,
     pub filters: Filters,
     /// Folders whose path was typed, the last one first.
@@ -196,6 +198,7 @@ impl Default for Settings {
             wheel_leafs: false,
             glow: true,
             rounded: true,
+            quick_draw: true,
             bars: Bars::Islands,
             filters: Filters::new(),
             recent: Vec::new(),
@@ -298,6 +301,7 @@ impl Settings {
                 "recent" if s.recent.len() < MAX_RECENT => s.recent.push(value.into()),
                 "glow" => s.glow = value == "1",
                 "rounded" => s.rounded = value == "1",
+                "quick-draw" => s.quick_draw = value == "1",
                 "bars" => {
                     let known = Bars::ALL.into_iter().find(|b| b.name() == value);
                     s.bars = known.unwrap_or(s.bars);
@@ -355,6 +359,7 @@ impl Settings {
         out += &format!("repeat={}\n", name_of(&Repeat::ALL, self.repeat));
         out += &format!("glow={}\n", u8::from(self.glow));
         out += &format!("rounded={}\n", u8::from(self.rounded));
+        out += &format!("quick-draw={}\n", u8::from(self.quick_draw));
         out += &format!("bars={}\n", self.bars.name());
         out += &format!("wheel-leafs={}\n", u8::from(self.wheel_leafs));
         // A path that is not proper Unicode is not worth the trouble.
@@ -407,6 +412,7 @@ mod tests {
                 wheel_leafs: true,
                 glow: false,
                 rounded: false,
+                quick_draw: false,
                 bars: Bars::Floating,
                 filters: [(PathBuf::new(), formats), ("D:\\a=b, c".into(), icons)].into(),
                 recent: vec!["D:\\Фото = 1".into(), "C:\\b".into()],

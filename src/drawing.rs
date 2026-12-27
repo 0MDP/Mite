@@ -11,6 +11,7 @@ use windows::core::Result;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::decode::{Orientation, Pixels};
+use crate::edit::Recipe;
 
 pub type Point = (f32, f32);
 
@@ -69,7 +70,7 @@ fn distance(a: Point, b: Point) -> f32 {
 }
 
 /// From a point to the line between two others.
-fn from_line(p: Point, a: Point, b: Point) -> f32 {
+pub fn from_line(p: Point, a: Point, b: Point) -> f32 {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let along = (p.0 - a.0) * dx + (p.1 - a.1) * dy;
     let t = (along / (dx * dx + dy * dy).max(1e-6)).clamp(0.0, 1.0);
@@ -123,6 +124,8 @@ pub struct Base {
 pub struct Content {
     pub strokes: Strokes,
     pub base: Option<Arc<Base>>,
+    /// What the editor makes of the picture, with strokes of its own.
+    pub recipe: Option<Recipe>,
 }
 
 /// Two of them are only equal if they are the same one.

@@ -139,8 +139,8 @@ impl Export {
 
 impl App {
     pub(super) fn start_export(&mut self, resizing: bool) {
-        let (Some(path), Some(p), Some(from)) =
-            (self.current.clone(), self.picture(), self.shown_size())
+        let (Some(path), Some(p), Some((turns, from, layer))) =
+            (self.current.clone(), self.picture(), self.output())
         else {
             return;
         };
@@ -148,10 +148,10 @@ impl App {
         if self.is_video() {
             return;
         }
-        let format = Format::suited(was);
+        let format = if self.makes_holes() { Format::Png } else { Format::suited(was) };
         let mut e = Export {
-            turns: self.turns.get(&path).copied().unwrap_or(0),
-            layer: self.layer(),
+            turns,
+            layer,
             path,
             from,
             bytes,
@@ -207,6 +207,7 @@ impl App {
     }
 
     pub(super) fn on_encoded(&mut self, plan: Plan, sample: Result<Sample, String>) {
+        let Some(sample) = self.on_applied(&plan, sample) else { return };
         let Some(sample) = self.on_kept(&plan, sample) else { return };
         let Some(e) = &mut self.export else { return };
         if plan.path != e.path || plan.turns != e.turns {
@@ -309,10 +310,19 @@ impl App {
     pub fn on_saved(&mut self, from: PathBuf, to: Option<PathBuf>) {
         self.saving = false;
         self.dirty = true;
+        if self.on_batch_saved(&from, to.as_deref()) {
+            return;
+        }
         let kept = self.board.is_keeping();
         let drawn = kept || self.export.as_ref().is_some_and(|e| e.layer.is_some());
         let Some(to) = to else { return self.board.stop_keeping() };
         self.end_export();
+        if self.editor.take().is_some() {
+            // What was done is part of a file now.
+            self.drag = None;
+            self.set_hover(None);
+            self.view.fit = true;
+        }
         if from == to {
             // The turn is part of the file now.
             self.turns.remove(&from);

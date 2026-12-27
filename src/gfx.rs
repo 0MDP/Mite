@@ -126,6 +126,24 @@ pub enum Symbol {
     Palette,
     RepeatAll,
     RepeatOne,
+    Crop,
+    Light,
+    Color,
+    Looks,
+    Behind,
+    Hide,
+    Undo,
+    Redo,
+    Flip,
+    Aspect,
+    Reset,
+    Auto,
+    Compare,
+    History,
+    Face,
+    Blocks,
+    Blur,
+    Black,
 }
 
 impl Symbol {
@@ -206,6 +224,24 @@ impl Symbol {
             Self::Palette => '\u{E790}',
             Self::RepeatAll => '\u{E8EE}',
             Self::RepeatOne => '\u{E8ED}',
+            Self::Crop => '\u{E7A8}',
+            Self::Light => '\u{E706}',
+            Self::Color => '\u{E790}',
+            Self::Looks => '\u{E81E}',
+            Self::Behind => '\u{E77B}',
+            Self::Hide => '\u{ED1A}',
+            Self::Undo => '\u{E7A7}',
+            Self::Redo => '\u{E7A6}',
+            Self::Flip => '\u{E8AB}',
+            Self::Aspect => '\u{E799}',
+            Self::Reset => '\u{E72C}',
+            Self::Auto => '\u{E945}',
+            Self::Compare => '\u{E89A}',
+            Self::History => '\u{E90D}',
+            Self::Face => '\u{E76E}',
+            Self::Blocks => '\u{E80A}',
+            Self::Blur => '\u{EB42}',
+            Self::Black => '\u{E73B}',
         }
     }
 }
@@ -596,6 +632,16 @@ impl Gfx {
 
     /// Connected lines with soft ends and corners.
     pub fn lines(&self, points: &[(f32, f32)], width: f32, c: Color) {
+        self.connected(points, width, c, Some(&self.round));
+    }
+
+    fn connected(
+        &self,
+        points: &[(f32, f32)],
+        width: f32,
+        c: Color,
+        style: Option<&ID2D1StrokeStyle>,
+    ) {
         let at = |(x, y): (f32, f32)| Vector2 { x, y };
         let draw = || -> Result<()> {
             // SAFETY: plain COM calls on live objects.
@@ -608,12 +654,17 @@ impl Gfx {
                 }
                 sink.EndFigure(D2D1_FIGURE_END_OPEN);
                 sink.Close()?;
-                self.ctx.DrawGeometry(&path, self.paint(c), width, &self.round);
+                self.ctx.DrawGeometry(&path, self.paint(c), width, style);
             }
             Ok(())
         };
         // Only fails when memory or the device is gone; `end` reports that.
         let _ = draw();
+    }
+
+    /// Connected lines that end where they end, to go on with something else.
+    pub fn arc(&self, points: &[(f32, f32)], width: f32, c: Color) {
+        self.connected(points, width, c, None);
     }
 
     /// Lines of a drawing, in the units of the current transformation.

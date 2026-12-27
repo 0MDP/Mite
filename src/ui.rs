@@ -1,9 +1,13 @@
 //! Window layout and hit testing. Pure code: no Win32, no drawing.
 
+mod editor;
+
 use crate::drawing::Tool;
 use crate::export::Format;
 use crate::gallery::PAD;
 use crate::settings::{Backdrop, Bars, Language, SCALES, TEXT_SCALES};
+
+pub use editor::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -179,6 +183,29 @@ pub enum Id {
     Yes,
     No,
     NotAgain,
+    /// In the editor: leaves it, and steps through what was done.
+    EditClose,
+    EditUndo,
+    EditRedo,
+    Past(u8),
+    /// Shows the picture as it was next to what it is now.
+    Compare,
+    /// Shows or hides the histogram and the steps.
+    EditPanel,
+    Room(Room),
+    /// Something to choose in the current room, and how much of it.
+    Cell(u8),
+    Ruler,
+    /// Downloads what is needed, or goes on without it.
+    Get,
+    Later,
+    /// Tells how far something is that takes its time, and stops it.
+    Notice,
+    NoticeStop,
+    /// Whether one can draw on a picture without opening the editor.
+    QuickDraw,
+    /// Something that takes up room on the disk, and deletes it.
+    Stored(u8),
 }
 
 /// Settings with more than two values.
@@ -274,6 +301,10 @@ pub struct Input {
     pub settings_scroll: f32,
     /// Number of folders that are left out of the gallery.
     pub excluded: usize,
+    /// Which of what can be deleted from the disk there is.
+    pub stored: [bool; 2],
+    /// One can draw on the picture without opening the editor.
+    pub quick_draw: bool,
     pub fullscreen: bool,
     /// The buttons float on the picture, or are put away.
     pub floating: bool,
@@ -356,6 +387,7 @@ pub struct Layout {
     pub dialog: Option<Dialog>,
     /// The card with a question on it.
     pub question: Option<Rect>,
+    pub edit: Option<EditLayout>,
 }
 
 /// The window for saving a picture in another format or size.
@@ -376,6 +408,11 @@ impl Layout {
     }
 
     /// A button together with the plate it lies on.
+    /// Only a window on top of everything else can be used.
+    pub fn blocked(&self) -> bool {
+        self.dialog.is_some() || self.question.is_some()
+    }
+
     pub fn plate(&self, id: Id) -> Option<Rect> {
         let r = self.rect(id)?;
         let (x, y) = r.center();
@@ -389,7 +426,7 @@ impl Layout {
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Id> {
-        if self.dialog.is_some() || self.question.is_some() {
+        if self.blocked() {
             let there = |(id, r): &&(Id, Rect)| r.contains(x, y) && in_dialog(*id);
             let found = self.items.iter().rev().find(there).map(|(i, _)| *i);
             // The window itself can still be moved and closed.
@@ -541,7 +578,7 @@ fn is_setting(id: Id) -> bool {
     matches!(id, Id::Backdrop(_) | Id::Bars(_) | Id::Wheel | Id::Shades | Id::Rounded)
         || matches!(id, Id::Autoplay | Id::DefaultVolume | Id::Include(_) | Id::Exclude)
         || matches!(id, Id::AskDelete | Id::Credit | Id::Choice(_) | Id::Language(_))
-        || matches!(id, Id::UiScale(_) | Id::TextScale(_))
+        || matches!(id, Id::UiScale(_) | Id::TextScale(_) | Id::QuickDraw | Id::Stored(_))
 }
 
 pub fn layout(i: &Input) -> Layout {
@@ -566,7 +603,7 @@ pub fn layout(i: &Input) -> Layout {
                 let bar = video_place(l.canvas, y - 13.0, i.length);
                 video_bar(&mut l, bar, true);
             }
-            if !i.video {
+            if !i.video && i.quick_draw {
                 board(&mut l, i, (20.0, i.h - 20.0));
             }
         }
@@ -753,7 +790,7 @@ pub fn layout(i: &Input) -> Layout {
             let bar = video_place(l.canvas, bottom, i.length);
             video_bar(&mut l, bar, true);
         }
-        if !i.video {
+        if !i.video && i.quick_draw {
             // As far from what is below as the plates in the status bar are.
             let below = if l.film.is_some() || !floating { GAP - EDGE } else { 0.0 };
             let corner = (l.canvas.x, l.canvas.bottom() + below);
@@ -918,6 +955,7 @@ pub enum Section {
     Video,
     Deleting,
     Hidden,
+    Stored,
 }
 
 /// Everything that can be set, one below the other.
@@ -928,15 +966,23 @@ fn settings(l: &mut Layout, panel: Rect, i: &Input) {
     let mut hidden: Vec<_> =
         (0..i.excluded.min(255)).map(|n| (Id::Include(n as u8), LOW)).collect();
     hidden.push((Id::Exclude, 38.0));
-    let sections = [
+    let stored: Vec<_> =
+        (0..2).filter(|n| i.stored[*n]).map(|n| (Id::Stored(n as u8), LOW)).collect();
+    let mut sections = vec![
         (Section::Interface, Choice::ALL.map(|c| (Id::Choice(c), 68.0)).to_vec()),
         (Section::Backdrop, Backdrop::ALL.map(|b| (Id::Backdrop(b), TALL)).to_vec()),
         (Section::Bars, Bars::ALL.map(|b| (Id::Bars(b), TALL)).to_vec()),
-        (Section::Viewing, [Id::Wheel, Id::Shades, Id::Rounded].map(|id| (id, LOW)).to_vec()),
+        (
+            Section::Viewing,
+            [Id::Wheel, Id::Shades, Id::Rounded, Id::QuickDraw].map(|id| (id, LOW)).to_vec(),
+        ),
         (Section::Video, vec![(Id::Autoplay, LOW), (Id::DefaultVolume, 62.0)]),
         (Section::Deleting, vec![(Id::AskDelete, LOW)]),
         (Section::Hidden, hidden),
     ];
+    if !stored.is_empty() {
+        sections.push((Section::Stored, stored));
+    }
     let head = SPACE + SETTINGS_HEAD;
     let rows = sections.iter().flat_map(|(_, rows)| rows).map(|(_, h)| h + SPACE);
     // The last line stays at the bottom if there is more room than needed.
@@ -953,7 +999,7 @@ fn settings(l: &mut Layout, panel: Rect, i: &Input) {
             let row = Rect::new(panel.x + 14.0, y, panel.w - 28.0, h);
             l.items.push(match id {
                 // Only its button reacts: nobody should bring a folder back by accident.
-                Id::Include(_) => {
+                Id::Include(_) | Id::Stored(_) => {
                     (id, Rect::new(row.right() - 40.0, y + (h - 32.0) / 2.0, 32.0, 32.0))
                 }
                 _ => (id, row),
@@ -1193,6 +1239,8 @@ mod tests {
             settings: false,
             settings_scroll: 0.0,
             excluded: 2,
+            stored: [true; 2],
+            quick_draw: true,
             fullscreen: false,
             floating: false,
             tray_hidden: false,

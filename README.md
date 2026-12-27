@@ -8,6 +8,9 @@
 - **Viewer.** Zoom, filmstrip, slideshow, information about the picture, text recognition.
 - **Gallery.** All pictures by date or a single folder, in rows that keep the
   shape of every picture or in squares; sorting, grouping, filters and search.
+- **Editor.** Crop, light, colour, looks and drawing; hide faces and texts, erase
+  objects and change the background, all on your computer. Every step can be taken
+  back, and so can a saved picture.
 - **GIFs and videos** play in place.
 - **On a TV.** Google Cast and DLNA, straight from your computer.
 - **Visual search** with Google, Yandex or Bing, in your browser.
@@ -44,8 +47,9 @@ AVIF, RAW and some videos may need an extension from the Microsoft Store.
 | `Ctrl+S` | save in another format or size |
 | `Delete`, `Ctrl+Z` | move to the Recycle Bin, bring back |
 | `Ctrl+L` | type or paste the path of a folder |
-| `B` | draw on the picture; `Ctrl`+drag moves it meanwhile, `Esc` twice discards the drawing |
+| `B` | draw on the picture; `Ctrl`+drag moves it meanwhile, `Esc` discards the drawing after asking |
 | `Ctrl+Z`, `Ctrl+Y` | while drawing: take back a line, bring it back |
+| `Ctrl+E` | edit; `←` `→` turn the scale, `Space` shows the original while held |
 | `T`, `I`, `O` | filmstrip, information, text in the picture or video frame |
 | `L` | repeat a video, all videos of the folder, or nothing |
 | `H` | hide or show the floating bar |
@@ -60,6 +64,12 @@ Icons by [Icons8](https://icons8.com). The pictures in [assets/icons](assets/ico
 are not covered by the AGPL: they belong to Icons8, are used under the
 [Icons8 licence](https://icons8.com/license) and are here only as part of the
 interface of Mite. To use them elsewhere, get them from Icons8 under its terms.
+
+Erasing and backgrounds use [LaMa](https://huggingface.co/Carve/LaMa-ONNX)
+(Apache 2.0) and [BiRefNet lite](https://huggingface.co/onnx-community/BiRefNet_lite-ONNX)
+(MIT). They are not part of Mite: it downloads them when you agree to it.
+Faces are found by [YuNet](https://huggingface.co/opencv/face_detection_yunet)
+(MIT), which is [part of Mite](assets/models).
 
 Mite is an independent project, not affiliated with or endorsed
 by Microsoft. Windows is a trademark of the Microsoft group of companies.

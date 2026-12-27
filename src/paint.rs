@@ -1,5 +1,7 @@
 //! Draws the application state. Reads everything, changes nothing.
 
+mod editor;
+
 use windows::Win32::Graphics::Direct2D::{
     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
     D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, ID2D1Bitmap, ID2D1Bitmap1,
@@ -12,6 +14,7 @@ use crate::app::{
     Trail, rainbow, shortened,
 };
 use crate::catalog::{Heading, Place};
+use crate::decode::Tones;
 use crate::drawing::Tool;
 use crate::export::Format;
 use crate::field::Field;
@@ -130,6 +133,9 @@ impl App {
             }
             self.video_bar(g);
             self.board(g);
+        } else if self.editor.is_some() {
+            g.clear(if t.mica { rgba(0.0, 0.0, 0.0, 0.0) } else { t.background() });
+            self.editor(g);
         } else {
             g.clear(if t.mica { rgba(0.0, 0.0, 0.0, 0.0) } else { t.background() });
             if self.browsing {
@@ -145,6 +151,7 @@ impl App {
                 self.timeline(g);
                 self.time_bubble(g);
                 self.panel(g);
+                self.notice_card(g);
                 self.question_window(g);
                 self.toast(g);
                 if let Some(m) = &self.menu {
@@ -168,6 +175,7 @@ impl App {
             self.tray(g);
             self.board(g);
         }
+        self.notice_card(g);
         self.export_window(g);
         self.question_window(g);
         self.toast(g);
@@ -380,13 +388,16 @@ impl App {
 
     /// Shows how thick a line would be.
     fn pen_ring(&self, g: &Gfx) {
-        let over = self.board.open && self.hover == Some(Id::Canvas) && self.can_draw();
-        let Some(at) = self.mouse.filter(|_| over && self.menu.is_none()) else { return };
-        let r = self.board.width() / 2.0;
-        if r > 5.0 {
-            g.ring(at, r + 0.7, 1.4, rgba(0.0, 0.0, 0.0, 0.45));
-            g.ring(at, r, 1.2, rgba(1.0, 1.0, 1.0, 0.9));
+        if let Some(at) = self.mouse.filter(|_| self.pen_shown()) {
+            self.pen_at(g, at, self.board.width());
         }
+    }
+
+    /// Takes the place of the pointer, so it must not get too small to be seen.
+    fn pen_at(&self, g: &Gfx, at: (f32, f32), width: f32) {
+        let r = (width / 2.0).max(3.0);
+        g.ring(at, r + 0.7, 1.4, rgba(0.0, 0.0, 0.0, 0.45));
+        g.ring(at, r, 1.2, rgba(1.0, 1.0, 1.0, 0.9));
     }
 
     /// What was drawn on the picture, and the light of the laser.
@@ -1566,6 +1577,7 @@ impl App {
         self.switch(g, Id::Wheel, self.wheel_leafs, s.wheel_leafs, note);
         self.switch(g, Id::Shades, self.shades, s.shades, s.shades_note);
         self.switch(g, Id::Rounded, self.rounded, s.rounded, s.rounded_note);
+        self.switch(g, Id::QuickDraw, self.quick_draw, s.quick_draw, s.quick_draw_note);
         if let Some(r) = self.layout.rect(Id::Credit) {
             let version = concat!("Mite ", env!("CARGO_PKG_VERSION"));
             let left = Rect { x: panel.x + 18.0, w: r.x - panel.x - 18.0, ..r };
@@ -1584,6 +1596,7 @@ impl App {
                 Section::Video => s.video,
                 Section::Deleting => s.deleting,
                 Section::Hidden => s.hidden_folders,
+                Section::Stored => s.stored,
             };
             g.text(name, Font::Caption, *line, Align::Left, t.dim());
         }
@@ -1636,6 +1649,17 @@ impl App {
             let path = shortened(&path, r.w - 88.0, |s| g.text_width(s, Font::Caption));
             g.text(&path, Font::Caption, line(26.0, 18.0), Align::Left, t.dim());
             self.icon_button(g, id, Symbol::Close, false);
+        }
+        for (n, name) in [s.stored_models, s.stored_originals].into_iter().enumerate() {
+            let id = Id::Stored(n as u8);
+            let Some(button) = self.layout.rect(id) else { continue };
+            let r = Rect::new(panel.x + 14.0, button.y - 9.0, panel.w - 28.0, 50.0);
+            g.fill(r, 7.0, t.ink(0.035));
+            g.stroke(r, 7.0, 1.0, t.faint());
+            let line = |y: f32, h: f32| Rect::new(r.x + 13.0, r.y + y, r.w - 57.0, h);
+            g.text(name, Font::Strong, line(6.0, 20.0), Align::Left, t.text());
+            g.text(&s.size(self.stored[n]), Font::Caption, line(26.0, 18.0), Align::Left, t.dim());
+            self.icon_button(g, id, Symbol::Delete, false);
         }
         if let Some(r) = self.layout.rect(Id::Exclude) {
             g.fill(r, 7.0, t.ink(0.035 + 0.04 * self.glow_of(Id::Exclude)));
@@ -1850,7 +1874,12 @@ impl App {
     /// How often which brightness occurs, from dark to bright. More room means
     /// more steps, not wider ones.
     fn tones(&self, g: &Gfx, r: Rect) {
-        let Some(tones) = self.picture().and_then(|p| p.tones.as_ref()) else { return };
+        if let Some(tones) = self.picture().and_then(|p| p.tones.as_ref()) {
+            self.tones_of(g, r, tones);
+        }
+    }
+
+    fn tones_of(&self, g: &Gfx, r: Rect, tones: &Tones) {
         let t = &self.theme;
         let steps = (r.w / 4.0).round().clamp(48.0, 128.0) as usize;
         let mut bars = tones.each_ref().map(|channel| spread(channel, steps));
@@ -2099,6 +2128,14 @@ impl App {
         let line = |y: f32, h: f32| Rect::new(card.x + 20.0, card.y + y, card.w - 40.0, h);
         let [no, yes] = q.answers(s);
         let (title, note) = match &q.about {
+            About::Leaving if self.editor.is_some() => (s.unsaved_drawing.to_owned(), s.edits_lost),
+            About::Discarding if self.editor.is_some() => {
+                (s.discard_drawing.to_owned(), s.edits_note)
+            }
+            About::Applying(files) => {
+                let title = format!("{} {}?", s.apply_question, s.count(files.len(), s.files));
+                (title, s.apply_note)
+            }
             About::Leaving => (s.unsaved_drawing.to_owned(), s.unsaved_note),
             About::Discarding => (s.discard_drawing.to_owned(), s.discard_note),
             About::Deleting(files) => {

@@ -134,7 +134,7 @@
 - Drawing: the button that opens the tools has the shape and the place of the one
   below it, and is only there while the pointer is on the picture. The thickness
   has a number. `Ctrl+C` copies the picture with the drawing, and `Esc` forgets
-  the drawing after asking; a second `Esc` confirms.
+  the drawing after asking; a second `Esc` leads back to it.
 - The buttons for saving have a label and let some of the window's colour through.
 - Videos can be repeated (`L`): the same one, or all videos of the folder. Their
   controls lie on one plate, in three groups.
@@ -152,3 +152,21 @@
   and the one when the window is closed go to the picture they are about, for one
   after the other.
 - Settings: the language, the size of everything and the size of the texts.
+- Editor: "Edit" opens an editor of our own for pictures. Everything is turned
+  up and down on one scale below the picture. A histogram and the steps one has taken are on the right; any
+  step can be gone back to.
+- Editor: cropping, straightening and mirroring; light and colour; eight looks;
+  colours taken from another photo; drawing; hiding faces, texts or any part
+  behind pixels, blur or black; before and after side by side, or by holding
+  Space.
+- Editor: faces are found by a small model that is part of Mite, also turned,
+  close together or in a crowd, and each gets an oval of its own. While something
+  is worked on, light runs around the picture.
+- Editor: erasing objects and changing the background on this computer. The
+  models are only downloaded when one agrees to it, from the fastest server that
+  answers, with a card that shows how far it is. The settings can delete them.
+- The same edits can be applied to many pictures: copy them in the editor, then
+  use the menu under the right mouse button in the gallery.
+- The original of an edited picture is kept, and can be returned to even after
+  saving several times.
+- Settings: the button for quick drawing on a picture can be hidden.

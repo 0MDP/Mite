@@ -24,7 +24,7 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
 
-use crate::app::{Action, App, Effect, Step, Timer};
+use crate::app::{Action, App, EditCursor, Effect, Step, Timer};
 use crate::field::Edit;
 use crate::gfx::{self, Composition, Fonts, Gfx, Kind};
 use crate::loader::WM_LOADED;
@@ -115,6 +115,18 @@ fn run(hwnd: HWND, effect: Effect) {
                 let label = with(hwnd, |a| a.s.pictures).unwrap_or_default();
                 if let Some(p) = shell::open_dialog(hwnd, label) {
                     with(hwnd, |a| a.open(p));
+                }
+            }
+            Effect::AskPicture => {
+                let label = with(hwnd, |a| a.s.pictures).unwrap_or_default();
+                if let Some(p) = shell::open_dialog(hwnd, label) {
+                    with(hwnd, |a| a.borrow_from(p));
+                }
+            }
+            Effect::Revert(path) => {
+                ok = shell::revert(hwnd, &path);
+                if ok {
+                    with(hwnd, |a| a.on_reverted(&path));
                 }
             }
             Effect::AskFolder => {
@@ -764,6 +776,39 @@ fn export_key(a: &mut App, key: VIRTUAL_KEY, ctrl: bool) {
     }
 }
 
+/// What a key does while a picture is edited.
+fn editor_key(a: &mut App, key: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
+    let (step, enter) = match key {
+        VK_UP => (-1, false),
+        VK_DOWN | VK_TAB => (1, false),
+        VK_RETURN => (0, true),
+        _ => (0, false),
+    };
+    if (step != 0 || enter) && a.menu_key(step, enter) {
+        return true;
+    }
+    let action = match key {
+        VK_SPACE => {
+            a.hold_original(true);
+            return true;
+        }
+        VK_LEFT | VK_DOWN => Action::Go(-1),
+        VK_RIGHT | VK_UP => Action::Go(1),
+        VK_S if ctrl && shift => Action::Keep { copy: true },
+        VK_S if ctrl => Action::Keep { copy: false },
+        _ => match key_action(key, ctrl, shift, false) {
+            // Leafing through the pictures would lose what one has done.
+            Some(Action::Go(_)) | None => return false,
+            Some(action) => action,
+        },
+    };
+    if action != Action::Escape {
+        a.menu = None;
+    }
+    a.act(action);
+    true
+}
+
 fn on_key(hwnd: HWND, key: VIRTUAL_KEY) -> bool {
     // SAFETY: plain query.
     let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0.into()) } < 0;
@@ -781,6 +826,9 @@ fn on_key(hwnd: HWND, key: VIRTUAL_KEY) -> bool {
         if a.export.is_some() && !alt {
             export_key(a, key, ctrl);
             return true;
+        }
+        if a.editor.is_some() && !alt {
+            return editor_key(a, key, ctrl, shift);
         }
         if a.path.active && !alt && path_key(a, key, ctrl) {
             return true;
@@ -1049,7 +1097,18 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
                 let shape = match a.hover {
                     Some(Id::Search | Id::Path) => Some(IDC_IBEAM),
                     Some(Id::Credit) => Some(IDC_HAND),
-                    Some(Id::Canvas) if a.board.open && a.can_draw() => Some(IDC_CROSS),
+                    // The size of the pen is drawn instead.
+                    Some(Id::Canvas) if a.pen_shown() => return (true, None),
+                    Some(Id::Canvas) if a.editor.is_some() => match a.edit_cursor() {
+                        EditCursor::Usual => None,
+                        EditCursor::Hidden => return (true, None),
+                        EditCursor::Cross => Some(IDC_CROSS),
+                        EditCursor::Move => Some(IDC_SIZEALL),
+                        EditCursor::Wide => Some(IDC_SIZEWE),
+                        EditCursor::High => Some(IDC_SIZENS),
+                        EditCursor::Falling => Some(IDC_SIZENWSE),
+                        EditCursor::Rising => Some(IDC_SIZENESW),
+                    },
                     Some(Id::FilmGrip) => Some(IDC_SIZENS),
                     Some(Id::PanelEdge) => Some(IDC_SIZEWE),
                     Some(Id::Panel) if a.points_at_fact() => Some(IDC_HAND),
@@ -1064,7 +1123,13 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
                 LRESULT(1)
             })
         }
+        // Held down, it would close one thing after the other.
+        WM_KEYDOWN if w.0 as u16 == VK_ESCAPE.0 && l.0 & (1 << 30) != 0 => DONE,
         WM_KEYDOWN | WM_SYSKEYDOWN => on_key(hwnd, VIRTUAL_KEY(w.0 as u16)).then_some(LRESULT(0)),
+        WM_KEYUP if w.0 as u16 == VK_SPACE.0 => {
+            with(hwnd, |a| a.hold_original(false));
+            None
+        }
         WM_CHAR => {
             let c = char::from_u32(w.0 as u32).filter(|c| !c.is_control());
             if let Some(c) = c {
@@ -1081,7 +1146,10 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         }
         WM_ACTIVATE => {
             let active = w.0 & 0xffff != 0;
-            with(hwnd, |a| if active { a.refresh() } else { a.forget_prepared() });
+            with(hwnd, |a| {
+                a.hold_original(false);
+                if active { a.refresh() } else { a.forget_prepared() }
+            });
             None
         }
         WM_DEVICECHANGE if matches!(w.0 as u32, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE) => {

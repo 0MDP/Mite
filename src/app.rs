@@ -8,9 +8,11 @@
 mod address;
 mod board;
 mod deletion;
+mod editor;
 mod export;
 mod info;
 mod outside;
+mod waiting;
 
 use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -23,6 +25,8 @@ use windows::Win32::UI::Shell::IAssocHandler;
 use crate::catalog::{Filters, Group, How, Known, Listing, Place, Query, Sort, within};
 use crate::decode::{Decoded, Exif, Frame, Orientation, Pixels, Tones};
 use crate::drawing::{Point, Tool};
+use crate::edit::Recipe;
+use crate::fetch::Brain;
 use crate::field::{Edit, Field};
 use crate::folder::{self, Entry};
 use crate::gallery::{Gallery, Look, SIZE, SIZES};
@@ -35,18 +39,22 @@ use crate::settings::{Backdrop, Bars, Language, Repeat, Settings};
 use crate::shell::Locale;
 use crate::sound::{BANDS, Bands};
 use crate::strip::Strip;
-use crate::ui::{self, Extra, Id, Layout, Rect};
+use crate::ui::{self, Extra, Id, Layout, Rect, Room};
 use crate::video::Player;
 use crate::view::{self, Stage, View};
 use crate::{ocr, shell, sizes};
 pub use address::{MAX_RECENT, shortened};
 pub use board::{Board, INKS, TRAIL, Trail, rainbow};
 pub use deletion::{About, Question};
+pub use editor::{Aspect, Control, EditCursor, Editor, Hold};
 pub use export::{Export, PERCENTS, Step};
 #[cfg(test)]
 pub use info::Does;
 pub use info::{Block, INFO_TOP};
 use outside::Tv;
+use waiting::{Batch, Fetching};
+
+pub use waiting::Notice;
 
 /// Pictures decoded ahead on either side of the current one.
 const PREFETCH: usize = 2;
@@ -111,10 +119,12 @@ pub enum Timer {
     Menu,
     /// The pointer rests on a file in the gallery.
     Name,
+    /// What has ended has been told for long enough.
+    News,
 }
 
 impl Timer {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Animation,
         Self::Slide,
         Self::Tip,
@@ -127,6 +137,7 @@ impl Timer {
         Self::Prepare,
         Self::Menu,
         Self::Name,
+        Self::News,
     ];
 }
 
@@ -147,6 +158,10 @@ pub enum Effect {
     DragOut(Vec<PathBuf>),
     /// Let the user choose a folder and give it to `exclude`.
     AskFolder,
+    /// Let the user choose a picture and give it to `borrow_from`.
+    AskPicture,
+    /// Put the original in the place of this picture, and tell `on_reverted`.
+    Revert(PathBuf),
     /// Write a file, and tell `on_saved`.
     Save(shell::Save),
     SaveSettings,
@@ -265,6 +280,27 @@ pub enum Action {
     KeepMenu,
     /// Reads what is left of a damaged picture.
     Rescue,
+    /// Everything about editing, see `editor`.
+    EditClose,
+    EditPanel,
+    Compare,
+    Past(u8),
+    Room(Room),
+    Cell(u8),
+    SetAspect(Aspect),
+    Borrow,
+    StopBorrowing,
+    /// Downloads what a room needs, or does without.
+    Get,
+    Later,
+    /// Keeps the edits for other pictures, and applies them to those chosen.
+    CopyEdits,
+    ApplyEdits,
+    Revert,
+    NoticeStop,
+    /// Whether one can draw without opening the editor.
+    QuickDraw,
+    DeleteStored(u8),
     /// Asks for a folder that no gallery is to show.
     Exclude,
     /// Shows the excluded folder with this number again.
@@ -503,6 +539,8 @@ enum Drag {
     PanelEdge {
         grip: f32,
     },
+    /// Something in the editor.
+    Edit(Hold),
     /// The handle of the filmstrip, taken at this height of the strip and `y`.
     FilmGrip {
         from: (f32, f32),
@@ -715,6 +753,16 @@ pub struct App {
     pub export: Option<Export>,
     /// Whether to delete several files, and whether that is asked at all.
     pub question: Option<Question>,
+    pub editor: Option<Editor>,
+    /// Edits for other pictures.
+    copied: Option<Recipe>,
+    batch: Option<Batch>,
+    fetching: Option<Fetching>,
+    fetch_next: Option<Brain>,
+    news: Option<Notice>,
+    pub quick_draw: bool,
+    /// Bytes of the networks and of the originals.
+    pub stored: [u64; 2],
     pub ask_delete: bool,
     /// What can be brought back, the last at the end.
     recycled: Vec<Vec<shell::Recycled>>,
@@ -847,6 +895,14 @@ impl App {
             live: Live::default(),
             export: None,
             question: None,
+            editor: None,
+            copied: None,
+            batch: None,
+            fetching: None,
+            fetch_next: None,
+            news: None,
+            quick_draw: settings.quick_draw,
+            stored: [0; 2],
             ask_delete: settings.ask_delete,
             recycled: Vec::new(),
             saving: false,
@@ -894,6 +950,7 @@ impl App {
             wheel_leafs: self.wheel_leafs,
             glow: self.shades,
             rounded: self.rounded,
+            quick_draw: self.quick_draw,
             bars: self.bars,
             filters: self.filters.clone(),
             recent: self.recent.clone(),
@@ -977,56 +1034,68 @@ impl App {
     pub fn relayout(&mut self) {
         let film_before = self.layout.film;
         self.strip = self.fill_strip();
+        let editor = self.editor_layout();
         let label = |text: &str, extra: f32| {
             self.gfx.as_ref().map_or(80.0, |g| g.text_width(text, Font::Body)) + extra
         };
-        self.layout = ui::layout(&ui::Input {
-            w: self.width(),
-            h: self.height(),
-            has_image: self.current.is_some() && !self.browsing,
-            count: self.files.len(),
-            slides: self.has_slides(),
-            text: f32::from(self.text_scale) / 100.0,
-            filmstrip: self.filmstrip && self.files.len() > 1,
-            film_h: self.film_height(),
-            film_length: self.strip.length(),
-            panel: self.panel.is_some(),
-            panel_w: self.panel_w,
-            panel_copy: match (self.panel, &self.text) {
-                (Some(Panel::Text), TextScan::Done(lines)) => !lines.is_empty(),
-                (panel, _) => panel == Some(Panel::Info),
-            },
-            settings: self.panel == Some(Panel::Settings),
-            settings_scroll: self.settings_scroll,
-            excluded: self.excluded.len(),
-            fullscreen: self.fullscreen,
-            floating: self.bars == Bars::Floating,
-            tray_hidden: self.tray_hidden,
-            gallery: self.browsing,
-            timeline: self.gallery.list.marks.len() > 1,
-            video: self.is_video(),
-            player: self.video.is_some() && (self.picture().is_some() || self.only_sound),
-            only_sound: self.only_sound,
-            board: self.board.open.then_some(self.board.extra).filter(|_| !self.is_video()),
-            unsaved: self.unsaved(),
-            rescue_w: self.can_rescue().then(|| {
-                let s = self.s;
-                [s.rescue, s.rescuing].map(|l| label(l, 40.0)).into_iter().fold(0.0, f32::max)
-            }),
-            length: self.video.as_ref().map_or(0.0, |v| v.duration() as f32),
-            empty: self.gallery.loaded && self.gallery.is_empty() && self.how.search.is_empty(),
-            // As wide in every state, so that it stays under the pointer.
-            subfolders_w: self.gallery.place.dir().map(|_| {
-                let s = self.s;
-                let labels = [s.subfolders, s.subfolders_one, s.subfolders_all];
-                labels.map(|l| label(l, 48.0)).into_iter().fold(0.0, f32::max)
-            }),
-            searching: self.search.active || !self.search.text().is_empty(),
-            search_text: !self.search.text().is_empty(),
-            edit_w: label(self.s.edit, 48.0),
-            keep_w: label(self.s.save, 48.0),
-            open_file_w: label(self.s.open_file, 56.0),
-        });
+        self.layout = if let Some(l) = editor {
+            l
+        } else {
+            ui::layout(&ui::Input {
+                w: self.width(),
+                h: self.height(),
+                has_image: self.current.is_some() && !self.browsing,
+                count: self.files.len(),
+                slides: self.has_slides(),
+                text: f32::from(self.text_scale) / 100.0,
+                filmstrip: self.filmstrip && self.files.len() > 1,
+                film_h: self.film_height(),
+                film_length: self.strip.length(),
+                panel: self.panel.is_some(),
+                panel_w: self.panel_w,
+                panel_copy: match (self.panel, &self.text) {
+                    (Some(Panel::Text), TextScan::Done(lines)) => !lines.is_empty(),
+                    (panel, _) => panel == Some(Panel::Info),
+                },
+                settings: self.panel == Some(Panel::Settings),
+                settings_scroll: self.settings_scroll,
+                excluded: self.excluded.len(),
+                stored: self.stored.map(|n| n > 0),
+                quick_draw: self.quick_draw,
+                fullscreen: self.fullscreen,
+                floating: self.bars == Bars::Floating,
+                tray_hidden: self.tray_hidden,
+                gallery: self.browsing,
+                timeline: self.gallery.list.marks.len() > 1,
+                video: self.is_video(),
+                player: self.video.is_some() && (self.picture().is_some() || self.only_sound),
+                only_sound: self.only_sound,
+                board: self.board.open.then_some(self.board.extra).filter(|_| !self.is_video()),
+                unsaved: self.unsaved(),
+                rescue_w: self.can_rescue().then(|| {
+                    let s = self.s;
+                    [s.rescue, s.rescuing].map(|l| label(l, 40.0)).into_iter().fold(0.0, f32::max)
+                }),
+                length: self.video.as_ref().map_or(0.0, |v| v.duration() as f32),
+                empty: self.gallery.loaded && self.gallery.is_empty() && self.how.search.is_empty(),
+                // As wide in every state, so that it stays under the pointer.
+                subfolders_w: self.gallery.place.dir().map(|_| {
+                    let s = self.s;
+                    let labels = [s.subfolders, s.subfolders_one, s.subfolders_all];
+                    labels.map(|l| label(l, 48.0)).into_iter().fold(0.0, f32::max)
+                }),
+                searching: self.search.active || !self.search.text().is_empty(),
+                search_text: !self.search.text().is_empty(),
+                edit_w: label(self.s.edit, 48.0),
+                keep_w: label(self.s.save, 48.0),
+                open_file_w: label(self.s.open_file, 56.0),
+            })
+        };
+        if let Some(n) = self.notice().filter(|_| !self.fullscreen) {
+            let text = f32::from(self.text_scale) / 100.0;
+            let size = (self.width(), self.height());
+            ui::notice(&mut self.layout, size, text, n.ended.is_none());
+        }
         if let Some(e) = &self.export {
             let (w, h) = (self.width(), self.height());
             ui::dialog(&mut self.layout, w, h, e.format, &PERCENTS);
@@ -1041,6 +1110,9 @@ impl App {
         self.fit_preview();
         self.settings_scroll = self.settings_scroll.min(self.layout.settings_room);
         self.dirty = true;
+        if self.editor.is_some() {
+            return self.fit_editor();
+        }
         if self.browsing {
             return self.arrange_gallery(None);
         }
@@ -1239,6 +1311,11 @@ impl App {
     }
 
     pub fn open(&mut self, path: PathBuf) {
+        // It would be gone without a word.
+        if self.ask_to_leave_editor(About::Discarding) {
+            return;
+        }
+        self.editor = None;
         let path = std::path::absolute(&path).unwrap_or(path);
         if path.is_dir() {
             return self.open_gallery(Place::Folder(path));
@@ -1797,6 +1874,7 @@ impl App {
     fn grabbed(&self) -> Option<Vec<PathBuf>> {
         let (x, y) = self.pressed_at;
         match self.pressed? {
+            _ if self.editor.is_some() => None,
             Id::Canvas if self.browsing => {
                 let Some(Item::Picture(i)) = self.pressed_item else { return None };
                 Some(self.together_with(self.gallery.files().get(i)?.path.clone()))
@@ -1918,6 +1996,7 @@ impl App {
         if self.current.as_ref() == Some(&path) {
             return;
         }
+        let edited = self.editor.take().is_some();
         (self.played, self.follows) = (None, false);
         let (was_video, buttons) = (self.is_video(), self.unsaved() || self.can_rescue());
         self.leave_board();
@@ -1947,7 +2026,8 @@ impl App {
         self.effects.push(Effect::Title(name));
         self.start_animation();
         self.start_video();
-        if was_video || self.is_video() || buttons || self.unsaved() || self.can_rescue() {
+        if edited || was_video || self.is_video() || buttons || self.unsaved() || self.can_rescue()
+        {
             // Not every file has the same buttons.
             self.relayout();
         }
@@ -2322,6 +2402,9 @@ impl App {
         if let Some(Drag::Draw { .. }) = drag {
             self.end_stroke();
         }
+        if let Some(Drag::Edit(hold)) = drag {
+            self.release_in_editor(hold);
+        }
         if let Some(Drag::Choose { from, to: usize::MAX, before }) = &drag {
             // Only a click: from the one that was picked last.
             let last = self.anchor.as_ref().and_then(|p| self.gallery.index_of(p));
@@ -2684,6 +2767,8 @@ impl App {
                 }
                 Done::Encode(plan, sample) => self.on_encoded(plan, sample),
                 Done::Rescue(path, found) => self.on_rescued(path, found),
+                Done::Studio(made) => self.on_studio(made),
+                Done::Fetch(brain, progress) => self.on_fetch(brain, progress),
                 Done::Copy(path, turns, pixels) => {
                     self.pending.remove(&Job::Copy(path.clone(), turns));
                     match pixels {
@@ -2934,6 +3019,7 @@ impl App {
         }
         self.gfx = Some(g);
         self.redo_rescued();
+        self.redo_editor();
         // Its frames belong to the renderer that is gone.
         self.forget_prepared();
         self.start_video();
@@ -3015,6 +3101,10 @@ impl App {
             }
             Timer::Prepare => self.prepare_videos(),
             Timer::Slow => self.slow = true,
+            Timer::News => {
+                self.news = None;
+                self.relayout();
+            }
             Timer::Moving => self.move_on(),
             Timer::Caret if self.typing() => {
                 self.caret = !self.caret;
@@ -3089,6 +3179,7 @@ impl App {
         moving |= self.choose_beyond(dt);
         moving |= self.step_live(dt);
         moving |= self.step_laser();
+        moving |= self.step_editor(dt);
         if self.scrolled && self.browsing {
             self.load();
         }
@@ -3210,6 +3301,7 @@ impl App {
                 return;
             }
             Some(Drag::Draw { .. }) => return self.draw_to((x, y)),
+            Some(Drag::Edit(_)) => return self.move_in_editor((x, y)),
             Some(Drag::Thickness) => return self.thickness_to(x),
             Some(Drag::Hue) => return self.hue_to(x),
             Some(Drag::Slider) => return self.slide_to(x),
@@ -3367,6 +3459,9 @@ impl App {
         self.pressed = hit;
         self.pressed_at = (x, y);
         self.effects.push(Effect::Capture(true));
+        if self.editor.is_some() && !self.layout.blocked() {
+            return self.press_in_editor(hit, (x, y));
+        }
         match hit {
             Some(Id::Canvas) if self.browsing => {
                 self.pressed_item = self.item_at(x, y);
@@ -3478,6 +3573,7 @@ impl App {
                     None => self.chosen.clear(),
                 }
             }
+            Some(Id::Canvas) if self.editor.is_some() => {}
             Some(Id::Canvas) if self.video.is_some() => self.act(Action::PlayPause),
             Some(Id::Film) => {
                 if let Some(i) = self.film_index_at(x, y) {
@@ -3511,6 +3607,13 @@ impl App {
     }
 
     pub fn on_double_click(&mut self, x: f32, y: f32) {
+        if self.editor.is_some() && !self.layout.blocked() && self.menu.is_none() {
+            let hit = self.layout.hit(x, y);
+            if !self.double_click_in_editor(hit, (x, y)) {
+                self.on_mouse_down(x, y);
+            }
+            return;
+        }
         // The second press of a quick series on a button is an ordinary press.
         let on_canvas = self.layout.hit(x, y) == Some(Id::Canvas);
         if self.menu.is_some() || self.browsing || !on_canvas || self.board.open {
@@ -3565,6 +3668,9 @@ impl App {
         }
         if self.question.is_some() {
             return;
+        }
+        if self.editor.is_some() {
+            return self.wheel_in_editor(self.layout.hit(x, y), (x, y), ticks, ctrl);
         }
         if self.layout.settings.is_some_and(|area| area.contains(x, y)) {
             self.settings_scroll = (self.settings_scroll - ticks * 60.0).max(0.0);
@@ -3757,6 +3863,19 @@ impl App {
             Id::KeepMenu => Action::KeepMenu,
             Id::Rescue => Action::Rescue,
             Id::Draw => Action::Draw,
+            Id::EditClose => Action::EditClose,
+            Id::EditUndo => Action::Undo,
+            Id::EditRedo => Action::Redo,
+            Id::Past(n) => Action::Past(n),
+            Id::Compare => Action::Compare,
+            Id::EditPanel => Action::EditPanel,
+            Id::Room(room) => Action::Room(room),
+            Id::Cell(n) => Action::Cell(n),
+            Id::Get => Action::Get,
+            Id::Later => Action::Later,
+            Id::NoticeStop => Action::NoticeStop,
+            Id::QuickDraw => Action::QuickDraw,
+            Id::Stored(n) => Action::DeleteStored(n),
             Id::Tool(tool) => Action::Take(tool),
             Id::Extra(extra) => Action::Extra(extra),
             Id::Ink(n) => Action::Ink(n),
@@ -3835,6 +3954,8 @@ impl App {
             | Id::Quality
             | Id::Side(_)
             | Id::Tray
+            | Id::Ruler
+            | Id::Notice
             | Id::VideoBar
             | Id::Seek
             | Id::Volume
@@ -3853,6 +3974,9 @@ impl App {
     /// it is in, then up from there, and to the picture again.
     pub fn on_side_button(&mut self, back: bool) {
         self.menu = None;
+        if self.editor.is_some() {
+            return self.act(if back { Action::Undo } else { Action::Redo });
+        }
         match (self.browsing, back) {
             (false, true) | (true, false) => self.act(Action::Gallery),
             (true, true) => self.act(Action::Up),
@@ -3873,17 +3997,29 @@ impl App {
             match action {
                 Action::NotAgain => return q.not_again = !q.not_again,
                 Action::Answer(yes) => return self.answer(yes),
-                // The second Escape while drawing means it.
-                Action::Escape => {
-                    let sure = q.about == About::Discarding;
-                    return self.answer(sure);
-                }
+                // Whatever the question is about, nothing gets lost that way.
+                Action::Escape => return self.answer(false),
                 Action::Minimize | Action::Maximize | Action::Close => {}
                 _ => return,
             }
         }
+        if self.editor.is_some() {
+            return self.act_in_editor(action);
+        }
         // First the commands that make sense without a picture.
         match action {
+            Action::NoticeStop => return self.stop_waiting(),
+            Action::QuickDraw => {
+                self.quick_draw = !self.quick_draw;
+                return self.relayout();
+            }
+            Action::DeleteStored(n) => return self.delete_stored(n),
+            Action::ApplyEdits => {
+                if let Some(path) = self.target.take() {
+                    self.ask_to_apply(self.applicable(&self.together_with(path)));
+                }
+                return;
+            }
             Action::OpenFile => return self.effects.push(Effect::ShowOpenDialog),
             Action::Minimize => return self.effects.push(Effect::Minimize),
             Action::Maximize => return self.effects.push(Effect::ToggleMaximize),
@@ -3902,6 +4038,7 @@ impl App {
                 self.panel = (self.panel != Some(Panel::Settings)).then_some(Panel::Settings);
                 self.text = TextScan::None;
                 self.settings_scroll = 0.0;
+                self.count_stored();
                 return self.relayout();
             }
             Action::Wheel => return self.wheel_leafs = !self.wheel_leafs,
@@ -4008,7 +4145,14 @@ impl App {
             Action::Subfolders | Action::Search | Action::ClearSearch => {}
             Action::EditPath | Action::Offer(_) => {}
             Action::River(_) | Action::Format(_) | Action::Kind { .. } => {}
-            Action::Edit => self.effects.push(Effect::Edit(path)),
+            // Something of its own for videos is still to come.
+            Action::Edit if video => self.effects.push(Effect::Edit(path)),
+            Action::Edit => self.start_editor(),
+            Action::Revert => self.revert(),
+            Action::EditClose | Action::EditPanel | Action::Compare | Action::Past(_) => {}
+            Action::Room(_) | Action::Cell(_) | Action::SetAspect(_) => {}
+            Action::Borrow | Action::StopBorrowing | Action::CopyEdits => {}
+            Action::Get | Action::Later => {}
             Action::Print => self.effects.push(Effect::Print(path)),
             Action::Share => self.effects.push(Effect::Share(path)),
             Action::Reveal => self.effects.push(Effect::Reveal(path)),
@@ -4174,6 +4318,10 @@ impl App {
             | Action::Credit
             | Action::Issues
             | Action::On(_)
+            | Action::NoticeStop
+            | Action::QuickDraw
+            | Action::DeleteStored(_)
+            | Action::ApplyEdits
             | Action::Export(_)
             | Action::ClosePanel
             | Action::Escape => unreachable!("handled above"),
@@ -4289,6 +4437,9 @@ impl App {
     /// thumbnail there, in the gallery or the filmstrip, or for a folder in the
     /// gallery.
     pub fn on_right_click(&mut self, x: f32, y: f32) {
+        if self.editor.is_some() {
+            return;
+        }
         self.forget_name();
         self.menu = None;
         self.tip = None;
@@ -4346,6 +4497,14 @@ impl App {
                 item(Symbol::Delete.into(), s.delete, Deed::Delete, true),
             ]);
         }
+        let files = self.target.clone().map(|p| self.applicable(&self.together_with(p)));
+        if let Some(n @ 1..) = files.map(|f| f.len()).filter(|_| !folder) {
+            let label = format!("{} ({n})", s.apply_edits);
+            items.push(MenuItem {
+                action: Action::ApplyEdits,
+                ..item(Symbol::Edit.into(), &label, Deed::Open, true)
+            });
+        }
         self.place_menu(owner, items, 0, (x, y));
     }
 
@@ -4374,6 +4533,9 @@ impl App {
         if photo && self.picture().is_some() {
             items.push(item(Symbol::SaveAs, s.save_as, "Ctrl+S", Action::SaveAs, true));
             items.push(item(Symbol::Resize, s.resize, "", Action::Resize, false));
+            if self.has_original() {
+                items.push(item(Symbol::Reset, s.revert, "", Action::Revert, false));
+            }
         }
         items.push(item(Symbol::OpenWith, s.open_with, "", Action::OpenWithMenu, true));
         if self.can_search() {
@@ -4584,6 +4746,9 @@ impl App {
                 let icon = Symbol::SaveAs.into();
                 items.push(item(icon, s.save_as, "Ctrl+S", Action::SaveAs, false));
                 items.push(item(Symbol::Resize.into(), s.resize, "", Action::Resize, false));
+                if self.has_original() {
+                    items.push(item(Symbol::Reset.into(), s.revert, "", Action::Revert, false));
+                }
             }
             if !self.is_video() {
                 let icon = Symbol::Wallpaper.into();
@@ -4788,6 +4953,16 @@ impl App {
             Id::Bug => (s.report, ""),
             Id::Keep if !self.layout.keep_label => (s.save, ""),
             Id::KeepMenu => (s.more_ways, ""),
+            Id::EditClose => (s.leave_editor, "Esc"),
+            Id::EditUndo => (s.undo, "Ctrl+Z"),
+            Id::EditRedo => (s.redo, "Ctrl+Y"),
+            Id::Compare => (s.compare, ""),
+            Id::EditPanel => (s.edit_panel, ""),
+            Id::Room(room) if self.editor.as_ref().is_none_or(|e| e.room != room) => {
+                (self.room_name(room), "")
+            }
+            Id::NoticeStop => (s.cancel, ""),
+            Id::Stored(_) => (s.delete_stored, ""),
             Id::Draw if self.board.open => (s.stop_drawing, "B"),
             Id::Draw => (s.draw, "B"),
             Id::Tool(Tool::Brush) => (s.brush, ""),

@@ -47,7 +47,7 @@ use windows_collections::IIterable;
 
 use crate::decode::{self, Pixels};
 use crate::export::{self, Format};
-use crate::folder;
+use crate::{folder, originals};
 
 fn hs(p: &Path) -> HSTRING {
     HSTRING::from(p.as_os_str())
@@ -369,6 +369,7 @@ pub fn save(owner: HWND, s: &Save) -> std::io::Result<Option<PathBuf>> {
     let new = s.path.with_file_name(name);
     let created = std::fs::metadata(&s.path)?.created();
     write(&new)?;
+    let original = originals::keep(&s.path);
     recycle(owner, std::slice::from_ref(&s.path));
     if s.path.exists() {
         std::fs::remove_file(&new)?;
@@ -383,7 +384,29 @@ pub fn save(owner: HWND, s: &Save) -> std::io::Result<Option<PathBuf>> {
     if let (Ok(created), Ok(file)) = (created, File::options().write(true).open(&to)) {
         let _ = file.set_times(FileTimes::new().set_created(created));
     }
+    if let Some(original) = original.filter(|_| to == s.path) {
+        originals::saved(&to, &original);
+    }
     Ok(Some(to))
+}
+
+/// Puts the original back in the place of a picture that was changed, which goes
+/// to the Recycle Bin.
+pub fn revert(owner: HWND, path: &Path) -> bool {
+    let Some(original) = originals::find(path) else { return false };
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let new = path.with_file_name(name);
+    if std::fs::copy(&original, &new).is_err() {
+        return false;
+    }
+    recycle(owner, &[path.to_owned()]);
+    if path.exists() || std::fs::rename(&new, path).is_err() {
+        let _ = std::fs::remove_file(&new);
+        return false;
+    }
+    originals::forget(path);
+    true
 }
 
 /// What File Explorer hands over when these files are dragged.

@@ -126,6 +126,11 @@ impl Board {
         self.inks[self.tool as usize]
     }
 
+    pub(super) fn set_width_at(&mut self, t: f32) {
+        let t = t.clamp(0.0, 1.0);
+        self.widths[self.tool as usize] = WIDTHS.0 * (WIDTHS.1 / WIDTHS.0).powf(t);
+    }
+
     /// Where the width is between the thinnest and the thickest, 0 to 1.
     pub fn width_at(&self) -> f32 {
         (self.width() / WIDTHS.0).ln() / (WIDTHS.1 / WIDTHS.0).ln()
@@ -146,7 +151,10 @@ impl App {
 
     /// Videos and pictures that move have nothing one could draw on.
     pub fn can_draw(&self) -> bool {
-        !self.browsing && !self.is_video() && self.picture().is_some_and(|p| p.animation.is_none())
+        self.editor.is_none()
+            && !self.browsing
+            && !self.is_video()
+            && self.picture().is_some_and(|p| p.animation.is_none())
     }
 
     /// The button in the corner of the picture. It is only there while the pointer
@@ -156,7 +164,16 @@ impl App {
         let floats = self.fullscreen || self.layout.tray.is_some();
         let over = self.mouse.is_some_and(|(x, y)| self.layout.canvas.contains(x, y));
         let near = self.hover == Some(Id::Draw);
-        self.can_draw() && (self.board.open || near || over && (!floats || self.controls))
+        (self.quick_draw || self.board.open)
+            && self.can_draw()
+            && (self.board.open || near || over && (!floats || self.controls))
+    }
+
+    /// A ring as wide as the pen is on the screen instead of the pointer. The
+    /// laser is seen by itself, but one also has to aim with it.
+    pub fn pen_shown(&self) -> bool {
+        let over = self.board.open && self.hover == Some(Id::Canvas) && self.can_draw();
+        over && !self.ctrl && self.menu.is_none() && !self.layout.blocked()
     }
 
     /// From the pixels of the file to the screen. Whole pixels of the display
@@ -187,12 +204,22 @@ impl App {
         self.board.rescued.as_ref().is_some_and(|(p, _)| Some(p) == self.current.as_ref())
     }
 
+    /// What is to be saved: extra turns, its size and what else belongs to it.
+    pub(super) fn output(&self) -> Option<(u8, (u32, u32), Option<Layer>)> {
+        if let Some((size, layer)) = self.edited() {
+            return Some((0, size, Some(layer)));
+        }
+        let turns = self.turns.get(self.current.as_ref()?).copied().unwrap_or(0);
+        Some((turns, self.shown_size()?, self.layer()))
+    }
+
     /// Everything that is to be saved with the picture.
     pub(super) fn layer(&self) -> Option<Layer> {
         let base = self.board.rescued.as_ref().filter(|_| self.is_rescued());
         let base = base.map(|(_, base)| base.clone());
         let strokes = self.strokes().to_vec();
-        (base.is_some() || !strokes.is_empty()).then(|| Layer(Arc::new(Content { strokes, base })))
+        (base.is_some() || !strokes.is_empty())
+            .then(|| Layer(Arc::new(Content { strokes, base, recipe: None })))
     }
 
     pub(super) fn toggle_board(&mut self) {
@@ -235,7 +262,7 @@ impl App {
             return;
         };
         let t = ((x - r.x) / r.w).clamp(0.0, 1.0);
-        self.board.widths[self.board.tool as usize] = WIDTHS.0 * (WIDTHS.1 / WIDTHS.0).powf(t);
+        self.board.set_width_at(t);
         self.dirty = true;
     }
 
@@ -401,6 +428,9 @@ impl App {
     /// The window may be closed. If something that was drawn would be lost, that
     /// is asked first, for one picture after the other.
     pub fn may_close(&mut self) -> bool {
+        if self.ask_to_leave_editor(About::Leaving) {
+            return false;
+        }
         let Some(path) = self.next_unsaved() else { return true };
         self.show_drawing(path);
         self.ask(About::Leaving);
@@ -409,6 +439,7 @@ impl App {
 
     /// Closes without saving what was drawn on this picture.
     pub(super) fn give_up_drawing(&mut self) {
+        self.editor = None;
         self.discard_drawing();
         if self.may_close() {
             self.effects.push(Effect::Close);
@@ -421,7 +452,8 @@ impl App {
         if let Some(Drag::Draw { .. }) = self.drag {
             self.end_drag();
         }
-        if self.board.keeping.is_some() || self.saving || self.browsing {
+        let editing = self.editor.is_some();
+        if editing || self.board.keeping.is_some() || self.saving || self.browsing {
             return false;
         }
         let Some(path) = self.next_unsaved() else { return false };
@@ -528,13 +560,16 @@ impl App {
         if self.board.keeping.is_some() || self.saving {
             return;
         }
-        let (Some(path), Some(p), Some(size), Some(layer)) =
-            (self.current.clone(), self.picture(), self.shown_size(), self.layer())
+        let (Some(path), Some(p), Some((turns, size, Some(layer)))) =
+            (self.current.clone(), self.picture(), self.output())
         else {
             return;
         };
-        let format = Format::suited(p.format);
-        let turns = self.turns.get(&path).copied().unwrap_or(0);
+        let format = match Format::suited(p.format) {
+            // What is behind something is gone, and that has to be seen.
+            f if self.makes_holes() && !f.holds_transparency() => Format::Png,
+            f => f,
+        };
         let quality = if format == Format::Jpeg { QUALITY } else { 0 };
         let copy = copy || Format::of(p.format) != Some(format) || self.is_rescued();
         let plan = Plan { path, turns, format, quality, size, exif: true, layer: Some(layer) };
@@ -544,13 +579,17 @@ impl App {
         self.notify(self.s.saving);
     }
 
+    /// The edits leave a picture one can see through.
+    pub(super) fn makes_holes(&self) -> bool {
+        self.editor.as_ref().is_some_and(|e| e.recipe.is_transparent())
+    }
+
     /// Puts the picture on the clipboard with what is on it. Not as a file: that
     /// would be the one without.
     pub(super) fn copy_drawn(&mut self) {
-        if let (Some(path), Some(size), layer @ Some(_)) =
-            (self.current.clone(), self.shown_size(), self.layer())
+        if let (Some(path), Some((turns, size, layer @ Some(_)))) =
+            (self.current.clone(), self.output())
         {
-            let turns = self.turns.get(&path).copied().unwrap_or(0);
             let format = Format::Png;
             let plan = Plan { path, turns, format, quality: 0, size, exif: false, layer };
             self.queue(Job::CopyDrawn(plan), true);
