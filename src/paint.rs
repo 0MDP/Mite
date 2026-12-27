@@ -8,16 +8,19 @@ use windows::core::Interface;
 use windows_numerics::Matrix3x2;
 
 use crate::app::{
-    Action, App, Block, INFO_TOP, Menu, MenuItem, PERCENTS, Panel, TextScan, shortened,
+    About, Action, App, Block, INFO_TOP, INKS, Menu, MenuItem, PERCENTS, Panel, TRAIL, TextScan,
+    Trail, rainbow, shortened,
 };
 use crate::catalog::{Heading, Place};
+use crate::drawing::Tool;
 use crate::export::Format;
 use crate::field::Field;
 use crate::folder::{self, Kind};
 use crate::gallery::{PAD, TickKind};
 use crate::gfx::{Align, Color, Font, Gfx, Icon, SOFT_REACH, Shade, Symbol, rect_f, rgba};
-use crate::settings::{Backdrop, Bars};
-use crate::ui::{self, Id, Rect, Section};
+use crate::settings::{Backdrop, Bars, Language, Repeat, SCALES, TEXT_SCALES};
+use crate::sound::{self, BANDS};
+use crate::ui::{self, Choice, Extra, Id, Rect, Section};
 use crate::{shell, view};
 
 /// From this zoom on, single pixels are what one wants to look at.
@@ -38,6 +41,8 @@ const SHADOW: f32 = 72.0;
 /// Width of the ends of the filmstrip, where the pictures turn to glass and
 /// that to nothing.
 const FILM_FADE: f32 = 150.0;
+/// How small the marks on small pictures become.
+const BADGE_LEAST: f32 = 0.68;
 /// Height of the soft edges where the pictures of the gallery are cut off.
 const GALLERY_FADE: f32 = 22.0;
 
@@ -124,6 +129,7 @@ impl App {
                 self.fullscreen_bar(g);
             }
             self.video_bar(g);
+            self.board(g);
         } else {
             g.clear(if t.mica { rgba(0.0, 0.0, 0.0, 0.0) } else { t.background() });
             if self.browsing {
@@ -160,6 +166,7 @@ impl App {
             self.panel(g);
             self.status_bar(g);
             self.tray(g);
+            self.board(g);
         }
         self.export_window(g);
         self.question_window(g);
@@ -253,8 +260,172 @@ impl App {
         self.title(g);
         self.facts(g);
         self.icon_button(g, Id::Bug, Symbol::Bug, false);
+        self.keep_button(g);
         if self.layout.tray.is_none() {
             self.tools(g);
+        }
+    }
+
+    /// Saves what was drawn. Bright, because it is only there when it is needed.
+    fn keep_button(&self, g: &Gfx) {
+        let Some(plate) = self.layout.bright else { return };
+        let ink = rgba(0.0, 0.0, 0.0, 0.90);
+        // Takes on some of the colour of the window.
+        g.fill(plate, PLATE_RADIUS, rgba(1.0, 1.0, 1.0, if self.theme.dark { 0.60 } else { 0.70 }));
+        g.stroke(plate, PLATE_RADIUS, 1.0, self.theme.ink(0.16));
+        for id in [Id::Keep, Id::KeepMenu] {
+            let Some(r) = self.layout.rect(id) else { continue };
+            let open = self.menu.as_ref().is_some_and(|m| m.owner == id);
+            let glow = self.glow_of(id).max(if open { 1.0 } else { 0.0 });
+            g.fill(r, 6.0, rgba(0.0, 0.0, 0.0, 0.09 * glow));
+            match id {
+                Id::Keep if self.layout.keep_label => {
+                    g.symbol(Symbol::Save, SYMBOL, Rect::new(r.x + 8.0, r.y, 24.0, r.h), ink);
+                    let label = Rect::new(r.x + 37.0, r.y, r.w - 41.0, r.h);
+                    g.text(self.s.save, Font::Body, label, Align::Left, ink);
+                }
+                Id::Keep => g.symbol(Symbol::Save, SYMBOL, r, ink),
+                _ => g.icon('\u{E70D}', Font::IconCaption, r, ink),
+            }
+        }
+    }
+
+    /// The tools for drawing in the corner of the picture, or what opens them.
+    fn board(&self, g: &Gfx) {
+        let t = &self.theme;
+        self.pen_ring(g);
+        let Some(r) = self.layout.rect(Id::Draw).filter(|_| self.draw_visible()) else { return };
+        let Some(bar) = self.layout.board else {
+            // Like the button in the status bar below it.
+            self.flyout(g, r.inset(-ui::PLATE), PLATE_RADIUS);
+            return self.icon_button(g, Id::Draw, Symbol::Draw, false);
+        };
+        self.flyout(g, bar, PLATE_RADIUS);
+        self.dividers(g, &self.layout.board_lines);
+        let c = self.button(g, Id::Draw, r, false);
+        g.symbol(Symbol::Close, SYMBOL, r, c);
+        for (tool, symbol) in [
+            (Tool::Brush, Symbol::Brush),
+            (Tool::Marker, Symbol::Marker),
+            (Tool::Laser, Symbol::Laser),
+            (Tool::Eraser, Symbol::Eraser),
+        ] {
+            self.icon_button(g, Id::Tool(tool), symbol, self.board.tool == tool);
+        }
+        let extra = self.board.extra;
+        let on = |e| extra == Some(e);
+        let id = Id::Extra(Extra::Thickness);
+        self.icon_button(g, id, Symbol::Thickness, on(Extra::Thickness));
+        let id = Id::Extra(Extra::Colors);
+        self.icon_button(g, id, Symbol::Palette, on(Extra::Colors));
+        if let Some(r) = self.layout.rect(id).filter(|_| self.board.tool != Tool::Eraser) {
+            // The colour in use.
+            let at = (r.right() - 9.0, r.bottom() - 8.0);
+            let [red, green, blue] = self.board.ink();
+            g.circle(at, 6.0, Color { a: 1.0, ..t.flyout() });
+            g.circle(at, 4.6, t.ink(0.35));
+            g.circle(at, 4.0, rgba(red, green, blue, 1.0));
+        }
+        let Some(card) = self.layout.beside else { return };
+        self.flyout(g, card, BAR_RADIUS);
+        match extra {
+            Some(Extra::Thickness) => self.thickness(g),
+            _ => self.inks(g),
+        }
+    }
+
+    fn thickness(&self, g: &Gfx) {
+        let Some(r) = self.layout.rect(Id::Thickness) else { return };
+        let [red, green, blue] = self.board.ink();
+        self.track(g, Id::Thickness, ui::thickness_track(r), self.board.width_at());
+        // Not larger than there is room for; on the picture, the ring around the
+        // pointer shows how large it really is.
+        let (at, width) = ((r.right() - 74.0, r.center().1), self.board.width());
+        let radius = 1.5 + 13.0 * self.board.width_at();
+        if self.board.tool == Tool::Eraser {
+            g.ring(at, radius, 1.4, self.theme.ink(0.7));
+        } else {
+            g.circle(at, radius, rgba(red, green, blue, self.board.tool.opacity()));
+        }
+        let number = self.s.number(width.into(), if width < 9.95 { 1 } else { 0 });
+        let label = Rect::new(r.right() - 54.0, r.y, 44.0, r.h);
+        g.text(&format!("{number} px"), Font::Digits, label, Align::Right, self.theme.dim());
+    }
+
+    fn inks(&self, g: &Gfx) {
+        let t = &self.theme;
+        let used = self.board.ink();
+        for (n, [red, green, blue]) in INKS.into_iter().enumerate() {
+            let id = Id::Ink(n as u8);
+            let Some(r) = self.layout.rect(id) else { continue };
+            let radius = 10.0 + 1.5 * self.glow_of(id);
+            g.circle(r.center(), radius, t.ink(0.28));
+            g.circle(r.center(), radius - 1.0, rgba(red, green, blue, 1.0));
+            if used == [red, green, blue] {
+                g.ring(r.center(), 13.2, 1.8, t.accent(1.0));
+            }
+        }
+        if let Some(r) = self.layout.rect(Id::Hue) {
+            let line = Rect::new(r.x, r.center().1 - 4.0, r.w, 8.0);
+            let steps = line.w.ceil() as usize;
+            g.clipped(line, 4.0, || {
+                for i in 0..steps {
+                    let [red, green, blue] = rainbow(i as f32 / steps as f32);
+                    let piece = Rect::new(line.x + i as f32, line.y, 1.6, line.h);
+                    g.fill(piece, 0.0, rgba(red, green, blue, 1.0));
+                }
+            });
+        }
+    }
+
+    /// Shows how thick a line would be.
+    fn pen_ring(&self, g: &Gfx) {
+        let over = self.board.open && self.hover == Some(Id::Canvas) && self.can_draw();
+        let Some(at) = self.mouse.filter(|_| over && self.menu.is_none()) else { return };
+        let r = self.board.width() / 2.0;
+        if r > 5.0 {
+            g.ring(at, r + 0.7, 1.4, rgba(0.0, 0.0, 0.0, 0.45));
+            g.ring(at, r, 1.2, rgba(1.0, 1.0, 1.0, 0.9));
+        }
+    }
+
+    /// What was drawn on the picture, and the light of the laser.
+    fn drawing(&self, g: &Gfx, area: Rect) {
+        let Some(place) = self.placement() else { return };
+        let (strokes, board) = (self.strokes(), &self.board);
+        if strokes.is_empty() && board.current.is_none() && board.laser.is_empty() {
+            return;
+        }
+        g.clipped(area, 0.0, || {
+            g.transform(&place);
+            g.strokes(strokes, board.current.as_ref());
+            g.transform(&Matrix3x2::identity());
+        });
+        let on_screen = |(x, y): (f32, f32)| {
+            let m = &place;
+            (x * m.m11 + y * m.m21 + m.m31, x * m.m12 + y * m.m22 + m.m32)
+        };
+        let [red, green, blue] = board.ink();
+        let width = board.width();
+        let left =
+            |t: &Trail| 1.0 - (t.time.elapsed().as_secs_f32() / TRAIL.as_secs_f32()).min(1.0);
+        for (glow, wide) in [(true, width * 2.6), (false, width)] {
+            for pair in board.laser.windows(2).filter(|p| !p[1].first) {
+                let k = left(&pair[1]);
+                let c = if glow {
+                    rgba(red, green, blue, 0.16 * k)
+                } else {
+                    // Almost white where it is hot.
+                    let hot = |v: f32| v + (1.0 - v) * 0.35 * k;
+                    rgba(hot(red), hot(green), hot(blue), k.sqrt())
+                };
+                let ends = [on_screen(pair[0].at), on_screen(pair[1].at)];
+                g.lines(&ends, wide * (0.35 + 0.65 * k), c);
+            }
+        }
+        if let Some(t) = board.laser.last() {
+            let k = left(t);
+            g.circle(on_screen(t.at), width * 0.8, rgba(red, green, blue, k));
         }
     }
 
@@ -540,7 +711,7 @@ impl App {
         let Some(date) = self.gallery.month_at((y - rail.y) / rail.h) else { return };
         let name = match date {
             [year, 0] => year.to_string(),
-            date => shell::format_month(date),
+            date => shell::format_month(date, &self.locale),
         };
         let w = g.text_width(&name, Font::Strong) + 26.0;
         let r = Rect::new(rail.right(), y - 17.0, w, 34.0);
@@ -638,7 +809,7 @@ impl App {
         let (t, bar) = (&self.theme, self.layout.status);
         let mut texts = Vec::new();
         let mut all = 0.0;
-        for s in [p.format.to_owned(), format!("{w} × {h}"), shell::format_size(p.bytes)] {
+        for s in [p.format.to_owned(), format!("{w} × {h}"), self.s.size(p.bytes)] {
             let line = if texts.is_empty() { 0.0 } else { 19.0 };
             let width = g.text_width(&s, Font::Digits);
             if all + line + width > bar.w {
@@ -673,7 +844,7 @@ impl App {
                 let c = self.button(g, Id::Fit, r, false);
                 self.one_to_one(g, r, c);
             }
-            _ => self.icon_button(g, Id::Fit, '\u{E9A6}', false),
+            _ => self.icon_button(g, Id::Fit, Symbol::Fit, false),
         }
         if let Some(r) = self.layout.rect(Id::ZoomLabel) {
             let c = self.button(g, Id::ZoomLabel, r, false);
@@ -724,10 +895,12 @@ impl App {
         let area = self.layout.canvas;
         let r = match (self.stage(), self.error()) {
             (Some(stage), _) => self.view.image_rect(&stage),
-            (None, None) => match self.current.as_ref().and_then(|p| self.thumb(p)) {
-                Some(thumb) => stand_in(thumb, area),
-                None => return,
-            },
+            (None, None) if !self.only_sound => {
+                match self.current.as_ref().and_then(|p| self.thumb(p)) {
+                    Some(thumb) => stand_in(thumb, area),
+                    None => return,
+                }
+            }
             _ => return,
         };
         let r = r.meet(area);
@@ -751,7 +924,7 @@ impl App {
         let area = self.layout.canvas;
         if self.picture().is_some() {
             self.draw_picture(g);
-        } else if self.error().is_some() {
+        } else if self.error().is_some() || self.only_sound {
             self.failure(g);
         } else if let Some(thumb) = self.current.as_ref().and_then(|p| self.thumb(p)) {
             // Stand-in until the picture is decoded.
@@ -765,17 +938,11 @@ impl App {
         let (w, h) = (p.size.0 as f32, p.size.1 as f32);
         let scale = self.view.scale();
         let r = self.view.image_rect(&stage);
-
-        // Whole device pixels keep the picture crisp at 100 %.
-        let snap = |v: f32| (v * self.scale).round() / self.scale;
-        let (cx, cy) = (snap(r.x) + r.w / 2.0, snap(r.y) + r.h / 2.0);
-
+        let Some(matrix) = self.placement() else { return };
         let o = self.orientation();
-        let mirror = if o.mirror { -1.0 } else { 1.0 };
-        let matrix = Matrix3x2::translation(-w / 2.0, -h / 2.0)
-            * Matrix3x2::scale(mirror * scale, scale)
-            * quarter_turns(o.turns)
-            * Matrix3x2::translation(cx, cy);
+        // The middle of the picture, on the screen.
+        let cx = w / 2.0 * matrix.m11 + h / 2.0 * matrix.m21 + matrix.m31;
+        let cy = w / 2.0 * matrix.m12 + h / 2.0 * matrix.m22 + matrix.m32;
 
         // Shrinking needs a filter that looks at every source pixel.
         let per_texel = scale * self.scale / p.detail;
@@ -803,6 +970,7 @@ impl App {
                 unsafe { g.ctx.DrawBitmap(&bitmap, Some(&to), blend, mode, None, None) };
             }
             g.transform(&Matrix3x2::identity());
+            self.drawing(g, shown);
             self.text_marks(g);
         });
     }
@@ -858,26 +1026,47 @@ impl App {
         }
     }
 
+    /// In place of a picture that is damaged, or was never there.
     fn failure(&self, g: &Gfx) {
         let t = if self.fullscreen { &Theme { dark: true, ..self.theme } } else { &self.theme };
         let c = self.layout.canvas;
         let (cx, cy) = c.center();
-        let line = |y: f32, h: f32| Rect::new(c.x + 72.0, cy + y, c.w - 144.0, h);
-        g.icon('\u{E7BA}', Font::IconHuge, Rect::new(cx - 40.0, cy - 88.0, 80.0, 60.0), t.dim());
+        let side = ui::failure_icon(c);
+        // The texts belong to it: together they are in the middle.
+        let icon = Rect::new(cx - side / 2.0, cy - side / 2.0 - 36.0, side, side);
+        g.symbol(Symbol::Broken, side, icon, t.ink(if t.dark { 0.42 } else { 0.36 }));
+        let below = icon.bottom() + 8.0;
+        let line = |y: f32, h: f32| Rect::new(c.x + 72.0, below + y, c.w - 144.0, h);
+        if self.only_sound && self.error().is_none() {
+            return g.text(
+                self.s.only_sound,
+                Font::Strong,
+                line(0.0, 26.0),
+                Align::Center,
+                t.dim(),
+            );
+        }
         let title = if self.is_video() { self.s.cannot_play } else { self.s.cannot_open };
-        g.text(title, Font::Strong, line(-14.0, 26.0), Align::Center, t.text());
+        g.text(title, Font::Strong, line(0.0, 26.0), Align::Center, t.text());
         let reason = self.error().unwrap_or_default().trim();
-        g.text(reason, Font::Caption, line(14.0, 22.0), Align::Center, t.dim());
+        g.text(reason, Font::Caption, line(26.0, 20.0), Align::Center, t.dim());
         let ext = self.current.as_ref().and_then(|p| p.extension()).unwrap_or_default();
         let ext = ext.to_string_lossy().to_lowercase();
         let built_in = ["jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "ico"];
         if !built_in.contains(&ext.as_str()) {
-            g.text(self.s.codec_hint, Font::Caption, line(36.0, 22.0), Align::Center, t.dim());
+            g.text(self.s.codec_hint, Font::Caption, line(45.0, 20.0), Align::Center, t.dim());
+        }
+        if let Some(r) = self.layout.rect(Id::Rescue) {
+            self.plate(g, r, self.glow_of(Id::Rescue));
+            let label = if self.is_rescuing() { self.s.rescuing } else { self.s.rescue };
+            g.text(label, Font::Body, r, Align::Center, t.text());
         }
     }
 
     fn side_buttons(&self, g: &Gfx) {
-        let Some((mx, _)) = self.mouse else { return };
+        let Some((mx, _)) = self.mouse.filter(|_| self.layout.rect(Id::Prev).is_some()) else {
+            return;
+        };
         let area = self.layout.canvas;
         let over = matches!(self.hover, Some(Id::Canvas | Id::Prev | Id::Next));
         let index = self.index().unwrap_or(0);
@@ -914,16 +1103,25 @@ impl App {
             self.flyout(g, disc, 32.0);
             g.symbol(Symbol::Play, 28.0, disc, self.theme.text());
         }
-        let (Some(v), Some(bar)) = (&self.video, self.layout.rect(Id::VideoBar)) else { return };
-        if !self.video_controls() {
+        let Some(v) = &self.video else { return };
+        if !self.video_controls() || self.layout.rect(Id::VideoBar).is_none() {
             return;
         }
         let t = &self.theme;
         // On the floating bar, they are part of it.
-        if self.layout.tray.is_none() {
-            self.flyout(g, bar, BAR_RADIUS);
+        if let Some(plate) = self.layout.video_plate {
+            self.flyout(g, plate, PLATE_RADIUS);
+        }
+        for line in &self.layout.video_lines {
+            g.fill(*line, 0.0, t.faint());
         }
         self.play_button(g, Id::Play, v.is_playing());
+        let (again, on) = match self.repeat {
+            Repeat::Off => (Symbol::RepeatAll, false),
+            Repeat::One => (Symbol::RepeatOne, true),
+            Repeat::All => (Symbol::RepeatAll, true),
+        };
+        self.icon_button(g, Id::Repeat, again, on);
         let sound = match self.volume {
             _ if self.muted => Symbol::Muted,
             v if v <= 0.0 => Symbol::Muted,
@@ -959,16 +1157,15 @@ impl App {
     }
 
     fn fullscreen_bar(&self, g: &Gfx) {
-        let (Some(a), Some(b)) =
-            (self.layout.rect(Id::Slideshow), self.layout.rect(Id::Fullscreen))
-        else {
-            return;
-        };
+        let Some(b) = self.layout.rect(Id::Fullscreen) else { return };
+        let a = self.layout.rect(Id::Slideshow).unwrap_or(b);
         let t = &self.theme;
         let bar = Rect::new(a.x - 5.0, a.y - 5.0, b.right() - a.x + 10.0, a.h + 10.0);
         g.frosted(bar, 10.0, t.flyout());
         g.stroke(bar, 10.0, 1.0, t.faint());
-        self.play_button(g, Id::Slideshow, self.slideshow);
+        if a != b {
+            self.play_button(g, Id::Slideshow, self.slideshow);
+        }
         self.icon_button(g, Id::Fullscreen, Symbol::LeaveFullscreen, false);
     }
 
@@ -1015,8 +1212,10 @@ impl App {
             }
             for (heading, count, r) in gallery.headings() {
                 let name = match heading {
-                    Heading::Day([y, m, d]) => shell::format_date([*y, *m, *d, 0, 0]).0,
-                    Heading::Month(date) => shell::format_month(*date),
+                    Heading::Day([y, m, d]) => {
+                        shell::format_date([*y, *m, *d, 0, 0], &self.locale).0
+                    }
+                    Heading::Month(date) => shell::format_month(*date, &self.locale),
                     Heading::Year(y) => y.to_string(),
                     Heading::Format(ext) => ext.to_uppercase(),
                     Heading::NoDate => self.s.no_date.to_owned(),
@@ -1027,7 +1226,7 @@ impl App {
                 let r = gallery.cell(i);
                 let path = &gallery.files()[i].path;
                 self.photo_tile(g, path, r, radius);
-                self.badge(g, path, r, 7.0);
+                self.badge(g, path, r, 7.0, self.look.size);
                 let chosen = self.is_chosen(path);
                 self.tile_ring(g, r, radius, chosen || gallery.selected == Some(i), self.lit(i));
                 if chosen {
@@ -1134,8 +1333,9 @@ impl App {
         }
     }
 
-    /// Marks videos and moving pictures, this far from the corner.
-    fn badge(&self, g: &Gfx, path: &std::path::Path, r: Rect, edge: f32) {
+    /// Marks videos and moving pictures, this far from the corner. `size` is that of
+    /// all pictures around it: their marks are to be alike.
+    fn badge(&self, g: &Gfx, path: &std::path::Path, r: Rect, edge: f32, size: f32) {
         let video = folder::is_video(path);
         let text = if video {
             self.length(path).map(clock).unwrap_or_default()
@@ -1145,29 +1345,37 @@ impl App {
             return;
         };
         let white = rgba(1.0, 1.0, 1.0, 0.95);
-        let icon = if video { 17.0 } else { 0.0 };
+        let plate = rgba(0.0, 0.0, 0.0, 0.58);
+        // Smaller among small pictures, and closer to their corner.
+        let k = (size / 130.0).clamp(BADGE_LEAST, 1.0);
+        let edge = (edge * (k - BADGE_LEAST) / (1.0 - BADGE_LEAST)).max(3.0);
+        let icon = if video { 16.0 } else { 0.0 };
         let words = if text.is_empty() { 0.0 } else { g.text_width(&text, Font::Digits) + 5.0 };
         let w = icon + words + 9.0;
         // Where there is little room, the letters come first.
-        let edge = if video { edge } else { edge.min((r.w - w) / 2.0) };
-        if w > r.w - 2.0 * edge + 0.1 {
+        let edge = if video { edge } else { edge.min((r.w - w * k) / 2.0) };
+        if w * k > r.w - 2.0 * edge + 0.1 {
             if video {
                 // Too narrow for the length, but it has to be told from a photo.
-                let (x, y) = (r.center().0, r.bottom() - 17.0);
-                g.circle((x, y), 10.0, rgba(0.0, 0.0, 0.0, 0.58));
-                let at = Rect::new(x - 7.0, y - 8.0, 16.0, 16.0);
-                g.icon('\u{F5B0}', Font::IconCaption, at, white);
+                let half = (r.w.min(r.h) * 0.22).clamp(6.5, 12.0);
+                let (x, y) = r.center();
+                g.circle((x, y), half, plate);
+                // The weight of a triangle is not in the middle of its frame.
+                let at = Rect::new(x - half + half * 0.08, y - half, 2.0 * half, 2.0 * half);
+                g.symbol(Symbol::Play, half * 1.15, at, white);
             }
             return;
         }
-        let b = Rect::new(r.x + edge, r.bottom() - 21.0 - edge.max(3.0), w, 21.0);
-        g.fill(b, 5.0, rgba(0.0, 0.0, 0.0, 0.58));
-        if video {
-            let at = Rect::new(b.x + 5.0, b.y, 14.0, b.h);
-            g.icon('\u{F5B0}', Font::IconCaption, at, white);
-        }
-        let rest = Rect::new(b.x + icon + 7.0, b.y, words, b.h);
-        g.text(&text, Font::Digits, rest, Align::Left, white);
+        let corner = (r.x + edge, r.bottom() - edge);
+        g.scaled(k, corner, || {
+            let b = Rect::new(corner.0, corner.1 - 21.0, w, 21.0);
+            g.fill(b, 5.0, plate);
+            if video {
+                g.symbol(Symbol::Play, 12.0, Rect::new(b.x + 5.0, b.y, 14.0, b.h), white);
+            }
+            let rest = Rect::new(b.x + icon + 7.0, b.y, words, b.h);
+            g.text(&text, Font::Digits, rest, Align::Left, white);
+        });
     }
 
     // ---- Filmstrip and panel ----
@@ -1218,7 +1426,7 @@ impl App {
             for i in seen.clone() {
                 let cell = cell(i);
                 self.photo_tile(g, &self.files[i].path, cell, 5.0);
-                self.badge(g, &self.files[i].path, cell, 4.0);
+                self.badge(g, &self.files[i].path, cell, 4.0, cell.h);
                 self.tile_ring(g, cell, 5.0, current == Some(i), self.lit(i));
             }
         };
@@ -1369,6 +1577,7 @@ impl App {
         self.switch(g, Id::Autoplay, self.autoplay, s.autoplay, s.autoplay_note);
         for (section, line) in &self.layout.sections {
             let name = match section {
+                Section::Interface => s.interface,
                 Section::Backdrop => s.backdrop,
                 Section::Bars => s.bars,
                 Section::Viewing => s.viewing,
@@ -1377,6 +1586,32 @@ impl App {
                 Section::Hidden => s.hidden_folders,
             };
             g.text(name, Font::Caption, *line, Align::Left, t.dim());
+        }
+        for (choice, name) in [
+            (Choice::Language, s.language),
+            (Choice::UiScale, s.ui_scale),
+            (Choice::TextScale, s.text_scale),
+        ] {
+            let Some(r) = self.layout.rect(Id::Choice(choice)) else { continue };
+            g.fill(r, 7.0, t.ink(0.035));
+            g.stroke(r, 7.0, 1.0, t.faint());
+            let line = Rect::new(r.x + 13.0, r.y + 7.0, r.w - 26.0, 20.0);
+            g.text(name, Font::Strong, line, Align::Left, t.text());
+        }
+        for l in Language::ALL {
+            // In themselves, for whoever does not understand the current one.
+            let name = match l {
+                Language::Auto => s.automatic,
+                Language::English => "English",
+                Language::Russian => "Русский",
+            };
+            self.chip(g, Id::Language(l), name, self.language == l);
+        }
+        for p in SCALES {
+            self.chip(g, Id::UiScale(p), &p.to_string(), self.ui_scale == p);
+        }
+        for p in TEXT_SCALES {
+            self.chip(g, Id::TextScale(p), &p.to_string(), self.text_scale == p);
         }
         if let Some(r) = self.layout.rect(Id::DefaultVolume) {
             g.fill(r, 7.0, t.ink(0.035));
@@ -1500,7 +1735,7 @@ impl App {
     }
 
     fn info_panel(&self, g: &Gfx, r: Rect) {
-        let t = &self.theme;
+        let (t, s) = (&self.theme, self.s);
         let info = self.info(Some(g));
         let over = self.mouse.filter(|_| self.hover == Some(Id::Panel));
         let area = Rect { y: r.y + INFO_TOP - 2.0, h: r.h - INFO_TOP, ..r };
@@ -1524,7 +1759,20 @@ impl App {
                         g.text(name, Font::Strong, line(5.0, 20.0), Align::Left, t.text());
                         g.text(kind, Font::Caption, line(24.0, 18.0), Align::Left, t.dim());
                     }
-                    Block::Tones => self.tones(g, line(2.0, 52.0)),
+                    Block::Tones | Block::Sound => {
+                        if !first {
+                            g.fill(line(0.0, 1.0), 0.0, t.faint());
+                        }
+                        let colors = matches!(block, Block::Tones);
+                        let (title, note) = match colors {
+                            true => (s.chart_colors, s.chart_colors_note),
+                            false => (s.chart_sound, s.chart_sound_note),
+                        };
+                        g.text(title, Font::Strong, line(8.0, 20.0), Align::Left, t.text());
+                        g.text(note, Font::Caption, line(27.0, 18.0), Align::Left, t.dim());
+                        let chart = line(53.0, 52.0);
+                        if colors { self.tones(g, chart) } else { self.sound(g, chart) }
+                    }
                     Block::Fact(f) => {
                         if !first {
                             g.fill(line(0.0, 1.0), 0.0, t.faint());
@@ -1599,20 +1847,102 @@ impl App {
         }
     }
 
-    /// How often which brightness occurs, from dark to bright.
+    /// How often which brightness occurs, from dark to bright. More room means
+    /// more steps, not wider ones.
     fn tones(&self, g: &Gfx, r: Rect) {
         let Some(tones) = self.picture().and_then(|p| p.tones.as_ref()) else { return };
-        let k = if self.theme.dark { 1.0 } else { 0.72 };
-        let colors = [[1.0, 0.36, 0.38], [0.30, 0.85, 0.48], [0.36, 0.58, 1.0]];
-        g.fill(Rect { y: r.bottom(), h: 1.0, ..r }, 0.0, self.theme.ink(0.14));
-        let w = r.w / tones[0].len() as f32;
-        for (channel, [cr, cg, cb]) in tones.iter().zip(colors) {
-            for (i, v) in channel.iter().enumerate() {
-                // The root lets one see what there is little of.
-                let h = v.sqrt() * r.h;
-                let bar = Rect::new(r.x + i as f32 * w, r.bottom() - h, w, h);
-                g.fill(bar, 0.0, rgba(cr * k, cg * k, cb * k, 0.42));
+        let t = &self.theme;
+        let steps = (r.w / 4.0).round().clamp(48.0, 128.0) as usize;
+        let mut bars = tones.each_ref().map(|channel| spread(channel, steps));
+        // Plain black and white at the ends would dwarf everything else.
+        let inner = bars.iter().flat_map(|c| &c[1..steps - 1]).copied().fold(0.0, f32::max);
+        let most = if inner > 0.0 { inner } else { 1.0 };
+        // The root lets one see what there is little of.
+        bars.iter_mut().flatten().for_each(|v| *v = (*v / most).min(1.0).sqrt());
+
+        // Whole pixels: otherwise, there would be fine lines between the steps.
+        let snap = |v: f32| (v * self.scale).round() / self.scale;
+        let k = if t.dark { 1.0 } else { 0.80 };
+        g.fill(Rect { y: r.bottom(), h: 1.0, ..r }, 0.0, t.ink(0.14));
+        for i in 0..steps {
+            let [left, right] = [i, i + 1].map(|i| snap(r.x + r.w * i as f32 / steps as f32));
+            // From the lowest to the highest; up to each of them, light of that
+            // channel is mixed with that of those that reach farther.
+            let mut order = [0, 1, 2];
+            order.sort_by(|a, b| bars[*a][i].total_cmp(&bars[*b][i]));
+            let mut y = r.bottom();
+            for (n, channel) in order.into_iter().enumerate() {
+                let top = snap(r.bottom() - bars[channel][i] * r.h);
+                if top < y {
+                    let mixed = order[n..].iter().fold(0, |all, c| all | 1 << c);
+                    let [cr, cg, cb] = MIXED[mixed].map(|v| v * k);
+                    let part = Rect::new(left, top, right - left, y - top);
+                    g.fill(part, 0.0, rgba(cr, cg, cb, 0.88));
+                    y = top;
+                }
             }
+        }
+        let below = Rect::new(r.x, r.bottom() + 4.0, r.w, 16.0);
+        for (name, align) in [
+            (self.s.shadows, Align::Left),
+            (self.s.midtones, Align::Center),
+            (self.s.highlights, Align::Right),
+        ] {
+            g.text(name, Font::Caption, below, align, t.dim());
+        }
+    }
+
+    /// How loud which notes are, from low to high. Here too, there are more bars if
+    /// there is more room.
+    fn sound(&self, g: &Gfx, r: Rect) {
+        let t = &self.theme;
+        const SIDE: f32 = 34.0;
+        for db in [-10.0f32, -30.0, -50.0] {
+            let y = r.bottom() - sound::height(db) * r.h;
+            g.fill(Rect::new(r.x + SIDE, y, r.w - SIDE, 1.0), 0.0, t.ink(0.07));
+            let label = Rect::new(r.x, y - 7.5, SIDE - 6.0, 16.0);
+            let number = format!("−{:.0}", -db);
+            g.text(&number, Font::Digits, label, Align::Right, t.dim());
+        }
+        let r = Rect::new(r.x + SIDE, r.y, r.w - SIDE, r.h);
+        let count = (r.w / 7.5).round().clamp(20.0, 64.0) as usize;
+        let wide = r.w / count as f32;
+        let w = (wide - 2.5).max(1.5);
+        for i in 0..count {
+            let [from, to] = [i, i + 1].map(|i| i * BANDS / count);
+            let v = self.live.sound[from..to].iter().copied().fold(0.0, f32::max);
+            let h = 2.0 + v * (r.h - 2.0);
+            let bar = Rect::new(r.x + i as f32 * wide + (wide - w) / 2.0, r.bottom() - h, w, h);
+            g.fill(bar, (w / 2.0).min(h / 2.0), t.accent(0.45 + 0.55 * v));
+        }
+
+        // As many frequencies as fit.
+        let name = |f: f32| match f {
+            f if f < 1000.0 => format!("{f:.0}"),
+            f => format!("{:.0}{}", f / 1000.0, self.s.thousand),
+        };
+        let choices: [&[f32]; 4] = [
+            &[50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0],
+            &[50.0, 200.0, 1000.0, 5000.0, 10_000.0],
+            &[100.0, 1000.0, 10_000.0],
+            &[1000.0],
+        ];
+        let labels = |all: &[f32]| -> Vec<(String, Rect)> {
+            let one = |f: &f32| {
+                let name = name(*f);
+                let w = g.text_width(&name, Font::Digits) + 2.0;
+                let x = r.x + sound::place(*f) * r.w - w / 2.0;
+                // Those at the ends stay below the chart.
+                let x = x.min(r.right() - w).max(r.x);
+                (name, Rect::new(x, r.bottom() + 4.0, w, 16.0))
+            };
+            all.iter().map(one).collect()
+        };
+        let apart =
+            |all: &Vec<(String, Rect)>| all.windows(2).all(|p| p[1].1.x > p[0].1.right() + 9.0);
+        let fitting = choices.into_iter().map(labels).find(apart).unwrap_or_default();
+        for (name, at) in fitting {
+            g.text(&name, Font::Digits, at, Align::Center, t.dim());
         }
     }
 
@@ -1684,12 +2014,12 @@ impl App {
         let about = |what: &str, format: &str, (w, h): (u32, u32), bytes: &str| {
             format!("{what}: {format}  ·  {w} × {h}  ·  {bytes}")
         };
-        let before = about(s.before, e.was, e.from, &shell::format_size(e.bytes));
+        let before = about(s.before, e.was, e.from, &s.size(e.bytes));
         let row = Rect { h: half, ..d.sizes };
         g.text(&before, Font::Caption, row, Align::Left, t.dim());
         let bytes = match &e.made {
             _ if e.failed => s.failed.to_owned(),
-            Some(m) => shell::format_size(m.bytes()),
+            Some(m) => s.size(m.bytes()),
             None => s.counting.to_owned(),
         };
         let after = about(s.after, e.format.name(), e.size, &bytes);
@@ -1741,7 +2071,8 @@ impl App {
         if let (Some(a), Some(b)) = (self.layout.rect(Id::Save), self.layout.rect(Id::SaveMenu)) {
             let both = Rect { w: b.right() - a.x, ..a };
             let ink = if t.dark { rgba(0.0, 0.0, 0.0, 0.9) } else { rgba(1.0, 1.0, 1.0, 1.0) };
-            g.fill(both, PLATE_RADIUS, t.accent(if e.failed { 0.4 } else { 1.0 }));
+            g.fill(both, PLATE_RADIUS, t.accent(if e.failed { 0.35 } else { 0.74 }));
+            g.stroke(both, PLATE_RADIUS, 1.0, t.ink(0.12));
             for (r, id) in [(a, Id::Save), (b, Id::SaveMenu)] {
                 let glow = self.glow_of(id);
                 g.clipped(r, 0.0, || {
@@ -1750,7 +2081,11 @@ impl App {
             }
             let line = Rect::new(a.right(), a.y + 8.0, 1.0, a.h - 16.0);
             g.fill(line, 0.0, Color { a: 0.35, ..ink });
-            g.text(s.save, Font::Strong, a, Align::Center, ink);
+            let wide = 18.0 + 8.0 + g.text_width(s.save, Font::Strong);
+            let at = Rect::new(a.center().0 - wide / 2.0, a.y, 18.0, a.h);
+            g.symbol(Symbol::Save, 18.0, at, ink);
+            let label = Rect::new(at.right() + 8.0, a.y, wide, a.h);
+            g.text(s.save, Font::Strong, label, Align::Left, ink);
             g.icon('\u{E70D}', Font::IconCaption, b, ink);
         }
     }
@@ -1762,9 +2097,17 @@ impl App {
         g.veil(Rect::new(0.0, 0.0, self.width(), self.height()), if t.dark { 0.40 } else { 0.18 });
         self.flyout(g, card, 12.0);
         let line = |y: f32, h: f32| Rect::new(card.x + 20.0, card.y + y, card.w - 40.0, h);
-        let title = format!("{} {}?", s.delete_all, s.count(q.files.len(), s.files));
+        let [no, yes] = q.answers(s);
+        let (title, note) = match &q.about {
+            About::Leaving => (s.unsaved_drawing.to_owned(), s.unsaved_note),
+            About::Discarding => (s.discard_drawing.to_owned(), s.discard_note),
+            About::Deleting(files) => {
+                let title = format!("{} {}?", s.delete_all, s.count(files.len(), s.files));
+                (title, s.delete_note)
+            }
+        };
         g.text(&title, Font::Title, line(15.0, 26.0), Align::Left, t.text());
-        g.text(s.delete_note, Font::Caption, line(44.0, 20.0), Align::Left, t.dim());
+        g.text(note, Font::Caption, line(44.0, 20.0), Align::Left, t.dim());
         if let Some(r) = self.layout.rect(Id::NotAgain) {
             g.fill(r, 6.0, t.ink(0.06 * self.glow_of(Id::NotAgain)));
             let mark = Rect::new(r.x + 8.0, r.center().1 - 9.0, 18.0, 18.0);
@@ -1778,14 +2121,14 @@ impl App {
         }
         if let Some(r) = self.layout.rect(Id::No) {
             self.plate(g, r, self.glow_of(Id::No));
-            g.text(s.cancel, Font::Body, r, Align::Center, t.text());
+            g.text(no, Font::Body, r, Align::Center, t.text());
         }
         if let Some(r) = self.layout.rect(Id::Yes) {
             let v = if t.dark { 0.0 } else { 1.0 };
             let ink = rgba(v, v, v, 0.92);
             g.fill(r, PLATE_RADIUS, t.accent(1.0));
             g.fill(r, PLATE_RADIUS, Color { a: 0.12 * self.glow_of(Id::Yes), ..ink });
-            g.text(s.delete_all, Font::Strong, r, Align::Center, ink);
+            g.text(yes, Font::Strong, r, Align::Center, ink);
         }
     }
 
@@ -1874,7 +2217,7 @@ impl App {
         let (l, c) = (&self.layout, self.layout.canvas);
         // Above everything that floats at the bottom, also while that is hidden.
         let below =
-            [l.tray, l.rect(Id::VideoBar), l.rect(Id::Slideshow).filter(|_| self.fullscreen)];
+            [l.tray, l.rect(Id::VideoBar), l.rect(Id::Fullscreen).filter(|_| self.fullscreen)];
         let bottom = below.iter().flatten().map(|bar| bar.y - 12.0);
         let bottom = bottom.fold(c.bottom() - 20.0, f32::min);
         let r = Rect::new(c.center().0 - w / 2.0, bottom - 38.0, w, 38.0);
@@ -1891,15 +2234,21 @@ impl App {
             let above = Rect { y: m.rect.y, h: 0.0, ..m.row(i) };
             Some((above, above.center().0, format!("{label} ({keys})")))
         });
-        let (at, middle, s) = if let Some(button) = button {
-            button
+        let name = self.named.filter(|_| self.browsing && self.menu.is_none()).and_then(|i| {
+            let file = self.gallery.files().get(i)?.path.file_name()?;
+            let r = self.gallery.cell(i).meet(self.layout.canvas).inset(-3.0);
+            Some((r, r.center().0, file.to_string_lossy().into_owned()))
+        });
+        let (at, middle, s) = if let Some(what) = button.or(name) {
+            what
         } else {
             let id = self.tip.filter(|id| self.hover == Some(*id) && self.menu.is_none());
             let Some(id) = id else { return };
             let (Some(at), Some(s)) = (self.layout.plate(id), self.tip_text(id)) else { return };
             (at, self.layout.rect(id).unwrap_or(at).center().0, s)
         };
-        let (w, h) = (g.text_width(&s, Font::Caption) + 20.0, 28.0);
+        let w = (g.text_width(&s, Font::Caption) + 20.0).min(self.width() - 12.0);
+        let h = 28.0;
         let x = (middle - w / 2.0).clamp(6.0, (self.width() - w - 6.0).max(6.0));
         let below = if self.menu.is_some() { at.y < 40.0 } else { at.y < self.height() / 2.0 };
         let y = if below { at.bottom() + 7.0 } else { at.y - h - 7.0 };
@@ -1907,6 +2256,30 @@ impl App {
         self.flyout(g, r, 5.0);
         g.text(&s, Font::Caption, r, Align::Center, self.theme.text());
     }
+}
+
+/// Light of the three colours mixed; the bits say which of them there are.
+const MIXED: [[f32; 3]; 8] = [
+    [0.0, 0.0, 0.0],
+    [0.92, 0.32, 0.35],
+    [0.28, 0.76, 0.44],
+    [0.88, 0.76, 0.34],
+    [0.29, 0.51, 0.95],
+    [0.78, 0.42, 0.86],
+    [0.30, 0.76, 0.84],
+    [0.78, 0.78, 0.78],
+];
+
+/// The same curve in fewer steps.
+fn spread(from: &[f32], steps: usize) -> Vec<f32> {
+    let wide = from.len() as f32 / steps as f32;
+    let one = |i: usize| {
+        let (a, b) = (i as f32 * wide, (i + 1) as f32 * wide);
+        let part = |k: usize| (b.min(k as f32 + 1.0) - a.max(k as f32)).max(0.0);
+        let last = (b.ceil() as usize).min(from.len());
+        (a as usize..last).map(|k| from[k] * part(k)).sum::<f32>() / wide
+    };
+    (0..steps).map(one).collect()
 }
 
 /// "1:02:03"
@@ -1923,15 +2296,4 @@ fn stand_in(thumb: &ID2D1Bitmap1, area: Rect) -> Rect {
     let k = (area.w / s.width).min(area.h / s.height);
     let ((cx, cy), w, h) = (area.center(), s.width * k, s.height * k);
     Rect::new(cx - w / 2.0, cy - h / 2.0, w, h)
-}
-
-/// Exact clockwise rotation; sines of floating-point angles would blur edges.
-fn quarter_turns(n: u8) -> Matrix3x2 {
-    let (m11, m12, m21, m22) = match n % 4 {
-        0 => (1.0, 0.0, 0.0, 1.0),
-        1 => (0.0, 1.0, -1.0, 0.0),
-        2 => (-1.0, 0.0, 0.0, -1.0),
-        _ => (0.0, -1.0, 1.0, 0.0),
-    };
-    Matrix3x2 { m11, m12, m21, m22, m31: 0.0, m32: 0.0 }
 }

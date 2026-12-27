@@ -21,6 +21,7 @@ use windows::core::{BSTR, HRESULT, HSTRING, Interface, PCSTR, PCWSTR, Result, im
 
 use crate::decode::Pixels;
 use crate::gfx::{Gfx, Texture};
+use crate::sound::{BANDS, Bands, Listener};
 
 /// Posted when something about the video has changed.
 pub const WM_VIDEO: u32 = WM_APP + 3;
@@ -32,6 +33,7 @@ struct Platform {
     attributes: CreateAttributes,
     manager: CreateManager,
     file: CreateFile,
+    kind: CreateKind,
 }
 
 type Address = unsafe extern "system" fn() -> isize;
@@ -39,6 +41,10 @@ type Startup = unsafe extern "system" fn(u32, u32) -> HRESULT;
 type CreateAttributes = unsafe extern "system" fn(*mut *mut c_void, u32) -> HRESULT;
 type CreateManager = unsafe extern "system" fn(*mut u32, *mut *mut c_void) -> HRESULT;
 type CreateFile = unsafe extern "system" fn(i32, i32, i32, PCWSTR, *mut *mut c_void) -> HRESULT;
+
+type CreateKind = unsafe extern "system" fn(*mut *mut c_void) -> HRESULT;
+type CreateReader =
+    unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT;
 
 fn platform() -> Result<Platform> {
     // SAFETY: the signatures are those of the Windows SDK. The library stays
@@ -57,6 +63,7 @@ fn platform() -> Result<Platform> {
                 "MFCreateDXGIDeviceManager"
             ))?),
             file: std::mem::transmute::<Address, CreateFile>(get(s!("MFCreateFile"))?),
+            kind: std::mem::transmute::<Address, CreateKind>(get(s!("MFCreateMediaType"))?),
         })
     }
 }
@@ -70,6 +77,31 @@ unsafe fn created<T: Interface>(make: impl FnOnce(*mut *mut c_void) -> HRESULT) 
     make(&mut out).ok()?;
     // SAFETY: promised by the caller.
     Ok(unsafe { T::from_raw(out) })
+}
+
+/// Opened as a stream: in a URL, some characters of file names would mean
+/// something else.
+fn stream(mf: &Platform, path: &Path) -> Result<IMFByteStream> {
+    let name = HSTRING::from(path.as_os_str());
+    let (read, exists) = (MF_ACCESSMODE_READ.0, MF_OPENMODE_FAIL_IF_NOT_EXIST.0);
+    // SAFETY: the function returns this interface, and the name outlives the call.
+    unsafe { created(|p| (mf.file)(read, exists, 0, PCWSTR(name.as_ptr()), p)) }
+}
+
+/// Decodes a file without playing it. Also returns an empty description of what
+/// is to come out.
+pub fn reader(path: &Path) -> Result<(IMFSourceReader, IMFMediaType)> {
+    let mf = platform()?;
+    let stream = stream(&mf, path)?;
+    // SAFETY: as in `platform`; the functions return these interfaces.
+    unsafe {
+        let dll = LoadLibraryW(w!("mfreadwrite.dll"))?;
+        let make = GetProcAddress(dll, s!("MFCreateSourceReaderFromByteStream"))
+            .ok_or_else(windows::core::Error::from_thread)?;
+        let make = std::mem::transmute::<Address, CreateReader>(make);
+        let reader = created(|p| make(stream.as_raw(), std::ptr::null_mut(), p))?;
+        Ok((reader, created(|p| (mf.kind)(p))?))
+    }
 }
 
 #[implement(IMFMediaEngineNotify)]
@@ -104,6 +136,10 @@ pub struct Player {
     /// Where to go once the engine has finished going somewhere else.
     wanted: Option<f64>,
     fresh: bool,
+    /// Counts the frames that were shown.
+    pub frames: u64,
+    listener: Option<Listener>,
+    looping: bool,
 }
 
 // SAFETY: the objects of Media Foundation and Direct3D may be used from any
@@ -142,18 +178,16 @@ impl Player {
                 size: (0, 0),
                 wanted: None,
                 fresh: !start,
+                frames: 0,
+                listener: None,
+                looping: false,
             };
-            // Opened as a stream: in a URL, some characters of file names
-            // would mean something else.
-            let name = HSTRING::from(path.as_os_str());
-            let read = MF_ACCESSMODE_READ.0;
-            let exists = MF_OPENMODE_FAIL_IF_NOT_EXIST.0;
-            let stream: IMFByteStream =
-                created(|p| (mf.file)(read, exists, 0, PCWSTR(name.as_ptr()), p))?;
+            let stream = stream(&mf, path)?;
             player.engine.SetAutoPlay(start)?;
             player.engine.SetPreload(MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC)?;
             let engine: IMFMediaEngineEx = player.engine.cast()?;
-            engine.SetSourceFromByteStream(&stream, &BSTR::from(name.to_string_lossy()))?;
+            engine
+                .SetSourceFromByteStream(&stream, &BSTR::from(path.to_string_lossy().as_ref()))?;
             Ok(player)
         }
     }
@@ -183,6 +217,7 @@ impl Player {
             if tick(Interface::as_raw(&self.engine), &mut time) != S_OK {
                 return Ok(None);
             }
+            self.frames += 1;
             let made = if self.size != (w, h) { Some(self.make_screen(g, w, h)?) } else { None };
             let all = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
             match &self.screen {
@@ -296,7 +331,7 @@ impl Player {
         !self.is_paused() && !self.is_ended()
     }
 
-    fn is_ended(&self) -> bool {
+    pub fn is_ended(&self) -> bool {
         // SAFETY: as above.
         unsafe { self.engine.IsEnded().as_bool() }
     }
@@ -315,6 +350,28 @@ impl Player {
     pub fn may_show(&self) -> bool {
         // SAFETY: as above.
         unsafe { self.engine.GetReadyState() < HAS_FRAME || self.engine.HasVideo().as_bool() }
+    }
+
+    /// It is known by now that there is only sound.
+    pub fn only_sound(&self) -> bool {
+        !self.may_show()
+    }
+
+    /// Whether `heard` is going to be asked for.
+    pub fn listen(&mut self, on: bool) {
+        if on != self.listener.is_some() {
+            self.listener = on.then(|| Listener::new(&self.path));
+        }
+    }
+
+    /// How loud which notes are at this moment.
+    pub fn heard(&self) -> Bands {
+        self.listener.as_ref().map_or([0.0; BANDS], |l| l.at(self.time()))
+    }
+
+    /// There is something to listen to, as far as is known.
+    pub fn has_sound(&self) -> bool {
+        self.listener.as_ref().is_some_and(|l| !l.is_deaf())
     }
 
     pub fn is_seeking(&self) -> bool {
@@ -345,9 +402,18 @@ impl Player {
         let _ = unsafe { if on { self.engine.Play() } else { self.engine.Pause() } };
     }
 
+    /// Whether it begins again at the end, without a gap.
+    pub fn repeat(&mut self, on: bool) {
+        if std::mem::replace(&mut self.looping, on) != on {
+            // SAFETY: as above.
+            let _ = unsafe { self.engine.SetLoop(on) };
+        }
+    }
+
     /// Goes back to the first frame and waits there, ready to be played again.
     pub fn rest(&mut self) {
         (self.screen, self.size, self.wanted) = (Screen::None, (0, 0), None);
+        self.listener = None;
         self.fresh = true;
         // SAFETY: as above.
         unsafe {

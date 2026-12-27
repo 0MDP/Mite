@@ -3,25 +3,44 @@
 use std::path::{Path, PathBuf};
 
 use super::{App, Effect};
+use crate::i18n::Strings;
 use crate::shell::Recycled;
 
 /// Deletions that can be undone, one after the other.
 const MOST: usize = 50;
 
-/// Whether these files are to be deleted.
+/// What a question is about.
+#[derive(Clone, Debug, PartialEq)]
+pub enum About {
+    /// Whether these files are to be deleted.
+    Deleting(Vec<PathBuf>),
+    /// Closing the window although something that was drawn has not been saved.
+    Leaving,
+    /// Forgetting what was drawn on the current picture.
+    Discarding,
+}
+
 pub struct Question {
-    pub files: Vec<PathBuf>,
+    pub about: About,
     pub not_again: bool,
+}
+
+impl Question {
+    /// No and yes, in words.
+    pub fn answers(&self, s: &'static Strings) -> [&'static str; 2] {
+        match self.about {
+            About::Deleting(_) => [s.cancel, s.delete_all],
+            About::Leaving => [s.cancel, s.close],
+            // "Cancel" could mean either of the two here.
+            About::Discarding => [s.go_back, s.discard],
+        }
+    }
 }
 
 impl App {
     pub(super) fn delete(&mut self, paths: Vec<PathBuf>) {
         if paths.len() > 1 && self.ask_delete {
-            self.menu = None;
-            self.stop_typing();
-            self.question = Some(Question { files: paths, not_again: false });
-            self.set_hover(None);
-            return self.relayout();
+            return self.ask(About::Deleting(paths));
         }
         // Lets go of the files.
         self.video = self.video.take().filter(|v| !paths.contains(&v.path));
@@ -30,20 +49,37 @@ impl App {
         self.effects.push(Effect::Recycle(paths));
     }
 
+    pub(super) fn ask(&mut self, about: About) {
+        self.menu = None;
+        self.stop_typing();
+        self.question = Some(Question { about, not_again: false });
+        self.set_hover(None);
+        self.relayout();
+    }
+
     pub(super) fn answer(&mut self, yes: bool) {
         let Some(q) = self.question.take() else { return };
         self.pressed = None;
         self.set_hover(None);
         self.relayout();
-        if yes {
-            if q.not_again {
-                self.ask_delete = false;
-                self.effects.push(Effect::SaveSettings);
+        match q.about {
+            _ if !yes => {}
+            About::Leaving => self.give_up_drawing(),
+            About::Discarding => {
+                self.discard_drawing();
+                // There may be others.
+                self.ask_to_discard();
             }
-            // Has been confirmed just now, whatever the settings say.
-            let ask = std::mem::replace(&mut self.ask_delete, false);
-            self.delete(q.files);
-            self.ask_delete = ask;
+            About::Deleting(files) => {
+                if q.not_again {
+                    self.ask_delete = false;
+                    self.effects.push(Effect::SaveSettings);
+                }
+                // Has been confirmed just now, whatever the settings say.
+                let ask = std::mem::replace(&mut self.ask_delete, false);
+                self.delete(files);
+                self.ask_delete = ask;
+            }
         }
     }
 

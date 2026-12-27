@@ -1,8 +1,9 @@
 //! Window layout and hit testing. Pure code: no Win32, no drawing.
 
+use crate::drawing::Tool;
 use crate::export::Format;
 use crate::gallery::PAD;
-use crate::settings::{Backdrop, Bars};
+use crate::settings::{Backdrop, Bars, Language, SCALES, TEXT_SCALES};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -59,6 +60,21 @@ pub enum Id {
     OpenWith,
     /// Leads to where problems are reported.
     Bug,
+    /// Saves a drawing with the picture, and what other ways there are.
+    Keep,
+    KeepMenu,
+    /// Tries to read what is left of a damaged picture.
+    Rescue,
+    /// Opens and closes the tools for drawing on the picture.
+    Draw,
+    /// The bar they are on, and what is beside it.
+    Board,
+    Beside,
+    Tool(Tool),
+    Extra(Extra),
+    Thickness,
+    Ink(u8),
+    Hue,
     Minimize,
     Maximize,
     Close,
@@ -97,6 +113,7 @@ pub enum Id {
     TrayToggle,
     VideoBar,
     Play,
+    Repeat,
     Seek,
     Mute,
     Volume,
@@ -110,6 +127,12 @@ pub enum Id {
     /// Makes the panel wider or narrower.
     PanelEdge,
     Backdrop(Backdrop),
+    /// A row with several small buttons to choose from, and these.
+    Choice(Choice),
+    Language(Language),
+    /// In percent: of everything, and of the texts alone.
+    UiScale(u8),
+    TextScale(u8),
     /// What the mouse wheel does.
     Wheel,
     /// Shadows and light behind the pictures.
@@ -158,6 +181,33 @@ pub enum Id {
     NotAgain,
 }
 
+/// Settings with more than two values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Choice {
+    Language,
+    UiScale,
+    TextScale,
+}
+
+impl Choice {
+    const ALL: [Self; 3] = [Self::Language, Self::UiScale, Self::TextScale];
+
+    fn values(self) -> Vec<Id> {
+        match self {
+            Self::Language => Language::ALL.map(Id::Language).to_vec(),
+            Self::UiScale => SCALES.map(Id::UiScale).to_vec(),
+            Self::TextScale => TEXT_SCALES.map(Id::TextScale).to_vec(),
+        }
+    }
+}
+
+/// What can be chosen for a tool, beside the bar with the tools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Extra {
+    Thickness,
+    Colors,
+}
+
 pub const TITLE_H: f32 = 48.0;
 /// Includes the line on top of it.
 pub const STATUS_H: f32 = 49.0;
@@ -180,7 +230,7 @@ pub const MIN_H: f32 = 420.0;
 const BTN_W: f32 = 36.0;
 const BTN_H: f32 = 32.0;
 /// Buttons that belong together lie on a common plate, this far from its edge.
-const PLATE: f32 = 2.0;
+pub const PLATE: f32 = 2.0;
 const PLATE_H: f32 = BTN_H + 2.0 * PLATE;
 /// Between two plates.
 const APART: f32 = 8.0;
@@ -204,8 +254,12 @@ pub struct Input {
     pub w: f32,
     pub h: f32,
     pub has_image: bool,
-    /// Pictures in the folder.
+    /// Pictures in the folder; none as long as that is not known.
     pub count: usize,
+    /// There is something a slideshow could show.
+    pub slides: bool,
+    /// How large texts are, 1 being usual.
+    pub text: f32,
     pub filmstrip: bool,
     /// Its height, and the width of everything in it.
     pub film_h: f32,
@@ -236,12 +290,22 @@ pub struct Input {
     /// What is shown is a video, and whether it can be controlled already.
     pub video: bool,
     pub player: bool,
+    /// There is nothing to be seen that could be zoomed or read.
+    pub only_sound: bool,
     /// Of the video, in seconds.
     pub length: f32,
+    /// The tools for drawing are open, with what is beside them.
+    pub board: Option<Option<Extra>>,
+    /// Something was drawn that can be saved.
+    pub unsaved: bool,
+    /// Width of the button that offers to repair the picture.
+    pub rescue_w: Option<f32>,
     /// Offers to open a file, because there is nothing else to click on.
     pub empty: bool,
     /// Width of the "Edit" button with its label.
     pub edit_w: f32,
+    /// The same for the one that saves a drawing.
+    pub keep_w: f32,
     pub open_file_w: f32,
 }
 
@@ -269,6 +333,17 @@ pub struct Layout {
     /// The bar that floats on the picture; it has lines of its own.
     pub tray: Option<Rect>,
     pub tray_lines: Vec<Rect>,
+    /// The bar with the tools for drawing, and the choices beside it.
+    pub board: Option<Rect>,
+    pub board_lines: Vec<Rect>,
+    pub beside: Option<Rect>,
+    /// A plate that stands out, and whether there is a label on it.
+    pub bright: Option<Rect>,
+    pub keep_label: bool,
+    /// Below the controls of a video, unless these are on the floating bar, and
+    /// the lines between them.
+    pub video_plate: Option<Rect>,
+    pub video_lines: Vec<Rect>,
     /// The part of the panel the settings scroll in, and how far they can.
     pub settings: Option<Rect>,
     pub sections: Vec<(Section, Rect)>,
@@ -305,7 +380,12 @@ impl Layout {
         let r = self.rect(id)?;
         let (x, y) = r.center();
         let holds = |p: &&Rect| p.contains(x, y);
-        Some(self.islands.iter().chain(&self.tray).find(holds).copied().unwrap_or(r))
+        Some(self.plates().find(holds).copied().unwrap_or(r))
+    }
+
+    fn plates(&self) -> impl Iterator<Item = &Rect> {
+        let ours = self.islands.iter().chain(&self.video_plate);
+        ours.chain(&self.tray).chain(&self.board).chain(&self.bright)
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Id> {
@@ -364,14 +444,17 @@ fn in_dialog(id: Id) -> bool {
 }
 
 /// Puts a question in the middle of everything else, with a choice below it.
-/// The buttons are as wide as their labels need.
-pub fn question(l: &mut Layout, w: f32, h: f32, buttons: [f32; 2]) {
+/// The buttons are as wide as their labels need; `text` is as in [`Input`].
+pub fn question(l: &mut Layout, i: (f32, f32, f32), buttons: [f32; 2], choice: bool) {
     const PAD: f32 = 20.0;
-    let size = (404.0f32.min(w - 32.0), 172.0);
+    let (w, h, text) = i;
+    let size = ((404.0 * text.max(1.0)).min(w - 32.0), if choice { 172.0 } else { 134.0 });
     let card = Rect::new((w - size.0) / 2.0, (h - size.1) / 2.0, size.0, size.1);
     l.items.push((Id::Dialog, card));
     let row = Rect::new(card.x + PAD - 8.0, card.y + 78.0, card.w - 2.0 * PAD + 16.0, 32.0);
-    l.items.push((Id::NotAgain, row));
+    if choice {
+        l.items.push((Id::NotAgain, row));
+    }
     let (y, [no, yes]) = (card.bottom() - 16.0 - 34.0, buttons);
     let right = card.right() - PAD;
     l.items.push((Id::Yes, Rect::new(right - yes, y, yes, 34.0)));
@@ -457,7 +540,8 @@ fn width_of(parts: &[Part]) -> f32 {
 fn is_setting(id: Id) -> bool {
     matches!(id, Id::Backdrop(_) | Id::Bars(_) | Id::Wheel | Id::Shades | Id::Rounded)
         || matches!(id, Id::Autoplay | Id::DefaultVolume | Id::Include(_) | Id::Exclude)
-        || matches!(id, Id::AskDelete | Id::Credit)
+        || matches!(id, Id::AskDelete | Id::Credit | Id::Choice(_) | Id::Language(_))
+        || matches!(id, Id::UiScale(_) | Id::TextScale(_))
 }
 
 pub fn layout(i: &Input) -> Layout {
@@ -467,13 +551,23 @@ pub fn layout(i: &Input) -> Layout {
         l.canvas = Rect::new(0.0, 0.0, i.w, i.h);
         l.items.push((Id::Canvas, l.canvas));
         if i.has_image {
-            side_buttons(&mut l, several);
+            if i.board.is_none() {
+                side_buttons(&mut l, several);
+            }
+            rescue_button(&mut l, i);
             let y = i.h - 64.0;
-            l.items.push((Id::Slideshow, Rect::new(i.w / 2.0 - 42.0, y, 40.0, 40.0)));
-            l.items.push((Id::Fullscreen, Rect::new(i.w / 2.0 + 2.0, y, 40.0, 40.0)));
+            let mut x = i.w / 2.0 - 20.0;
+            if i.slides {
+                l.items.push((Id::Slideshow, Rect::new(x - 22.0, y, 40.0, 40.0)));
+                x += 22.0;
+            }
+            l.items.push((Id::Fullscreen, Rect::new(x, y, 40.0, 40.0)));
             if i.player {
                 let bar = video_place(l.canvas, y - 13.0, i.length);
-                video_bar(&mut l, bar);
+                video_bar(&mut l, bar, true);
+            }
+            if !i.video {
+                board(&mut l, i, (20.0, i.h - 20.0));
             }
         }
         return l;
@@ -511,8 +605,20 @@ pub fn layout(i: &Input) -> Layout {
         _ => None,
     };
     if let Some(id) = beside {
-        let parts = [button(Id::Bug), Line, button(id)];
+        let mut parts = vec![button(Id::Bug), Line, button(id)];
+        if i.unsaved && i.w < 680.0 {
+            // Nobody wants to report anything right now.
+            parts.drain(..2);
+        }
         right = l.island(right - APART - width_of(&parts), top, &parts).x;
+    }
+    if i.unsaved && !i.gallery {
+        l.keep_label = !l.compact;
+        let w = if l.keep_label { i.keep_w } else { BTN_W };
+        let parts = [Button(Id::Keep, w), Button(Id::KeepMenu, 24.0)];
+        let (plate, _) = l.place(right - APART - width_of(&parts), top, &parts);
+        l.bright = Some(plate);
+        right = plate.x;
     }
     // Centred in the window while there is room, otherwise in the gap that is left.
     let (gap_l, gap_r) = (x, right - APART);
@@ -541,21 +647,38 @@ pub fn layout(i: &Input) -> Layout {
     // Status bar.
     if i.has_image && !floating {
         let y = i.h - STATUS_H + 1.0 + (STATUS_H - 1.0 - PLATE_H) / 2.0;
-        let left = l.island(EDGE, y, &[button(Id::Filmstrip), button(Id::Slideshow)]);
-
-        let mut zoom = vec![button(Id::Fit), Button(Id::ZoomLabel, ZOOM_W), Line];
-        zoom.push(button(Id::ZoomOut));
-        if i.w >= 860.0 {
-            zoom.push(Button(Id::Slider, 130.0));
+        // One file alone has nothing to leaf through.
+        let mut left = Vec::new();
+        if i.count != 1 {
+            left.push(button(Id::Filmstrip));
         }
-        zoom.extend([button(Id::ZoomIn), Line, button(Id::Fullscreen)]);
+        if i.slides {
+            left.push(button(Id::Slideshow));
+        }
+        let x = match left.is_empty() {
+            true => EDGE + 6.0,
+            false => l.island(EDGE, y, &left).right() + 10.0,
+        };
+
+        let mut zoom = Vec::new();
+        if !i.only_sound {
+            zoom.extend([button(Id::Fit), Button(Id::ZoomLabel, ZOOM_W), Line]);
+            zoom.push(button(Id::ZoomOut));
+            if i.w >= 860.0 {
+                zoom.push(Button(Id::Slider, 130.0));
+            }
+            zoom.extend([button(Id::ZoomIn), Line]);
+        }
+        zoom.push(button(Id::Fullscreen));
         let zoom = l.island(i.w - EDGE - width_of(&zoom), y, &zoom);
 
-        let about = [button(Id::Cast), button(Id::Info), button(Id::Ocr)];
+        let mut about = vec![button(Id::Cast), button(Id::Info)];
+        if !i.only_sound {
+            about.push(button(Id::Ocr));
+        }
         let w = width_of(&about);
         // In the middle, unless the window is too narrow for that.
         let about = l.island((i.w / 2.0 - w / 2.0).min(zoom.x - APART - w), y, &about);
-        let x = left.right() + 10.0;
         l.status = Rect::new(x, y, (about.x - 10.0 - x).max(0.0), PLATE_H);
     }
 
@@ -565,7 +688,8 @@ pub fn layout(i: &Input) -> Layout {
     let start = if i.gallery { TITLE_H } else { (TITLE_H + PLATE_H) / 2.0 + GAP };
     let mut content = Rect::new(EDGE, start, i.w - 2.0 * EDGE, bottom - start);
     if i.panel {
-        let w = if i.settings { PANEL_W } else { i.panel_w }.min(panel_most(i.w));
+        let w = if i.settings { PANEL_W * i.text.max(1.0) } else { i.panel_w };
+        let w = w.min(panel_most(i.w));
         let p = Rect::new(content.right() - w, content.y, w, content.h);
         content.w -= w + GAP;
         l.panel = Some(p);
@@ -618,13 +742,22 @@ pub fn layout(i: &Input) -> Layout {
         l.items.push((Id::FilmGrip, grip));
     }
     if i.has_image {
-        side_buttons(&mut l, several);
+        if i.board.is_none() {
+            side_buttons(&mut l, several);
+        }
+        rescue_button(&mut l, i);
         let bottom = l.canvas.bottom() - 12.0;
         if floating {
             tray(&mut l, i, bottom);
         } else if i.player {
             let bar = video_place(l.canvas, bottom, i.length);
-            video_bar(&mut l, bar);
+            video_bar(&mut l, bar, true);
+        }
+        if !i.video {
+            // As far from what is below as the plates in the status bar are.
+            let below = if l.film.is_some() || !floating { GAP - EDGE } else { 0.0 };
+            let corner = (l.canvas.x, l.canvas.bottom() + below);
+            board(&mut l, i, corner);
         }
     } else if i.empty {
         let (cx, cy) = content.center();
@@ -632,6 +765,125 @@ pub fn layout(i: &Input) -> Layout {
         l.items.push((Id::OpenFile, Rect::new(cx - w / 2.0, cy + 34.0, w, 36.0)));
     }
     l
+}
+
+/// Below what is said about a damaged picture.
+fn rescue_button(l: &mut Layout, i: &Input) {
+    if let Some(w) = i.rescue_w {
+        let (x, y) = l.canvas.center();
+        l.items.push((Id::Rescue, Rect::new(x - w / 2.0, y + failure_drop(l.canvas), w, 34.0)));
+    }
+}
+
+/// Side of the large icon in place of a picture that cannot be shown.
+pub fn failure_icon(canvas: Rect) -> f32 {
+    (canvas.h * 0.42).min(canvas.w * 0.4).clamp(56.0, 230.0)
+}
+
+/// From the middle of the canvas to what is below the texts there.
+fn failure_drop(canvas: Rect) -> f32 {
+    failure_icon(canvas) / 2.0 + 44.0
+}
+
+/// Drawing begins at a button in the lower left corner of the picture, which has
+/// the shape of those in the status bar and is right above the first of them. The
+/// tools unfold from it: to the right in a wide window, upwards in a high one.
+fn board(l: &mut Layout, i: &Input, (left, bottom): (f32, f32)) {
+    use Part::{Button, Line};
+    let c = l.canvas;
+    let mut parts = vec![Button(Id::Draw, BTN_W), Line];
+    parts.extend(Tool::ALL.map(|t| Button(Id::Tool(t), BTN_W)));
+    parts.extend([Line, Button(Id::Extra(Extra::Thickness), BTN_W)]);
+    parts.push(Button(Id::Extra(Extra::Colors), BTN_W));
+    let long = width_of(&parts);
+    let high: f32 = parts.iter().map(|p| if *p == Line { LINE_W } else { BTN_H + PLATE }).sum();
+    let fits_up = c.h >= high + 80.0;
+    let wide = (c.w >= c.h || !fits_up) && c.w >= long + 24.0;
+    // Above whatever floats there already.
+    let mut bottom = bottom;
+    let need = if i.board.is_some() && wide { long } else { BTN_W + 2.0 * PLATE };
+    let low = l.rect(Id::Slideshow).or(l.rect(Id::Fullscreen)).filter(|_| i.fullscreen);
+    for bar in [l.tray, low].into_iter().flatten() {
+        if left + need + APART > bar.x {
+            bottom = bottom.min(bar.y - APART);
+        }
+    }
+    let Some(beside) = i.board else {
+        let r = Rect::new(left + PLATE, bottom - PLATE - BTN_H, BTN_W, BTN_H);
+        return l.items.push((Id::Draw, r));
+    };
+    let bar = if wide {
+        let bar = Rect::new(left, bottom - PLATE_H, long, PLATE_H);
+        l.items.push((Id::Board, bar));
+        l.board_lines = l.place(bar.x, bar.y, &parts).1;
+        bar
+    } else {
+        // The button stays where it was, at the lower end.
+        let h = high + PLATE;
+        let bar = Rect::new(left, bottom - h, BTN_W + 2.0 * PLATE, h);
+        l.items.push((Id::Board, bar));
+        let x = bar.center().0 - BTN_W / 2.0;
+        let mut y = bar.bottom() - PLATE;
+        for part in &parts {
+            match *part {
+                Part::Button(id, w) => {
+                    y -= BTN_H;
+                    l.items.push((id, Rect::new(x, y, w, BTN_H)));
+                    y -= PLATE;
+                }
+                Part::Line => {
+                    y -= LINE_W;
+                    let at = y + (LINE_W + PLATE) / 2.0;
+                    l.board_lines.push(Rect::new(bar.x + 10.0, at, bar.w - 20.0, 1.0));
+                }
+            }
+        }
+        bar
+    };
+    l.board = Some(bar);
+    if let Some(extra) = beside {
+        board_extra(l, extra, bar, wide);
+    }
+}
+
+/// The colours, or the thickness, next to the button they belong to.
+fn board_extra(l: &mut Layout, extra: Extra, bar: Rect, wide: bool) {
+    const INK: f32 = 30.0;
+    const PAD: f32 = 9.0;
+    let c = l.canvas;
+    let Some(from) = l.rect(Id::Extra(extra)) else { return };
+    let (w, h) = match extra {
+        Extra::Thickness => (264.0, 46.0),
+        Extra::Colors => (6.0 * INK + 2.0 * PAD, 2.0 * INK + 26.0 + 2.0 * PAD),
+    };
+    let (x, y) = if wide {
+        (from.center().0 - w / 2.0, bar.y - APART - h)
+    } else {
+        (bar.right() + APART, from.center().1 - h / 2.0)
+    };
+    let x = x.min(c.right() - 8.0 - w).max(c.x + 8.0);
+    let y = y.min(c.bottom() - 8.0 - h).max(c.y + 8.0);
+    let card = Rect::new(x, y, w, h);
+    l.items.push((Id::Beside, card));
+    l.beside = Some(card);
+    match extra {
+        Extra::Thickness => l.items.push((Id::Thickness, card.inset(2.0))),
+        Extra::Colors => {
+            for n in 0..12u8 {
+                let (column, row) = (f32::from(n % 6), f32::from(n / 6));
+                let at = (card.x + PAD + column * INK, card.y + PAD + row * INK);
+                l.items.push((Id::Ink(n), Rect::new(at.0, at.1, INK, INK)));
+            }
+            let y = card.y + PAD + 2.0 * INK + 4.0;
+            l.items.push((Id::Hue, Rect::new(card.x + PAD + 4.0, y, 6.0 * INK - 8.0, 24.0)));
+        }
+    }
+}
+
+/// The line on which the thickness is set. To its right is what it looks like,
+/// and the number.
+pub fn thickness_track(row: Rect) -> Rect {
+    Rect::new(row.x + 16.0, row.y, row.w - 16.0 - 102.0, row.h)
 }
 
 /// How wide the panel can be, so that the picture and the bar on it keep enough.
@@ -659,6 +911,7 @@ fn panel_buttons(l: &mut Layout, panel: Rect, copy: bool) {
 /// The settings by what they are about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
+    Interface,
     Backdrop,
     Bars,
     Viewing,
@@ -676,6 +929,7 @@ fn settings(l: &mut Layout, panel: Rect, i: &Input) {
         (0..i.excluded.min(255)).map(|n| (Id::Include(n as u8), LOW)).collect();
     hidden.push((Id::Exclude, 38.0));
     let sections = [
+        (Section::Interface, Choice::ALL.map(|c| (Id::Choice(c), 68.0)).to_vec()),
         (Section::Backdrop, Backdrop::ALL.map(|b| (Id::Backdrop(b), TALL)).to_vec()),
         (Section::Bars, Bars::ALL.map(|b| (Id::Bars(b), TALL)).to_vec()),
         (Section::Viewing, [Id::Wheel, Id::Shades, Id::Rounded].map(|id| (id, LOW)).to_vec()),
@@ -704,6 +958,14 @@ fn settings(l: &mut Layout, panel: Rect, i: &Input) {
                 }
                 _ => (id, row),
             });
+            if let Id::Choice(choice) = id {
+                let values = choice.values();
+                let one = (row.w - 2.0 * 10.0 + 4.0) / values.len() as f32;
+                for (n, value) in values.into_iter().enumerate() {
+                    let x = row.x + 10.0 + n as f32 * one;
+                    l.items.push((value, Rect::new(x, y + 33.0, one - 4.0, 26.0)));
+                }
+            }
             y += h + SPACE;
         }
     }
@@ -734,11 +996,14 @@ fn tray(l: &mut Layout, i: &Input, bottom: f32) {
         l.tray = Some(bar);
         return;
     }
-    let mut groups = [
+    let mut groups = vec![
         vec![button(Id::Edit), button(Id::Rotate), button(Id::Delete), button(Id::Share)],
         vec![button(Id::ZoomOut), Button(Id::ZoomLabel, ZOOM_W), button(Id::ZoomIn)],
         vec![button(Id::Fullscreen), button(Id::More), Button(Id::TrayToggle, 26.0)],
     ];
+    if i.only_sound {
+        groups.remove(1);
+    }
     l.compact = true;
     let room = c.w - 16.0;
     let parts = |groups: &[Vec<Part>]| groups.join(&Line);
@@ -760,7 +1025,7 @@ fn tray(l: &mut Layout, i: &Input, bottom: f32) {
     l.items.push((Id::Tray, bar.inset(-TRAY_EDGE)));
     l.tray_lines = l.place(x, y, &parts).1;
     if i.player {
-        video_bar(l, Rect { h: TRAY_VIDEO_H, ..bar });
+        video_bar(l, Rect { h: TRAY_VIDEO_H, ..bar }, false);
     }
     l.tray = Some(bar.inset(-TRAY_EDGE));
 }
@@ -827,7 +1092,7 @@ fn side_buttons(l: &mut Layout, several: bool) {
 /// a video is twice as long, the line to seek on grows by the same piece.
 fn video_width(length: f32) -> f32 {
     // Buttons, times and volume.
-    const REST: f32 = 292.0;
+    const REST: f32 = 342.0;
     let doubled = (length / 5.0).max(1.0).log2();
     REST + (160.0 + 70.0 * doubled).min(800.0)
 }
@@ -835,26 +1100,38 @@ fn video_width(length: f32) -> f32 {
 /// Where the controls of a video are if they have a bar of their own, which
 /// ends at `bottom`.
 fn video_place(canvas: Rect, bottom: f32, length: f32) -> Rect {
-    const H: f32 = 48.0;
     let w = (canvas.w - 32.0).min(video_width(length));
-    Rect::new(canvas.center().0 - w / 2.0, bottom - H, w, H)
+    Rect::new(canvas.center().0 - w / 2.0, bottom - PLATE_H, w, PLATE_H)
 }
 
-fn video_bar(l: &mut Layout, bar: Rect) {
-    const BTN: f32 = 36.0;
-    let w = bar.w;
+/// Three groups: playing, going to a certain moment, and the sound, with lines
+/// between them on a plate, unless they are on the floating bar.
+fn video_bar(l: &mut Layout, bar: Rect, plate: bool) {
+    const VOLUME: f32 = 92.0;
+    let (edge, gap) = if plate { (PLATE, LINE_W) } else { (6.0, 0.0) };
     l.items.push((Id::VideoBar, bar));
-    let part = |x: f32, w: f32| Rect::new(x, bar.y + (bar.h - BTN) / 2.0, w, BTN);
-    l.items.push((Id::Play, part(bar.x + 6.0, BTN)));
-    let mut right = bar.right() - 6.0;
-    if w >= 440.0 {
-        right -= 92.0;
-        l.items.push((Id::Volume, part(right, 92.0)));
+    let mut put = |id, x: f32, w: f32| {
+        l.items.push((id, Rect::new(x, bar.y + (bar.h - BTN_H) / 2.0, w, BTN_H)));
+        x + w
+    };
+    let mut left = put(Id::Play, bar.x + edge, BTN_W);
+    if bar.w >= 360.0 {
+        left = put(Id::Repeat, left + PLATE, BTN_W);
     }
-    right -= BTN;
-    l.items.push((Id::Mute, part(right, BTN)));
-    let left = bar.x + 6.0 + BTN + TIME_W;
-    l.items.push((Id::Seek, part(left, (right - TIME_W - left).max(20.0))));
+    let mut right = bar.right() - edge;
+    if bar.w >= 490.0 {
+        right -= VOLUME;
+        put(Id::Volume, right, VOLUME);
+    }
+    right -= BTN_W;
+    put(Id::Mute, right, BTN_W);
+    let middle = Rect { x: left + gap, w: right - left - 2.0 * gap, ..bar };
+    put(Id::Seek, middle.x + TIME_W, (middle.w - 2.0 * TIME_W).max(20.0));
+    if plate {
+        l.video_plate = Some(bar);
+        let line = |x: f32| Rect::new(x - 0.5, bar.y + 10.0, 1.0, bar.h - 20.0);
+        l.video_lines = vec![line(left + gap / 2.0), line(right - gap / 2.0)];
+    }
 }
 
 /// Space for the separator between two parts of the path.
@@ -905,6 +1182,8 @@ mod tests {
             h,
             has_image: true,
             count: 40,
+            slides: true,
+            text: 1.0,
             filmstrip: true,
             film_h: FILM_H,
             film_length: Strip::even(40, FILM_H).length(),
@@ -924,9 +1203,14 @@ mod tests {
             search_text: false,
             video: false,
             player: false,
+            only_sound: false,
             length: 0.0,
+            board: None,
+            unsaved: false,
+            rescue_w: None,
             empty: false,
             edit_w: 110.0,
+            keep_w: 124.0,
             open_file_w: 160.0,
         }
     }
@@ -1012,13 +1296,14 @@ mod tests {
 
     #[test]
     fn settings_can_all_be_reached() {
-        for h in [MIN_H, 600.0, 1300.0] {
+        for h in [MIN_H, 600.0, 1700.0] {
             let i = Input { settings: true, ..input(1000.0, h) };
             let l = layout(&i);
             let area = l.settings.unwrap();
-            assert_eq!(l.settings_room == 0.0, h == 1300.0);
+            assert_eq!(l.settings_room == 0.0, h == 1700.0);
             // What is scrolled away does not take clicks.
-            for (id, r) in l.items.iter().filter(|(id, _)| is_setting(*id)) {
+            let single = |id| is_setting(id) && !matches!(id, Id::Choice(_));
+            for (id, r) in l.items.iter().filter(|(id, _)| single(*id)) {
                 let (x, y) = r.center();
                 assert_eq!(l.hit(x, y) == Some(*id), area.contains(x, y), "{id:?} in {h}");
             }
@@ -1125,6 +1410,73 @@ mod tests {
     }
 
     #[test]
+    fn drawing_tools_fit() {
+        let sizes = [(MIN_W, MIN_H), (MIN_W, 900.0), (900.0, 1100.0), (1500.0, 800.0)];
+        for ((w, h), n) in sizes.into_iter().flat_map(|s| (0..4).map(move |n| (s, n))) {
+            let (floating, fullscreen) = (n % 2 == 1, n >= 2);
+            let i = Input { floating, fullscreen, panel: false, ..input(w, h) };
+            for board in [None, Some(None), Some(Some(Extra::Colors)), Some(Some(Extra::Thickness))]
+            {
+                let l = layout(&Input { board, ..i });
+                let draw = l.rect(Id::Draw).unwrap();
+                assert_eq!(l.hit(draw.center().0, draw.center().1), Some(Id::Draw));
+                assert_eq!(l.board.is_some(), board.is_some());
+                let ours = l.board.iter().chain(&l.beside).chain([&draw]);
+                // Reaches a little closer to what is below than the picture.
+                let area = Rect { h: l.canvas.h + GAP - EDGE, ..l.canvas };
+                for r in ours {
+                    assert_eq!(r.meet(area), *r, "{r:?} in {w} x {h}, {n}");
+                    assert!(l.tray.is_none_or(|t| !overlaps(t, *r)), "{r:?} in {w} x {h}, {n}");
+                }
+                if let (Some(a), Some(b)) = (l.board, l.beside) {
+                    assert!(!overlaps(a, b), "{w} x {h}, {n}");
+                }
+                for (id, r) in &l.items {
+                    if matches!(id, Id::Tool(_) | Id::Extra(_)) {
+                        assert_eq!(r.meet(l.board.unwrap()), *r);
+                        assert_eq!(l.hit(r.center().0, r.center().1), Some(*id));
+                    }
+                    if matches!(id, Id::Ink(_) | Id::Hue | Id::Thickness) {
+                        assert_eq!(r.meet(l.beside.unwrap()), *r);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn drawing_begins_right_above_the_filmstrip_button() {
+        for (w, h) in [(1500.0, 800.0), (700.0, 1200.0)] {
+            for board in [None, Some(None)] {
+                let i = Input { filmstrip: false, panel: false, board, ..input(w, h) };
+                let l = layout(&i);
+                let (a, b) = (l.rect(Id::Draw).unwrap(), l.rect(Id::Filmstrip).unwrap());
+                assert_eq!((a.x, a.w, a.h), (b.x, b.w, b.h));
+                // The line above the status bar is in the middle between them.
+                let line = h - STATUS_H + 0.5;
+                assert!((line - a.bottom() - (b.y - line)).abs() < 1.1, "{a:?} {b:?}");
+                let film = layout(&Input { filmstrip: true, ..i });
+                let gap = film.film.unwrap().y - film.rect(Id::Draw).unwrap().bottom();
+                assert_eq!(gap, EDGE + PLATE);
+            }
+        }
+    }
+
+    #[test]
+    fn a_drawing_can_be_saved_at_any_width() {
+        for w in [MIN_W, 679.0, 680.0, 900.0, 1600.0] {
+            for floating in [false, true] {
+                let l = layout(&Input { unsaved: true, floating, ..input(w, 700.0) });
+                let plate = l.bright.unwrap();
+                assert!(!overlaps(plate, l.title), "{:?} {plate:?} at {w}", l.title);
+                assert!(l.islands.iter().all(|i| !overlaps(*i, plate)), "{w}");
+                let (x, y) = l.rect(Id::KeepMenu).unwrap().center();
+                assert_eq!(l.hit(x, y), Some(Id::KeepMenu));
+            }
+        }
+    }
+
+    #[test]
     fn video_controls_fit() {
         for (w, fullscreen) in [(MIN_W, false), (1400.0, false), (1400.0, true)] {
             let l = layout(&Input { video: true, player: true, fullscreen, ..input(w, 700.0) });
@@ -1135,6 +1487,50 @@ mod tests {
             let (x, y) = parts[1].center();
             assert_eq!(l.hit(x, y), Some(Id::Seek));
             assert!(l.rect(Id::Print).is_none());
+            assert_eq!(l.video_plate, Some(bar));
+            for (id, r) in &l.items {
+                if matches!(id, Id::Play | Id::Repeat | Id::Seek | Id::Mute | Id::Volume) {
+                    assert_eq!(r.meet(bar), *r, "{id:?} at {w}");
+                    assert!(l.video_lines.iter().all(|line| !overlaps(*line, *r)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn useless_buttons_are_left_out() {
+        for w in [MIN_W, 1500.0] {
+            let i = Input { count: 1, slides: false, filmstrip: false, ..input(w, 700.0) };
+            let l = layout(&i);
+            assert!(l.rect(Id::Filmstrip).is_none() && l.rect(Id::Slideshow).is_none());
+            assert!(l.rect(Id::Fit).is_some() && l.status.x < 20.0);
+            let l = layout(&Input { fullscreen: true, ..i });
+            assert_eq!(l.rect(Id::Fullscreen).unwrap().center().0, w / 2.0);
+
+            let sound = Input { count: 9, video: true, player: true, only_sound: true, ..i };
+            let l = layout(&sound);
+            assert!(l.rect(Id::Filmstrip).is_some() && l.rect(Id::Slideshow).is_none());
+            for id in [Id::Fit, Id::ZoomLabel, Id::ZoomIn, Id::Slider, Id::Ocr] {
+                assert!(l.rect(id).is_none(), "{id:?}");
+            }
+            assert!(l.rect(Id::Info).is_some() && l.rect(Id::Fullscreen).is_some());
+            let l = layout(&Input { floating: true, ..sound });
+            assert!(l.rect(Id::ZoomLabel).is_none() && l.tray_lines.len() == 1);
+        }
+    }
+
+    #[test]
+    fn choices_fit_into_their_row() {
+        for text in [0.9, 1.0, 1.3] {
+            let l = layout(&Input { settings: true, text, ..input(MIN_W, 1500.0) });
+            for choice in Choice::ALL {
+                let row = l.rect(Id::Choice(choice)).unwrap();
+                for id in choice.values() {
+                    let r = l.rect(id).unwrap();
+                    assert!(r.x > row.x && r.right() < row.right() && r.bottom() < row.bottom());
+                    assert_eq!(l.hit(r.center().0, r.center().1), Some(id));
+                }
+            }
         }
     }
 

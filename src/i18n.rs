@@ -2,6 +2,8 @@
 
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 
+use crate::settings::Language;
+
 /// Declares the struct and one constant per language from a single table, so a
 /// text and its translations sit next to each other.
 macro_rules! strings {
@@ -112,6 +114,37 @@ strings! {
     nothing_deleted: "Nothing to restore", "Возвращать нечего";
     recycled: "Moved to the Recycle Bin", "Перемещено в корзину";
     wallpaper_set: "Desktop background changed", "Фон рабочего стола изменён";
+    draw: "Draw", "Рисовать";
+    stop_drawing: "Put the tools away", "Убрать инструменты";
+    brush: "Brush", "Кисть";
+    marker: "Marker", "Маркер";
+    laser: "Laser pointer: fades and is not saved", "Лазер: след исчезает и не сохраняется";
+    eraser: "Eraser: only for what you have drawn", "Ластик: стирает только нарисованное";
+    thickness: "Thickness", "Толщина";
+    color: "Colour", "Цвет";
+    saving: "Saving…", "Сохраняю…";
+    unsaved_drawing: "Close without saving?", "Закрыть без сохранения?";
+    unsaved_note: "What you have drawn will be lost", "То, что вы нарисовали, пропадёт";
+    discard_drawing: "Discard the changes?", "Отменить изменения?";
+    discard_note: "What you have drawn will be lost. Esc once more to confirm", "Нарисованное пропадёт. Ещё раз Esc — подтвердить";
+    discard: "Discard", "Отменить";
+    go_back: "Go back", "Вернуться";
+    chart_colors: "Colours", "Цвета";
+    chart_colors_note: "How bright red, green and blue are", "Яркость красного, зелёного и синего";
+    shadows: "Shadows", "Тени";
+    midtones: "Midtones", "Средние тона";
+    highlights: "Highlights", "Света";
+    chart_sound: "Sound", "Звук";
+    chart_sound_note: "Loudness in dB by frequency in Hz", "Громкость в дБ по частотам в Гц";
+    thousand: "k", "к";
+    repeat_off: "Repeat: off", "Повтор: выключен";
+    repeat_one: "Repeat: this video", "Повтор: это видео";
+    repeat_all: "Repeat: all videos of the folder", "Повтор: все видео папки";
+    rescue: "Try to repair", "Попробовать восстановить";
+    rescuing: "Repairing…", "Восстанавливаю…";
+    rescued: "Recovered", "Восстановлено";
+    cannot_rescue: "There is nothing left to recover", "Восстановить не получилось";
+    only_sound: "This file only has sound", "В этом файле только звук";
     failed: "That didn’t work", "Не получилось";
     cannot_open: "Can’t open this picture", "Не удалось открыть изображение";
     codec_hint: "This format may need a codec from the Microsoft Store", "Возможно, для этого формата нужен кодек из Microsoft Store";
@@ -206,6 +239,12 @@ strings! {
     no_pictures: "No pictures here", "Здесь нет изображений";
     no_date: "No date", "Без даты";
     settings: "Settings", "Настройки";
+    interface: "Interface", "Интерфейс";
+    language: "Language", "Язык";
+    automatic: "System", "Системный";
+    ui_scale: "Size of everything, %", "Масштаб интерфейса, %";
+    text_scale: "Size of texts, %", "Размер текста, %";
+    byte_units: "bytes|KB|MB|GB|TB", "байт|КБ|МБ|ГБ|ТБ";
     backdrop: "Window background", "Фон окна";
     wheel_leafs: "Leaf with the wheel", "Листать колесом";
     wheel_zooms_note: "Now it zooms; Ctrl + wheel leafs", "Сейчас приближает, с Ctrl — листает";
@@ -230,13 +269,16 @@ strings! {
     mica_alt_note: "Deeper and darker", "Глубже и темнее";
 }
 
-pub fn strings() -> &'static Strings {
+pub fn strings(language: Language) -> &'static Strings {
     const PRIMARY_LANGUAGE: u16 = 0x3ff;
     const RUSSIAN: u16 = 0x19;
     // SAFETY: no arguments, no preconditions.
-    match unsafe { GetUserDefaultUILanguage() } & PRIMARY_LANGUAGE {
-        RUSSIAN => &RU,
-        _ => &EN,
+    let system = || unsafe { GetUserDefaultUILanguage() } & PRIMARY_LANGUAGE;
+    match language {
+        Language::English => &EN,
+        Language::Russian => &RU,
+        Language::Auto if system() == RUSSIAN => &RU,
+        Language::Auto => &EN,
     }
 }
 
@@ -244,6 +286,27 @@ impl Strings {
     /// "3 files", from one of the texts with several forms.
     pub fn count(&self, n: usize, forms: &str) -> String {
         format!("{n} {}", forms.split('|').nth((self.form)(n)).unwrap_or_default())
+    }
+
+    /// "5.28 MB": three digits, the rest cut off as Windows does it.
+    pub fn size(&self, bytes: u64) -> String {
+        let mut units = self.byte_units.split('|');
+        let mut unit = units.next().unwrap_or_default();
+        let mut v = bytes as f64;
+        while v >= 1000.0
+            && let Some(next) = units.next()
+        {
+            (v, unit) = (v / 1024.0, next);
+        }
+        let digits = match v {
+            _ if bytes < 1000 => 0,
+            v if v < 10.0 => 2,
+            v if v < 100.0 => 1,
+            _ => 0,
+        };
+        let k = 10f64.powi(digits);
+        let v = format!("{:.*}", digits as usize, (v * k).floor() / k);
+        format!("{} {unit}", v.replace('.', &self.decimal.to_string()))
     }
 
     /// Formats with at most `digits` decimals and no trailing zeros.
@@ -267,6 +330,15 @@ mod tests {
             [0, 1, 21].map(|n| EN.count(n, EN.folders)),
             ["0 folders", "1 folder", "21 folders"]
         );
+    }
+
+    #[test]
+    fn sizes() {
+        let en = [0, 999, 1000, 1024, 5_540_000, 104_857_600, 1 << 40].map(|n| EN.size(n));
+        let expected =
+            ["0 bytes", "999 bytes", "0.97 KB", "1.00 KB", "5.28 MB", "100 MB", "1.00 TB"];
+        assert_eq!(en, expected);
+        assert_eq!(RU.size(51_405), "50,2 КБ");
     }
 
     #[test]

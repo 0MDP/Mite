@@ -214,7 +214,7 @@ fn run(hwnd: HWND, effect: Effect) {
             Effect::Play(p) => {
                 let device = |a: &mut App| {
                     let g = a.gfx.as_ref().filter(|g| g.kind == Kind::Hardware);
-                    (g.map(|g| g.device.clone()), a.autoplay)
+                    (g.map(|g| g.device.clone()), a.starts())
                 };
                 let (device, start) = with(hwnd, device).unwrap_or_default();
                 // Some videos can be decoded only without the graphics card.
@@ -475,10 +475,8 @@ fn measure(hwnd: HWND) {
         (GetDpiForWindow(hwnd), IsZoomed(hwnd).as_bool())
     };
     with(hwnd, |a| {
-        a.size = (r.right.max(1) as u32, r.bottom.max(1) as u32);
-        a.scale = dpi as f32 / 96.0;
         a.maximized = zoomed;
-        a.relayout();
+        a.resize((r.right.max(1) as u32, r.bottom.max(1) as u32), dpi as f32 / 96.0);
     });
 }
 
@@ -564,8 +562,7 @@ fn point(l: LPARAM) -> POINT {
 
 /// Client pixels to layout units.
 fn units(hwnd: HWND, p: POINT) -> (f32, f32) {
-    // SAFETY: plain query on our own window.
-    let k = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
+    let k = with(hwnd, |a| a.scale).unwrap_or(1.0);
     (p.x as f32 / k, p.y as f32 / k)
 }
 
@@ -652,7 +649,10 @@ fn key_action(key: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> Option<Ac
         (VK_O, true, _, false) => Action::OpenFile,
         (VK_F, true, _, false) => Action::Search,
         (VK_L, true, _, false) => Action::EditPath,
+        (VK_L, false, _, false) => Action::Repeat,
         (VK_Z, true, false, false) => Action::Undo,
+        (VK_Z, true, true, false) | (VK_Y, true, _, false) => Action::Redo,
+        (VK_B, false, _, false) => Action::Draw,
         (VK_P, true, _, false) => Action::Print,
         (VK_E, true, _, false) => Action::Reveal,
         (VK_S, true, _, false) => Action::SaveAs,
@@ -771,7 +771,7 @@ fn on_key(hwnd: HWND, key: VIRTUAL_KEY) -> bool {
     with(hwnd, |a| {
         if a.question.is_some() && !alt {
             match key {
-                VK_ESCAPE => a.act(Action::Answer(false)),
+                VK_ESCAPE => a.act(Action::Escape),
                 VK_RETURN => a.act(Action::Answer(true)),
                 VK_SPACE => a.act(Action::NotAgain),
                 _ => {}
@@ -1008,6 +1008,7 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
             let (x, y) = units(hwnd, point(l));
             with(hwnd, |a| {
                 a.ctrl = w.0 as u32 & MK_CONTROL.0 != 0;
+                a.shift = w.0 as u32 & MK_SHIFT.0 != 0;
                 match msg {
                     WM_LBUTTONDOWN => a.on_mouse_down(x, y),
                     _ => a.on_double_click(x, y),
@@ -1029,12 +1030,10 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
             with(hwnd, |a| a.on_capture_lost());
             DONE
         }
-        WM_XBUTTONUP => {
+        // Also over the empty parts of the title bar.
+        WM_XBUTTONUP | WM_NCXBUTTONUP => {
             let back = (w.0 >> 16) as u16 == XBUTTON1;
-            with(hwnd, |a| match back {
-                true if a.browsing => a.act(Action::Up),
-                _ => a.act(Action::Go(if back { -1 } else { 1 })),
-            });
+            with(hwnd, |a| a.on_side_button(back));
             Some(LRESULT(1))
         }
         WM_MOUSEWHEEL => {
@@ -1050,12 +1049,13 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
                 let shape = match a.hover {
                     Some(Id::Search | Id::Path) => Some(IDC_IBEAM),
                     Some(Id::Credit) => Some(IDC_HAND),
+                    Some(Id::Canvas) if a.board.open && a.can_draw() => Some(IDC_CROSS),
                     Some(Id::FilmGrip) => Some(IDC_SIZENS),
                     Some(Id::PanelEdge) => Some(IDC_SIZEWE),
                     Some(Id::Panel) if a.points_at_fact() => Some(IDC_HAND),
                     _ => None,
                 };
-                (a.fullscreen && !a.controls, shape)
+                (a.fullscreen && !a.controls && !a.board.open, shape)
             })?;
             // SAFETY: no cursor hides it; the class cursor is the default.
             (hide || shape.is_some()).then(|| unsafe {
@@ -1099,6 +1099,15 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
             None
         }
         WM_CLOSE => {
+            if with(hwnd, |a| a.may_close()) == Some(false) {
+                // SAFETY: the question has to be seen; the window is ours.
+                unsafe {
+                    if IsIconic(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    }
+                }
+                return DONE;
+            }
             save_settings(hwnd);
             None
         }

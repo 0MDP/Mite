@@ -2,11 +2,13 @@
 //! does. `paint` draws it.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use super::{App, Effect, Panel};
 use crate::decode::Exif;
 use crate::gfx::{Font, Gfx, Icon, Symbol};
 use crate::shell;
+use crate::sound::BANDS;
 use crate::ui::Rect;
 
 /// What a click does.
@@ -34,6 +36,8 @@ pub enum Block {
     Name(String, String),
     /// How much of the picture is dark, and how much bright.
     Tones,
+    /// How loud which notes are at the moment, from low to high.
+    Sound,
     Fact(Fact),
     /// The camera's settings, each with what it is, in so many columns.
     Settings(Vec<(String, &'static str)>, usize),
@@ -68,6 +72,11 @@ fn columns_for(g: Option<&Gfx>, all: &[(String, &'static str)], w: f32) -> usize
     if w / all.len() as f32 >= widest + 26.0 { all.len() } else { 2.min(all.len()) }
 }
 
+/// How often a video is looked at for its colours, and the longer side of what
+/// is looked at.
+const LOOK: Duration = Duration::from_millis(90);
+const LOOKED_AT: u32 = 256;
+
 /// Where the blocks begin, below the heading of the panel.
 pub const INFO_TOP: f32 = 48.0;
 const APART: f32 = 8.0;
@@ -76,7 +85,7 @@ impl Block {
     fn height(&self) -> f32 {
         match self {
             Self::Name(..) => 46.0,
-            Self::Tones => 64.0,
+            Self::Tones | Self::Sound => 132.0,
             Self::Fact(f) if f.below.is_empty() => 52.0,
             Self::Fact(_) => 68.0,
             Self::Settings(all, columns) => 50.0 * all.len().div_ceil(*columns) as f32,
@@ -99,10 +108,14 @@ impl App {
     /// Everything there is to say about the current file, in groups.
     fn info_groups(&self) -> Vec<Vec<Block>> {
         let s = self.s;
-        let (Some(path), Some(p), Some((w, h))) =
-            (&self.current, self.picture(), self.shown_size())
-        else {
-            return Vec::new();
+        let Some(path) = &self.current else { return Vec::new() };
+        let (format, bytes, modified) = match (self.picture(), &self.basics) {
+            (Some(p), _) => (p.format.to_owned(), p.bytes, p.modified),
+            (None, Some((of, bytes, modified))) if of == path => {
+                let ext = path.extension().unwrap_or_default().to_string_lossy().to_uppercase();
+                (ext, *bytes, *modified)
+            }
+            _ => return Vec::new(),
         };
         let fact = |icon: Icon, label, value: String, aside: String| Fact {
             icon,
@@ -113,35 +126,40 @@ impl App {
             below: String::new(),
         };
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let kind = format!("{} · {}", p.format, shell::format_size(p.bytes));
+        let kind = format!("{format} · {}", s.size(bytes));
         let mut first = vec![Block::Name(name, kind)];
-        if p.tones.is_some() {
+        if self.picture().is_some_and(|p| p.tones.is_some()) {
             first.push(Block::Tones);
+        }
+        if self.video.as_ref().is_some_and(|v| v.has_sound()) {
+            first.push(Block::Sound);
         }
 
         let exif = self.exif.as_ref().filter(|(of, _)| of == path).map(|(_, e)| e.clone());
         let exif = exif.unwrap_or_default();
         let mut about = Vec::new();
-        let modified = p.modified.and_then(shell::local_time);
+        let modified = modified.and_then(shell::local_time);
         for (icon, label, date) in
             [(Symbol::Taken, s.taken, exif.taken), (Symbol::Modified, s.modified, modified)]
         {
             if let Some(date) = date {
-                let (day, time) = shell::format_date(date);
+                let (day, time) = shell::format_date(date, &self.locale);
                 let does = Does::Copy(format!("{day} {time}"));
                 about.push(Fact { does, ..fact(icon.into(), label, day, time) });
             }
         }
         let video = self.is_video();
-        let mut size = Vec::new();
-        if !video {
-            let mp = f64::from(w) * f64::from(h) / 1e6;
-            let digits = if mp < 10.0 { 1 } else { 0 };
-            size.push(format!("{} {}", s.number(mp, digits), s.megapixels));
+        if let Some((w, h)) = self.shown_size() {
+            let mut size = Vec::new();
+            if !video {
+                let mp = f64::from(w) * f64::from(h) / 1e6;
+                let digits = if mp < 10.0 { 1 } else { 0 };
+                size.push(format!("{} {}", s.number(mp, digits), s.megapixels));
+            }
+            size.extend(proportions(w, h));
+            let (icon, value) = (Symbol::Dimensions.into(), format!("{w} × {h}"));
+            about.push(fact(icon, s.dimensions, value, size.join(" · ")));
         }
-        size.extend(proportions(w, h));
-        let (icon, value) = (Symbol::Dimensions.into(), format!("{w} × {h}"));
-        about.push(fact(icon, s.dimensions, value, size.join(" · ")));
         if let Some(v) = &self.video {
             let length = crate::paint::clock(v.duration());
             about.push(fact(Symbol::Play.into(), s.length, length, String::new()));
@@ -166,6 +184,52 @@ impl App {
         }
         groups.retain(|g| !g.is_empty());
         groups
+    }
+
+    /// Keeps up with the video while the panel is open; returns whether something
+    /// is still changing.
+    pub(super) fn step_live(&mut self, dt: f32) -> bool {
+        let open = self.panel == Some(Panel::Info) && !self.browsing && !self.minimized;
+        let (Some(v), Some(g)) = (&mut self.video, &self.gfx) else { return false };
+        v.listen(open);
+        if !open {
+            return false;
+        }
+        let live = &mut self.live;
+        let mut moving = false;
+        let heard = if v.is_playing() { v.heard() } else { [0.0; BANDS] };
+        for (now, to) in live.sound.iter_mut().zip(heard) {
+            // Up at once, and down like a needle.
+            let k = 1.0 - (-dt * if to > *now { 40.0 } else { 9.0 }).exp();
+            *now += (to - *now) * k;
+            if (to - *now).abs() < 0.004 {
+                *now = to;
+            }
+            moving |= *now != to;
+        }
+        let picture = self.current.as_ref().and_then(|p| self.pictures.get_mut(p));
+        let Some(p) = picture.filter(|_| v.has_frame()) else { return moving };
+        if v.frames != live.frame || live.tones.is_none() {
+            if live.looked.is_none_or(|t| t.elapsed() > LOOK) {
+                (live.frame, live.looked) = (v.frames, Some(Instant::now()));
+                let seen = g.sampled(&p.texture.bitmap, LOOKED_AT);
+                live.tones = seen.ok().and_then(|s| s.tones()).or(live.tones);
+            }
+            moving = true;
+        }
+        if let Some(to) = live.tones {
+            let k = 1.0 - (-dt * 14.0).exp();
+            let now = p.tones.get_or_insert(to);
+            for (now, to) in now.iter_mut().flatten().zip(to.iter().flatten()) {
+                *now += (to - *now) * k;
+                if (to - *now).abs() < 0.004 {
+                    *now = *to;
+                }
+                moving |= now != to;
+            }
+        }
+        self.dirty |= moving;
+        moving
     }
 
     fn camera_blocks(&self, exif: &Exif) -> Vec<Block> {
@@ -286,7 +350,7 @@ impl App {
                     lines.extend(all.into_iter().map(|(value, label)| format!("{label}: {value}")));
                 }
                 Block::Note(text) => lines.push(text),
-                Block::Tones => {}
+                Block::Tones | Block::Sound => {}
             }
         }
         lines.join("\r\n")

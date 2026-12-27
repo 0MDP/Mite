@@ -17,7 +17,7 @@ use windows::Foundation::TypedEventHandler;
 use windows::Storage::{IStorageItem, StorageFile};
 use windows::Win32::Foundation::{FILETIME, HANDLE, HGLOBAL, HWND, PROPERTYKEY, SIZE, SYSTEMTIME};
 use windows::Win32::Globalization::{
-    DATE_LONGDATE, GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS,
+    DATE_LONGDATE, GetDateFormatEx, GetTimeFormatEx, GetUserDefaultLocaleName, TIME_NOSECONDS,
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
@@ -735,11 +735,13 @@ pub fn copy_picture(owner: HWND, paths: &[PathBuf], picture: Option<&Pixels>) ->
     use std::os::windows::ffi::OsStrExt;
     let run = || -> Result<()> {
         let c = Clipboard::open(owner)?;
-        // DROPFILES: offset of the list, point (2), non-client flag, wide characters.
-        let drop: Vec<u8> = [20u32, 0, 0, 0, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let names = paths.iter().flat_map(|p| p.as_os_str().encode_wide().chain([0]));
-        let list = utf16_bytes(names.chain([0]));
-        c.put(CF_HDROP.0.into(), &[&drop, &list])?;
+        if !paths.is_empty() {
+            // DROPFILES: offset of the list, point (2), non-client flag, wide characters.
+            let drop: Vec<u8> = [20u32, 0, 0, 0, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
+            let names = paths.iter().flat_map(|p| p.as_os_str().encode_wide().chain([0]));
+            let list = utf16_bytes(names.chain([0]));
+            c.put(CF_HDROP.0.into(), &[&drop, &list])?;
+        }
 
         let Some(picture) = picture else { return Ok(()) };
         let header = dib_header(picture.w as i32, picture.h as i32);
@@ -830,35 +832,54 @@ pub fn accent(dark: bool) -> [f32; 3] {
     [v[at], v[at + 1], v[at + 2]].map(|c| f32::from(c) / 255.0)
 }
 
-pub fn format_size(bytes: u64) -> String {
-    let mut buf = [0u16; 64];
-    // SAFETY: the buffer's length is passed along.
-    unsafe { StrFormatByteSizeW(bytes as i64, &mut buf).to_string().unwrap_or_default() }
+/// How dates are written.
+#[derive(Default)]
+pub struct Locale(HSTRING);
+
+impl Locale {
+    /// That of a language like "en-US"; otherwise, and also if the user writes
+    /// dates in that language anyway, the user's own.
+    pub fn new(name: Option<&str>) -> Self {
+        let Some(name) = name else { return Self::default() };
+        let mut own = [0u16; 85];
+        // SAFETY: the buffer's length is passed along.
+        let n = unsafe { GetUserDefaultLocaleName(&mut own) };
+        let own = String::from_utf16_lossy(&own[..(n - 1).max(0) as usize]);
+        let same = own.get(..2) == name.get(..2);
+        Self(if same { HSTRING::new() } else { name.into() })
+    }
+
+    /// Null means the user's own.
+    fn name(&self) -> PCWSTR {
+        if self.0.is_empty() { PCWSTR::null() } else { PCWSTR(self.0.as_ptr()) }
+    }
 }
 
-/// Date and time in the user's own regional format.
-pub fn format_date([y, m, d, h, min]: [u16; 5]) -> (String, String) {
+/// Date and time in the regional format.
+pub fn format_date([y, m, d, h, min]: [u16; 5], locale: &Locale) -> (String, String) {
     let t =
         SYSTEMTIME { wYear: y, wMonth: m, wDay: d, wHour: h, wMinute: min, ..Default::default() };
     let text = |buf: &[u16], n: i32| String::from_utf16_lossy(&buf[..(n - 1).max(0) as usize]);
     let (mut a, mut b) = ([0u16; 96], [0u16; 48]);
     let null = PCWSTR::null();
-    // SAFETY: the buffers' lengths are passed along; a null locale means the user's.
+    let name = locale.name();
+    // SAFETY: the buffers' lengths are passed along; the name outlives the calls.
     unsafe {
-        let n = GetDateFormatEx(null, DATE_LONGDATE, Some(&t), null, Some(&mut a), null);
-        let k = GetTimeFormatEx(null, TIME_NOSECONDS, Some(&t), null, Some(&mut b));
+        let n = GetDateFormatEx(name, DATE_LONGDATE, Some(&t), null, Some(&mut a), null);
+        let k = GetTimeFormatEx(name, TIME_NOSECONDS, Some(&t), null, Some(&mut b));
         (text(&a, n), text(&b, k))
     }
 }
 
-/// "December 2026", in the user's language.
-pub fn format_month([y, m]: [u16; 2]) -> String {
+/// "December 2026"
+pub fn format_month([y, m]: [u16; 2], locale: &Locale) -> String {
     let t = SYSTEMTIME { wYear: y, wMonth: m.max(1), wDay: 1, ..Default::default() };
     let mut buf = [0u16; 64];
     let null = PCWSTR::null();
-    // SAFETY: the buffer's length is passed along; a null locale means the user's.
+    let name = locale.name();
+    // SAFETY: the buffer's length is passed along; the name outlives the call.
     let n = unsafe {
-        GetDateFormatEx(null, Default::default(), Some(&t), w!("MMMM yyyy"), Some(&mut buf), null)
+        GetDateFormatEx(name, Default::default(), Some(&t), w!("MMMM yyyy"), Some(&mut buf), null)
     };
     let text = String::from_utf16_lossy(&buf[..(n - 1).max(0) as usize]);
     let mut c = text.chars();

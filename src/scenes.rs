@@ -13,14 +13,16 @@ use crate::app::{Action, App, Deed, Does, Effect, ICONS_BY, MenuItem, Panel, Tex
 use crate::cast::Device;
 use crate::catalog::{Group, Place, Sort};
 use crate::decode::{self, Pixels};
+use crate::drawing::Tool;
 use crate::export::Format;
 use crate::field::Edit;
 use crate::gfx::{self, Gfx, Kind};
+use crate::i18n::strings;
 use crate::loader::Loader;
 use crate::paint::Theme;
 use crate::search::Engine;
-use crate::settings::{Backdrop, Bars, Settings};
-use crate::ui::{Id, Rect};
+use crate::settings::{Backdrop, Bars, Language, Repeat, Settings};
+use crate::ui::{Extra, Id, Rect};
 
 const PICTURES: usize = 50;
 /// Index of the white picture most scenes show.
@@ -115,7 +117,8 @@ impl Scene {
         let settings = Settings { backdrop, ..Settings::default() };
         let accent = if dark { [0.38, 0.80, 1.0] } else { [0.0, 0.37, 0.72] };
         let theme = Theme { dark, accent, mica: backdrop != Backdrop::Plain };
-        let mut app = App::new(Loader::new((1920, 1080)), crate::i18n::strings(), theme, settings);
+        let mut app =
+            App::new(Loader::new((1920, 1080)), strings(settings.language), theme, settings);
         app.size = (1560, 820);
         let device = gfx::create_device(Kind::Software).unwrap();
         app.set_renderer(Gfx::new(Kind::Software, &device, crate::fonts().unwrap()).unwrap());
@@ -138,7 +141,8 @@ impl Scene {
     /// Lets thumbnails arrive and animations end.
     fn settle(&mut self) {
         self.wait(|a| a.thumbs_ready());
-        for _ in 0..600 {
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_secs(5) {
             if !self.app.step() {
                 return;
             }
@@ -202,6 +206,451 @@ fn on_wallpaper(p: &Pixels, dark: bool, base: f32) -> Pixels {
 fn at(p: &Pixels, (x, y): (f32, f32)) -> [u8; 4] {
     let i = (y as usize * p.w as usize + x as usize) * 4;
     p.data[i..i + 4].try_into().unwrap()
+}
+
+fn drag(s: &mut Scene, points: &[(f32, f32)]) {
+    s.app.on_mouse_move(points[0].0, points[0].1);
+    s.app.on_mouse_down(points[0].0, points[0].1);
+    for (x, y) in points {
+        s.app.on_mouse_move(*x, *y);
+    }
+    let (x, y) = points[points.len() - 1];
+    s.app.on_mouse_up(x, y);
+    s.settle();
+}
+
+#[test]
+fn drawing_on_a_photo() {
+    let folder = Folder::new("drawing");
+    let mut s = Scene::new(&folder.file(WHITE), true, Backdrop::Mica);
+    s.draw("draw button");
+    assert!(!s.app.unsaved() && s.app.layout.rect(Id::Keep).is_none());
+    s.click(Id::Draw);
+    assert!(s.app.board.open && s.app.layout.rect(Id::Next).is_none());
+
+    let (cx, cy) = s.app.layout.canvas.center();
+    drag(&mut s, &[(cx - 200.0, cy), (cx, cy - 1.0), (cx + 200.0, cy)]);
+    assert_eq!(s.app.strokes().len(), 1);
+    assert!(s.app.unsaved());
+    let shot = s.draw("drawing brush");
+    let [b, g, r, _] = at(&shot, (cx, cy));
+    assert!(r > 200 && g < 90 && b < 90, "{r} {g} {b}");
+
+    s.click(Id::Extra(Extra::Colors));
+    s.draw("drawing colours");
+    s.click(Id::Ink(5));
+    s.click(Id::Tool(Tool::Marker));
+    s.click(Id::Extra(Extra::Thickness));
+    s.draw("drawing thickness");
+    drag(&mut s, &[(cx - 150.0, cy + 80.0), (cx, cy + 60.0), (cx + 150.0, cy + 80.0)]);
+    assert_eq!(s.app.strokes().len(), 2);
+
+    // The eraser leaves two halves of the first line.
+    s.click(Id::Tool(Tool::Eraser));
+    drag(&mut s, &[(cx + 60.0, cy - 40.0), (cx + 60.0, cy + 30.0)]);
+    assert_eq!(s.app.strokes().len(), 3);
+    s.draw("drawing erased");
+    for left in [2, 1, 0] {
+        s.app.act(Action::Undo);
+        assert_eq!(s.app.strokes().len(), left);
+    }
+    assert!(!s.app.unsaved());
+    for left in [1, 2, 3] {
+        s.app.act(Action::Redo);
+        assert_eq!(s.app.strokes().len(), left);
+    }
+    s.settle();
+
+    // The laser leaves nothing behind.
+    s.click(Id::Tool(Tool::Laser));
+    drag(&mut s, &[(cx - 100.0, cy + 150.0), (cx + 100.0, cy + 150.0)]);
+    assert_eq!(s.app.strokes().len(), 3);
+
+    // It stays on its picture, and closing asks first.
+    s.app.act(Action::Go(1));
+    s.wait(|a| a.picture().is_some());
+    s.settle();
+    assert!(s.app.strokes().is_empty() && !s.app.unsaved());
+    assert!(!s.app.may_close());
+    assert_eq!(s.app.current, Some(folder.file(WHITE)), "shows what it is about");
+    s.wait(|a| a.picture().is_some());
+    s.settle();
+    s.draw("drawing question");
+    s.app.act(Action::Escape);
+    assert!(s.app.question.is_none());
+    s.settle();
+    assert!(s.app.unsaved());
+
+    // A copy holds what was drawn, in the size of the original.
+    s.app.effects.clear();
+    s.app.act(Action::Keep { copy: true });
+    s.wait(|a| a.effects.iter().any(|e| matches!(e, Effect::Save(_))));
+    let save = s.app.effects.drain(..).find_map(|e| match e {
+        Effect::Save(save) => Some(save),
+        _ => None,
+    });
+    let save = save.unwrap();
+    assert!(!save.replace && save.format == Format::Bmp);
+    let copy = folder.0.join("copy.bmp");
+    std::fs::write(&copy, save.data.as_slice()).unwrap();
+    s.app.on_saved(folder.file(WHITE), Some(copy.clone()));
+    assert!(s.app.strokes().is_empty());
+    s.wait(|a| a.current.as_ref() == Some(&copy) && a.picture().is_some());
+    s.settle();
+    assert_eq!(s.app.picture().unwrap().size, (1400, 990));
+    let shot = s.draw("drawing saved");
+    let [b, g, r, _] = at(&shot, (cx - 100.0, cy));
+    assert!(r > 200 && g < 110 && b < 110, "{r} {g} {b}");
+    assert!(s.app.may_close());
+
+    // In a high window, the tools unfold upwards.
+    s.app.size = (900, 1300);
+    s.app.relayout();
+    if !s.app.board.open {
+        s.app.act(Action::Draw);
+    }
+    s.settle();
+    let bar = s.app.layout.board.unwrap();
+    assert!(bar.h > bar.w);
+    s.click(Id::Extra(Extra::Colors));
+    s.draw("drawing upright");
+    s.app.act(Action::Extra(Extra::Colors));
+
+    // In place of the original, there is no moment without a picture.
+    s.app.act(Action::Take(Tool::Brush));
+    let (cx, cy) = s.app.layout.canvas.center();
+    drag(&mut s, &[(cx - 50.0, cy - 60.0), (cx + 50.0, cy - 60.0)]);
+    assert_eq!(s.app.strokes().len(), 1);
+    s.app.effects.clear();
+    s.app.act(Action::Keep { copy: false });
+    s.wait(|a| a.effects.iter().any(|e| matches!(e, Effect::Save(_))));
+    let save = s.app.effects.drain(..).find_map(|e| match e {
+        Effect::Save(save) => Some(save),
+        _ => None,
+    });
+    let save = save.unwrap();
+    assert!(save.replace && save.path == copy);
+    std::fs::write(&copy, save.data.as_slice()).unwrap();
+    s.app.on_saved(copy.clone(), Some(copy.clone()));
+    assert!(s.app.picture().is_some() && !s.app.unsaved());
+    s.settle();
+    let shot = s.draw("drawing in place");
+    let [b, g, r, _] = at(&shot, (cx, cy - 60.0));
+    assert!(b > 200 && r < 110, "{r} {g} {b}");
+}
+
+#[test]
+fn a_drawing_is_copied_or_discarded() {
+    let folder = Folder::new("discard");
+    let mut s = Scene::new(&folder.file(WHITE), true, Backdrop::Mica);
+    // What opens the tools is only there while one points at the picture.
+    s.hover(Id::Info);
+    assert!(!s.app.draw_visible());
+    let (cx, cy) = s.app.layout.canvas.center();
+    s.app.on_mouse_move(cx, cy);
+    s.settle();
+    assert!(s.app.draw_visible());
+    s.draw("draw button over");
+    s.app.on_mouse_leave();
+    assert!(!s.app.draw_visible());
+
+    s.click(Id::Draw);
+    let line = |s: &mut Scene| drag(s, &[(cx - 90.0, cy), (cx, cy - 1.0), (cx + 90.0, cy)]);
+    line(&mut s);
+    s.click(Id::Extra(Extra::Thickness));
+    let track = crate::ui::thickness_track(s.app.layout.rect(Id::Thickness).unwrap());
+    let y = track.center().1;
+    drag(&mut s, &[(track.x + 20.0, y), (track.right() + 60.0, y)]);
+    s.draw("thickness most");
+    drag(&mut s, &[(track.x + 20.0, y), (track.x - 60.0, y)]);
+    s.draw("thickness least");
+    s.click(Id::KeepMenu);
+    s.draw("keep menu");
+
+    // Escape closes the menu, then the thickness.
+    s.app.act(Action::Escape);
+    s.app.act(Action::Escape);
+    assert!(s.app.board.open && s.app.board.extra.is_none() && s.app.question.is_none());
+
+    // With what was drawn on it, and never as the file, which does not have it.
+    s.app.effects.clear();
+    s.app.act(Action::Copy);
+    s.wait(|a| a.effects.iter().any(|e| matches!(e, Effect::CopyFiles(..))));
+    let copied = s.app.effects.drain(..).find_map(|e| match e {
+        Effect::CopyFiles(files, pixels) => Some((files, pixels.unwrap())),
+        _ => None,
+    });
+    let (files, pixels) = copied.unwrap();
+    assert!(files.is_empty() && (pixels.w, pixels.h) == s.app.shown_size().unwrap());
+    let red = pixels.data.as_chunks::<4>().0.iter().filter(|p| p[2] > 200 && p[1] < 90).count();
+    assert!(red > 100, "{red}");
+
+    // It asks first; "no" keeps everything, a second Escape does not.
+    s.app.act(Action::Escape);
+    s.settle();
+    s.draw("discard question");
+    assert!(s.app.question.is_some() && s.app.strokes().len() == 1);
+    s.app.act(Action::Answer(false));
+    assert!(s.app.question.is_none() && s.app.strokes().len() == 1 && s.app.board.open);
+    s.app.act(Action::Escape);
+    s.app.act(Action::Escape);
+    assert!(s.app.question.is_none() && s.app.strokes().is_empty() && !s.app.board.open);
+    assert!(!s.app.unsaved() && s.app.may_close());
+}
+
+#[test]
+fn drawings_are_not_forgotten() {
+    let folder = Folder::new("unsaved");
+    let mut s = Scene::new(&folder.file(1), true, Backdrop::Mica);
+    let line = |s: &mut Scene| {
+        let (cx, cy) = s.app.layout.canvas.center();
+        drag(s, &[(cx - 90.0, cy), (cx, cy - 1.0), (cx + 90.0, cy)]);
+        assert_eq!(s.app.strokes().len(), 1);
+    };
+    let at = |s: &Scene, n| s.app.current == Some(folder.file(n));
+    s.click(Id::Draw);
+    line(&mut s);
+
+    // The cross asks, and "no" leaves the tools where they are.
+    s.click(Id::Draw);
+    assert!(s.app.question.is_some());
+    s.app.act(Action::Answer(false));
+    assert!(s.app.board.open && s.app.unsaved());
+
+    // From another picture, it goes back to that one first.
+    s.app.act(Action::Go(1));
+    s.wait(|a| a.picture().is_some());
+    s.settle();
+    s.click(Id::Draw);
+    assert!(at(&s, 1) && s.app.question.is_some());
+    s.app.act(Action::Answer(true));
+    assert!(!s.app.board.open && !s.app.unsaved() && s.app.question.is_none());
+    s.app.act(Action::Draw);
+    s.app.act(Action::Draw);
+    assert!(s.app.question.is_none(), "nothing was drawn");
+
+    // Closing asks about one after the other, also from the gallery.
+    s.app.act(Action::Draw);
+    s.settle();
+    line(&mut s);
+    s.app.act(Action::Go(2));
+    s.wait(|a| a.picture().is_some());
+    s.settle();
+    line(&mut s);
+    s.app.act(Action::Gallery);
+    s.settle();
+    s.app.effects.clear();
+    let closing = |s: &Scene| s.app.effects.iter().any(|e| matches!(e, Effect::Close));
+    assert!(!s.app.may_close());
+    assert!(at(&s, 3) && !s.app.browsing && s.app.question.is_some());
+    s.app.act(Action::Answer(true));
+    assert!(at(&s, 1) && s.app.question.is_some() && !closing(&s));
+    s.app.act(Action::Answer(true));
+    assert!(closing(&s) && s.app.may_close());
+}
+
+#[test]
+fn one_file_alone() {
+    let folder = Folder::new("alone");
+    for n in 1..PICTURES {
+        std::fs::remove_file(folder.file(n)).unwrap();
+    }
+    let mut s = Scene::new_with(&folder.file(0), true, 1);
+    s.draw("alone");
+    let none = |s: &Scene| {
+        [Id::Filmstrip, Id::Slideshow].iter().all(|id| s.app.layout.rect(*id).is_none())
+    };
+    assert!(none(&s));
+    s.app.effects.clear();
+    s.app.act(Action::Slideshow);
+    let film = s.app.filmstrip;
+    s.app.act(Action::Filmstrip);
+    assert!(!s.app.slideshow && s.app.filmstrip == film);
+    s.app.act(Action::MoreMenu);
+    let menu = s.app.menu.take().unwrap();
+    assert!(!menu.items.iter().any(|i| matches!(i.action, Action::Filmstrip | Action::Slideshow)));
+}
+
+#[test]
+fn sizes_and_languages() {
+    let folder = Folder::new("sizes");
+    let mut s = Scene::new(&folder.file(3), true, Backdrop::Mica);
+    let size = s.app.size;
+    s.app.act(Action::Language(Language::English));
+    s.app.act(Action::Settings);
+    s.settle();
+    s.draw("settings english");
+    assert!(s.app.s.settings == "Settings" && s.app.settings().language == Language::English);
+    s.click(Id::Language(Language::Russian));
+    assert_eq!(s.app.s.settings, "Настройки");
+    s.draw("settings russian");
+
+    s.click(Id::UiScale(125));
+    assert_eq!((s.app.scale, s.app.width()), (1.25, 1560.0 / 1.25));
+    s.click(Id::TextScale(130));
+    s.draw("settings large");
+    // The panel does not cover everything there.
+    s.app.act(Action::Info);
+    s.settle();
+    s.draw("information large");
+    s.app.act(Action::Gallery);
+    s.wait(|a| a.gallery.loaded);
+    s.settle();
+    s.draw("gallery large");
+    assert!(s.app.settings().ui_scale == 125 && s.app.settings().text_scale == 130);
+    // Too large for a small window: as Windows wants it.
+    s.app.resize((640, 480), 1.0);
+    assert!((1.0..1.15).contains(&s.app.scale));
+    s.app.resize(size, 2.0);
+    assert!((2.0..=2.5).contains(&s.app.scale));
+    s.app.resize(size, 1.0);
+
+    s.app.act(Action::UiScale(80));
+    s.app.act(Action::TextScale(90));
+    s.settle();
+    s.draw("gallery small");
+    assert!((s.app.scale - 0.8).abs() < 1e-6);
+}
+
+/// Three seconds of one note, which players find out by looking inside.
+fn tone(note: f32) -> Vec<u8> {
+    const RATE: u32 = 44_100;
+    let samples = (0..RATE * 3).flat_map(|i| {
+        let v = (std::f32::consts::TAU * note * i as f32 / RATE as f32).sin();
+        ((v * 12_000.0) as i16).to_le_bytes()
+    });
+    let samples: Vec<u8> = samples.collect();
+    let mut out = b"RIFF".to_vec();
+    out.extend((36 + samples.len() as u32).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    for v in [16, 1 | 1 << 16, RATE, RATE * 2, 2 | 16 << 16] {
+        out.extend(v.to_le_bytes());
+    }
+    out.extend(b"data");
+    out.extend((samples.len() as u32).to_le_bytes());
+    out.extend(samples);
+    out
+}
+
+#[test]
+fn video_without_a_picture() {
+    let folder = Folder::new("video-sound");
+    let clip = folder.0.join("song.mp4");
+    match std::env::var_os("MITE_SONG") {
+        Some(song) => drop(std::fs::copy(song, &clip).unwrap()),
+        None => std::fs::write(&clip, tone(1000.0)).unwrap(),
+    }
+    let mut s = Scene::new_with(&folder.file(0), true, PICTURES + 1);
+    s.app.allow_video();
+    s.app.show(clip.clone());
+    s.settle();
+    let player = match crate::video::Player::new(Default::default(), &clip, None, true) {
+        Ok(p) => p,
+        Err(e) => return eprintln!("no video here: {e}"),
+    };
+    s.app.set_silent();
+    s.app.act(Action::Info);
+    s.app.on_player(clip.clone(), Ok(player));
+    let begun = Instant::now();
+    while s.app.live.sound.iter().all(|v| *v < 0.4) {
+        assert!(begun.elapsed() < Duration::from_secs(10), "nothing is heard");
+        s.app.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(s.app.only_sound && s.app.error().is_none());
+    s.app.on_timer(Timer::Controls);
+    s.draw("only sound");
+    let (x, y) = s.app.layout.canvas.center();
+    s.app.on_mouse_move(x, y);
+    let parts = [Id::VideoBar, Id::Play, Id::Seek, Id::Mute];
+    assert!(parts.iter().all(|id| s.app.layout.rect(*id).is_some()));
+    assert!(s.app.layout.rect(Id::Draw).is_none());
+    s.draw("only sound controls");
+    let (x, y) = s.app.layout.rect(Id::Play).unwrap().center();
+    s.app.on_mouse_move(x, y);
+    s.app.on_mouse_down(x, y);
+    s.app.on_mouse_up(x, y);
+    assert!(!s.app.video.as_ref().unwrap().is_playing());
+    // All silent again.
+    s.settle();
+    assert_eq!(s.app.live.sound.iter().sum::<f32>(), 0.0);
+    for id in [Id::Slideshow, Id::Ocr, Id::ZoomLabel, Id::Fit, Id::Slider] {
+        assert!(s.app.layout.rect(id).is_none(), "{id:?}");
+    }
+    s.app.act(Action::MoreMenu);
+    let menu = s.app.menu.take().unwrap();
+    assert!(!menu.items.iter().any(|i| matches!(i.action, Action::Ocr | Action::Slideshow)));
+    // There is nothing others could look for.
+    let offers = |s: &mut Scene| {
+        let (x, y) = s.app.layout.canvas.center();
+        s.app.on_right_click(x, y);
+        let menu = s.app.menu.take().unwrap();
+        menu.items.iter().any(|i| i.action == Action::SearchMenu)
+    };
+    assert!(!offers(&mut s));
+    s.app.act(Action::Bars(Bars::Floating));
+    s.settle();
+    s.draw("only sound floating");
+    assert!(s.app.layout.rect(Id::Seek).is_some());
+    s.app.act(Action::Go(-1));
+    assert!(!s.app.only_sound && offers(&mut s));
+}
+
+#[test]
+fn damaged_pictures() {
+    // SAFETY: first COM call of this thread.
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let folder = Folder::new("damaged");
+    let good = std::fs::read(folder.file(1)).unwrap();
+    let f = decode::factory().unwrap();
+    // One that begins with something else and ends too early, and one that is
+    // not a picture at all.
+    let broken = folder.file(3);
+    let plan = crate::export::Plan {
+        path: broken.clone(),
+        turns: 0,
+        format: Format::Png,
+        quality: 0,
+        size: (1200, 500),
+        exif: false,
+        layer: None,
+    };
+    let from = crate::export::encode(&f, &plan, None, 64).unwrap().data;
+    let broken = broken.with_extension("png");
+    let mut damaged = b"the start of it is gone".to_vec();
+    damaged.extend(&from[..from.len() / 2]);
+    std::fs::write(&broken, damaged).unwrap();
+    let nothing = folder.0.join("nothing.jpg");
+    std::fs::write(&nothing, &good[100..5000]).unwrap();
+
+    let mut s = Scene::new_with(&folder.file(0), true, PICTURES + 2);
+    s.app.show(nothing);
+    s.wait(|a| a.error().is_some());
+    s.settle();
+    s.draw("damaged");
+    s.app.act(Action::MoreMenu);
+    let menu = s.app.menu.take().unwrap();
+    assert!(menu.items.iter().all(|i| i.action != Action::SearchMenu));
+    s.click(Id::Rescue);
+    s.wait(|a| !a.is_rescuing());
+    s.settle();
+    assert!(s.app.picture().is_none());
+
+    s.app.show(broken);
+    s.wait(|a| a.error().is_some());
+    s.settle();
+    s.click(Id::Rescue);
+    s.wait(|a| !a.is_rescuing());
+    s.settle();
+    assert!(s.app.picture().is_some() && s.app.unsaved());
+    assert!(s.app.layout.rect(Id::Rescue).is_none());
+    s.draw("damaged rescued");
+    // Never over the original.
+    s.app.effects.clear();
+    s.app.act(Action::Keep { copy: false });
+    s.wait(|a| a.effects.iter().any(|e| matches!(e, Effect::Save(_))));
+    let replaces = |e: &Effect| matches!(e, Effect::Save(s) if s.replace);
+    assert!(!s.app.effects.iter().any(replaces));
 }
 
 #[test]
@@ -776,6 +1225,7 @@ fn wheel_and_side_buttons() {
 
     s.app.act(Action::Settings);
     s.settle();
+    s.app.on_wheel(s.app.layout.settings.unwrap().center().0, 300.0, -99.0, false, false);
     s.click(Id::Wheel);
     s.draw("wheel switch");
     assert!(s.app.settings().wheel_leafs);
@@ -784,6 +1234,14 @@ fn wheel_and_side_buttons() {
     assert_eq!(s.app.index(), Some(4));
     s.app.on_wheel(x, y, 0.6, false, false);
     assert_eq!(s.app.index(), Some(3));
+
+    // Back to the gallery, forward to the picture again.
+    s.app.on_side_button(false);
+    assert!(!s.app.browsing && s.app.index() == Some(3));
+    s.app.on_side_button(true);
+    assert!(s.app.browsing);
+    s.app.on_side_button(false);
+    assert!(!s.app.browsing && s.app.index() == Some(3));
 }
 
 #[test]
@@ -922,6 +1380,35 @@ fn play_video(kind: Kind) {
     s.app.act(Action::Skip(1.0));
     assert!(matches!(s.app.text, TextScan::None) && s.app.panel.is_none());
 
+    // What it looks and sounds like is shown while it plays.
+    s.app.video.as_mut().unwrap().seek(0.3);
+    s.settle();
+    s.app.act(Action::PlayPause);
+    s.app.act(Action::Info);
+    let begun = Instant::now();
+    let mut seen = Vec::new();
+    while seen.len() < 3 {
+        assert!(begun.elapsed() < Duration::from_secs(10), "the charts stand still");
+        s.app.step();
+        let now = s.app.picture().and_then(|p| p.tones);
+        if now.is_some() && seen.last() != Some(&now) {
+            seen.push(now);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    s.draw(&format!("video live {kind:?}"));
+    // More room, more steps.
+    let narrow = s.app.layout.panel.unwrap();
+    s.app.on_mouse_move(narrow.x - 2.0, 400.0);
+    s.app.on_mouse_down(narrow.x - 2.0, 400.0);
+    s.app.on_mouse_move(narrow.x - 260.0, 400.0);
+    s.app.on_mouse_up(narrow.x - 260.0, 400.0);
+    assert!(s.app.layout.panel.unwrap().w > narrow.w + 200.0);
+    s.draw(&format!("video live wide {kind:?}"));
+    s.app.act(Action::PlayPause);
+    s.app.act(Action::Info);
+    s.settle();
+
     // The controls go when the pointer rests, even on them, or leaves the video.
     for bars in [Bars::Islands, Bars::Floating] {
         s.app.act(Action::Bars(bars));
@@ -962,6 +1449,30 @@ fn play_video(kind: Kind) {
     s.draw("controls away");
     s.app.act(Action::TrayToggle);
     s.app.act(Action::Bars(Bars::Islands));
+
+    // Over and over: the same one, or the next of the folder, which is the only one.
+    for repeat in [Repeat::One, Repeat::All] {
+        s.app.act(Action::Repeat);
+        assert_eq!(s.app.repeat, repeat);
+        s.app.video.as_mut().unwrap().seek(2.6);
+        s.settle();
+        s.app.video.as_mut().unwrap().play(true);
+        let begun = Instant::now();
+        while s.app.video.as_ref().is_some_and(|v| v.is_seeking() || v.time() > 1.0) {
+            assert!(begun.elapsed() < Duration::from_secs(10), "{repeat:?} does not go on");
+            s.app.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let begun = Instant::now();
+        while s.app.video.as_ref().is_some_and(|v| v.is_seeking() || v.time() < 0.1) {
+            assert!(begun.elapsed() < Duration::from_secs(10), "{repeat:?} stands still");
+            s.app.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        s.app.video.as_mut().unwrap().play(false);
+    }
+    s.app.act(Action::Repeat);
+    assert_eq!(s.app.repeat, Repeat::Off);
 
     // Its volume is its own from now on, another video begins with the usual one.
     s.app.volume = s.app.default_volume;
@@ -1032,6 +1543,15 @@ fn play_video(kind: Kind) {
     let (x, y) = s.app.layout.canvas.center();
     s.app.on_mouse_move(x, y);
     s.draw(&format!("video waits {kind:?}"));
+    // Not while one looks for a certain moment.
+    let seek = s.app.layout.rect(Id::Seek).unwrap().center();
+    s.app.on_mouse_move(seek.0, seek.1);
+    s.app.on_mouse_down(seek.0, seek.1);
+    assert!(!s.app.waits_for_start());
+    s.app.on_mouse_up(seek.0, seek.1);
+    assert!(s.app.waits_for_start());
+    s.settle();
+    s.app.on_mouse_move(x, y);
     s.app.on_mouse_down(x, y);
     s.app.on_mouse_up(x, y);
     assert!(s.app.video.as_ref().unwrap().is_playing() && !s.app.waits_for_start());
@@ -1178,6 +1698,58 @@ fn several_files() {
             s.app.dirty = false;
         }
     }
+}
+
+#[test]
+fn gallery_names_ranges_and_places() {
+    let folder = Folder::new("ranges");
+    let mut s = Scene::new(&folder.file(WHITE), true, Backdrop::Mica);
+    s.click(Id::Gallery);
+    s.wait(|a| a.gallery.loaded);
+    s.app.act(Action::First);
+    s.settle();
+
+    // Whoever stays on a picture learns its name.
+    let (x, y) = s.app.gallery.cell(2).center();
+    s.app.on_mouse_move(x, y);
+    assert_eq!(s.app.named, None);
+    s.app.on_timer(Timer::Name);
+    assert_eq!(s.app.named, Some(2));
+    s.draw("gallery name");
+
+    // With Shift, everything in between is picked, there and back.
+    s.app.shift = true;
+    let place = |s: &Scene, i: usize| s.app.gallery.cell(i).center();
+    let (from, far, near) = (place(&s, 2), place(&s, 9), place(&s, 6));
+    s.app.on_mouse_down(from.0, from.1);
+    for (at, count) in [(far, 8), (near, 5)] {
+        s.app.on_mouse_move(at.0, at.1);
+        assert_eq!(s.app.chosen_count(), count);
+    }
+    s.app.on_mouse_up(near.0, near.1);
+    s.app.shift = false;
+    assert!(s.app.browsing && s.app.chosen_count() == 5 && s.app.named.is_none());
+    s.settle();
+    s.draw("gallery range");
+    s.app.act(Action::Escape);
+
+    // Back from a picture, it is where it was.
+    let canvas = s.app.layout.canvas;
+    s.app.on_wheel(canvas.center().0, canvas.center().1, -2.0, false, true);
+    s.settle();
+    let i = s.app.gallery.visible(s.app.gallery.scroll).start + 1;
+    let before = s.app.gallery.cell(i).y;
+    let c = s.app.gallery.cell(i);
+    let at = (c.center().0, (c.bottom() - 6.0).max(canvas.y + 4.0));
+    s.app.on_mouse_move(at.0, at.1);
+    s.app.on_mouse_down(at.0, at.1);
+    s.app.on_mouse_up(at.0, at.1);
+    s.wait(|a| !a.browsing && a.picture().is_some());
+    s.settle();
+    s.click(Id::Gallery);
+    s.wait(|a| a.gallery.loaded);
+    s.settle();
+    assert!((s.app.gallery.cell(i).y - before).abs() < 1.0);
 }
 
 #[test]
@@ -1786,4 +2358,70 @@ fn gifs_move_in_the_filmstrip() {
     assert!(!waits(&s));
     s.app.act(Action::Autoplay);
     assert!(waits(&s));
+}
+
+/// Not run with the others: scrolls fast through the own pictures and tells what
+/// takes longer than a frame.
+#[test]
+#[ignore]
+fn scrolling_fast() {
+    let folder = Folder::new("fast");
+    let mut s = Scene::new(&folder.file(3), true, Backdrop::Mica);
+    let device = gfx::create_device(Kind::Hardware).unwrap();
+    let g = Gfx::new(Kind::Hardware, &device, crate::fonts().unwrap()).unwrap();
+    s.app.set_renderer(g);
+    s.app.open_gallery(Place::Home);
+    s.wait(|a| a.gallery.loaded);
+    s.app.size = (1646, 788);
+    s.app.zoom_gallery(44.0, None);
+    s.app.relayout();
+    let files = s.app.gallery.files().len();
+    let end = s.app.gallery.clamp(f32::MAX);
+    println!("{files} files, {end} high");
+    let mut worst: [Vec<f32>; 4] = Default::default();
+    let begun = Instant::now();
+    let mut n = 0;
+    while begun.elapsed() < Duration::from_secs(10) {
+        n += 1;
+        let mut times = [0.0f32; 4];
+        let mut timed = |i: usize, f: &mut dyn FnMut()| {
+            let t = Instant::now();
+            f();
+            times[i] = t.elapsed().as_secs_f32() * 1000.0;
+        };
+        // Bursts of the wheel with short rests, down and up again.
+        let (x, y) = s.app.layout.canvas.center();
+        if n % 90 < 60 {
+            let ticks = if n % 1200 < 800 { -3.0 } else { 3.0 };
+            timed(0, &mut || s.app.on_wheel(x, y, ticks, false, false));
+        }
+        timed(1, &mut || s.app.on_loaded());
+        timed(2, &mut || {
+            s.app.step();
+            s.app.on_timer(Timer::Moving);
+        });
+        timed(3, &mut || {
+            let mut g = s.app.gfx.take().unwrap();
+            g.begin(s.app.size, 96.0).unwrap();
+            s.app.paint(&g);
+            g.end(false).unwrap();
+            s.app.gfx = Some(g);
+        });
+        if times.iter().sum::<f32>() > 25.0 {
+            println!("{n} at {:.0}: {times:.1?}", s.app.gallery.scroll);
+        }
+        for (w, t) in worst.iter_mut().zip(times) {
+            w.push(t);
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    for (name, mut w) in ["wheel", "loaded", "step", "paint"].into_iter().zip(worst) {
+        w.sort_by(f32::total_cmp);
+        println!(
+            "{name}: middle {:.1}, 99% {:.1}, most {:.1}",
+            w[n / 2],
+            w[n * 99 / 100],
+            w[n - 1]
+        );
+    }
 }

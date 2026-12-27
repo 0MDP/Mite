@@ -31,6 +31,41 @@ impl Backdrop {
     }
 }
 
+/// Of the texts in the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Language {
+    /// That of Windows.
+    Auto,
+    English,
+    Russian,
+}
+
+impl Language {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::English, Self::Russian];
+
+    /// Whose dates go with it, if not the user's own.
+    pub fn locale(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::English => Some("en-US"),
+            Self::Russian => Some("ru-RU"),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::English => "en",
+            Self::Russian => "ru",
+        }
+    }
+}
+
+/// How large everything can be, in percent of what Windows asks for.
+pub const SCALES: [u8; 6] = [80, 90, 100, 110, 125, 150];
+/// The same for the texts alone, compared to everything else.
+pub const TEXT_SCALES: [u8; 5] = [90, 100, 110, 120, 130];
+
 /// Where the buttons around a picture are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Bars {
@@ -51,6 +86,28 @@ impl Bars {
     }
 }
 
+/// What happens when a video is over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Repeat {
+    Off,
+    /// The same one again.
+    One,
+    /// The next video of the folder, and after the last one the first.
+    All,
+}
+
+impl Repeat {
+    const ALL: [(&str, Self); 3] = [("off", Self::Off), ("one", Self::One), ("all", Self::All)];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::One,
+            Self::One => Self::All,
+            Self::All => Self::Off,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// Left, top, right, bottom in screen pixels.
@@ -58,6 +115,10 @@ pub struct Settings {
     pub maximized: bool,
     pub filmstrip: bool,
     pub backdrop: Backdrop,
+    pub language: Language,
+    /// Percent, one of `SCALES` and one of `TEXT_SCALES`.
+    pub ui_scale: u8,
+    pub text_scale: u8,
     /// Order and contents of the gallery.
     pub how: How,
     pub look: Look,
@@ -73,6 +134,7 @@ pub struct Settings {
     pub volumes: Vec<(PathBuf, f32)>,
     /// Videos start as soon as they are opened.
     pub autoplay: bool,
+    pub repeat: Repeat,
     pub muted: bool,
     /// The mouse wheel leafs through the pictures and zooms with Ctrl, instead
     /// of the other way round.
@@ -118,6 +180,9 @@ impl Default for Settings {
             maximized: false,
             filmstrip: true,
             backdrop: Backdrop::Mica,
+            language: Language::Auto,
+            ui_scale: 100,
+            text_scale: 100,
             how: How::default(),
             look: Look { river: true, size: SIZE },
             film_h: FILM_H,
@@ -126,6 +191,7 @@ impl Default for Settings {
             volume: 0.8,
             volumes: Vec::new(),
             autoplay: true,
+            repeat: Repeat::Off,
             muted: false,
             wheel_leafs: false,
             glow: true,
@@ -182,6 +248,18 @@ impl Settings {
                     let known = Backdrop::ALL.into_iter().find(|b| b.name() == value);
                     s.backdrop = known.unwrap_or(s.backdrop);
                 }
+                "language" => {
+                    let known = Language::ALL.into_iter().find(|l| l.name() == value);
+                    s.language = known.unwrap_or(s.language);
+                }
+                "scale" => {
+                    let known = value.parse().ok().filter(|v| SCALES.contains(v));
+                    s.ui_scale = known.unwrap_or(s.ui_scale);
+                }
+                "text-scale" => {
+                    let known = value.parse().ok().filter(|v| TEXT_SCALES.contains(v));
+                    s.text_scale = known.unwrap_or(s.text_scale);
+                }
                 "sort" => s.how.sort = named(&SORTS, value).unwrap_or(s.how.sort),
                 "descending" => s.how.descending = value == "1",
                 "group" => s.how.group = named(&GROUPS, value).unwrap_or(s.how.group),
@@ -214,6 +292,7 @@ impl Settings {
                     s.volumes.extend(own.and_then(|(v, path)| Some((path.into(), volume(v)?))));
                 }
                 "autoplay" => s.autoplay = value == "1",
+                "repeat" => s.repeat = named(&Repeat::ALL, value).unwrap_or(s.repeat),
                 "muted" => s.muted = value == "1",
                 "exclude" if !value.is_empty() => s.excluded.push(value.into()),
                 "recent" if s.recent.len() < MAX_RECENT => s.recent.push(value.into()),
@@ -253,6 +332,8 @@ impl Settings {
         out += &format!("maximized={}\n", u8::from(self.maximized));
         out += &format!("filmstrip={}\n", u8::from(self.filmstrip));
         out += &format!("backdrop={}\n", self.backdrop.name());
+        out += &format!("language={}\n", self.language.name());
+        out += &format!("scale={}\ntext-scale={}\n", self.ui_scale, self.text_scale);
         out += &format!("sort={}\n", name_of(&SORTS, self.how.sort));
         out += &format!("descending={}\n", u8::from(self.how.descending));
         out += &format!("group={}\n", name_of(&GROUPS, self.how.group));
@@ -271,6 +352,7 @@ impl Settings {
         out += &format!("ask-delete={}\n", u8::from(self.ask_delete));
         out += &format!("volume={}\nmuted={}\n", self.volume, u8::from(self.muted));
         out += &format!("autoplay={}\n", u8::from(self.autoplay));
+        out += &format!("repeat={}\n", name_of(&Repeat::ALL, self.repeat));
         out += &format!("glow={}\n", u8::from(self.glow));
         out += &format!("rounded={}\n", u8::from(self.rounded));
         out += &format!("bars={}\n", self.bars.name());
@@ -309,6 +391,9 @@ mod tests {
                 maximized: true,
                 filmstrip: false,
                 backdrop,
+                language: Language::Russian,
+                ui_scale: 125,
+                text_scale: 90,
                 how,
                 look,
                 film_h: 123.5,
@@ -317,6 +402,7 @@ mod tests {
                 volume: 0.25,
                 volumes: vec![("D:\\a|b=c.mp4".into(), 0.5), ("D:\\d.mkv".into(), 0.0)],
                 autoplay: false,
+                repeat: Repeat::All,
                 muted: true,
                 wheel_leafs: true,
                 glow: false,
@@ -340,7 +426,7 @@ mod tests {
 
     #[test]
     fn damaged_files_are_harmless() {
-        let text = "window=1,2,x\nwindow=9,9,1,1\nbackdrop=glass\nnonsense\n=\nsize=NaN\nfilm-size=9\npanel-size=9\nsort=x\nvolume=7\nvolume-of=x|a\nvolume-of=1\nexclude=\nformats=,+,x\n";
+        let text = "window=1,2,x\nwindow=9,9,1,1\nbackdrop=glass\nnonsense\nlanguage=xx\nscale=101\ntext-scale=999\n=\nsize=NaN\nfilm-size=9\npanel-size=9\nsort=x\nvolume=7\nvolume-of=x|a\nvolume-of=1\nexclude=\nformats=,+,x\n";
         assert_eq!(Settings::parse(text), Settings::default());
     }
 }

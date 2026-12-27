@@ -12,6 +12,7 @@ mod app;
 mod cast;
 mod catalog;
 mod decode;
+mod drawing;
 mod export;
 mod field;
 mod folder;
@@ -22,12 +23,14 @@ mod loader;
 mod ocr;
 mod paint;
 mod remembered;
+mod rescue;
 #[cfg(test)]
 mod scenes;
 mod search;
 mod settings;
 mod shell;
 mod sizes;
+mod sound;
 mod strip;
 mod trace;
 mod ui;
@@ -104,7 +107,7 @@ fn run(path: Option<PathBuf>) -> Result<()> {
 
     let theme = paint::Theme { dark, accent: shell::accent(dark), mica };
     let maximized = settings.maximized;
-    let mut app = app::App::new(loader, i18n::strings(), theme, settings);
+    let mut app = app::App::new(loader, i18n::strings(settings.language), theme, settings);
     app.expect(first);
     match path {
         Some(p) => app.open(p),

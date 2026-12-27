@@ -11,7 +11,7 @@
 - **GIFs and videos** play in place.
 - **On a TV.** Google Cast and DLNA, straight from your computer.
 - **Visual search** with Google, Yandex or Bing, in your browser.
-- English and Russian.
+- English and Russian, and everything or only the texts as large as you like.
 
 Mite is young. Expect rough edges.
 
@@ -38,12 +38,16 @@ AVIF, RAW and some videos may need an extension from the Microsoft Store.
 | `R`, `Shift+R` | rotate |
 | `F`, `F5` | full screen, slideshow |
 | `G`, `Ctrl+F` | gallery, search |
-| `Ctrl`+click | pick several files in the gallery |
+| Side buttons of the mouse | back to the gallery, forward to the picture |
+| `Ctrl`+click, `Shift`+drag | pick several files in the gallery, everything in between |
 | `Ctrl`+wheel on the filmstrip | larger or smaller thumbnails (or drag its handle) |
 | `Ctrl+S` | save in another format or size |
 | `Delete`, `Ctrl+Z` | move to the Recycle Bin, bring back |
 | `Ctrl+L` | type or paste the path of a folder |
+| `B` | draw on the picture; `Ctrl`+drag moves it meanwhile, `Esc` twice discards the drawing |
+| `Ctrl+Z`, `Ctrl+Y` | while drawing: take back a line, bring it back |
 | `T`, `I`, `O` | filmstrip, information, text in the picture or video frame |
+| `L` | repeat a video, all videos of the folder, or nothing |
 | `H` | hide or show the floating bar |
 | `Ctrl+,` | settings |
 

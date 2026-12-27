@@ -114,3 +114,41 @@
   way round. Selected ones are marked with a rounded square.
 - Menus: a submenu closes when the pointer goes elsewhere, and other items light up
   while it is open.
+- Drawing on a picture: a button in its lower left corner unfolds a brush, a
+  marker, a laser pointer whose trail fades, an eraser for what was drawn,
+  thickness and colours. Every step can be undone. A bright button at the top
+  saves the picture with the drawing: over the original (which goes to the Recycle
+  Bin), as a copy or in another format. Closing asks if something is not saved.
+- Damaged pictures: a large icon, the reason, and a button that tries to recover
+  what is left of a JPEG or PNG. The result can only be saved as a copy.
+- Videos without a picture play like others, with controls, and say so.
+- File info: while a video plays, the chart of its colours follows it, and another
+  one shows how loud which notes are.
+- Gallery: scrolling fast through thousands of files no longer stops for moments.
+- Gallery: coming back from a file, it is at the same place as before.
+- Gallery: the name of a file appears if the pointer rests on it.
+- Gallery: dragging with `Shift` picks everything between two files.
+- Gallery: the marks of videos are centred, and get smaller and closer to the
+  corner with small thumbnails.
+- New icons for fitting the picture into the window and for saving.
+- Drawing: the button that opens the tools has the shape and the place of the one
+  below it, and is only there while the pointer is on the picture. The thickness
+  has a number. `Ctrl+C` copies the picture with the drawing, and `Esc` forgets
+  the drawing after asking; a second `Esc` confirms.
+- The buttons for saving have a label and let some of the window's colour through.
+- Videos can be repeated (`L`): the same one, or all videos of the folder. Their
+  controls lie on one plate, in three groups.
+- Videos that wait for being started hide the sign for that while one seeks.
+- Visual search is not offered for damaged pictures and files with only sound.
+- File info: both charts have a heading and labels, a wider panel shows more steps
+  instead of wider ones, and where all three colours meet, the chart is grey.
+- Gallery: the marks of videos are of the same size on all pictures. Without room
+  for the length, the mark is in the middle of the picture.
+- A single file has no buttons for the filmstrip and the slideshow. Files with
+  only sound have none for the slideshow, text recognition and zooming either.
+- The buttons on the side of the mouse lead from a picture back to the gallery,
+  and forward to that picture again.
+- Drawing: closing the tools asks before the drawing is forgotten. That question
+  and the one when the window is closed go to the picture they are about, for one
+  after the other.
+- Settings: the language, the size of everything and the size of the texts.

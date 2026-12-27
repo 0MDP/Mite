@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::{Action, App, Drag, Effect, MenuItem};
+use crate::drawing::Layer;
 use crate::export::{self, Format, Plan, Ready, Sample};
 use crate::field::{Edit, Field};
 use crate::gfx::{Symbol, Texture};
@@ -34,6 +35,8 @@ pub enum Step {
 pub struct Export {
     pub path: PathBuf,
     turns: u8,
+    /// What was drawn on it.
+    pub(super) layer: Option<Layer>,
     /// The picture as it is: its size when upright, in bytes, and its format.
     pub from: (u32, u32),
     pub bytes: u64,
@@ -79,6 +82,7 @@ impl Export {
         Plan {
             path: self.path.clone(),
             turns: self.turns,
+            layer: self.layer.clone(),
             format: self.format,
             // Makes no difference elsewhere, so nothing has to be done again.
             quality: if self.format == Format::Jpeg { self.quality } else { 0 },
@@ -95,7 +99,9 @@ impl Export {
     /// Whether saving takes the place of the original. Files with several
     /// pictures inside would lose the others.
     pub fn replaces(&self) -> bool {
-        Format::of(self.was) == Some(self.format) && self.ready.as_ref().is_none_or(|r| r.single())
+        let rescued = self.layer.as_ref().is_some_and(|l| l.0.base.is_some());
+        let single = self.ready.as_ref().is_none_or(|r| r.single());
+        Format::of(self.was) == Some(self.format) && single && !rescued
     }
 
     pub fn percent(&self, percent: u8) -> (u32, u32) {
@@ -142,13 +148,10 @@ impl App {
         if self.is_video() {
             return;
         }
-        let format = match was {
-            // Few colours or transparency, as likely as not.
-            "GIF" | "ICO" => Format::Png,
-            _ => Format::of(was).unwrap_or(Format::Jpeg),
-        };
+        let format = Format::suited(was);
         let mut e = Export {
             turns: self.turns.get(&path).copied().unwrap_or(0),
+            layer: self.layer(),
             path,
             from,
             bytes,
@@ -204,6 +207,7 @@ impl App {
     }
 
     pub(super) fn on_encoded(&mut self, plan: Plan, sample: Result<Sample, String>) {
+        let Some(sample) = self.on_kept(&plan, sample) else { return };
         let Some(e) = &mut self.export else { return };
         if plan.path != e.path || plan.turns != e.turns {
             return;
@@ -305,7 +309,9 @@ impl App {
     pub fn on_saved(&mut self, from: PathBuf, to: Option<PathBuf>) {
         self.saving = false;
         self.dirty = true;
-        let Some(to) = to else { return };
+        let kept = self.board.is_keeping();
+        let drawn = kept || self.export.as_ref().is_some_and(|e| e.layer.is_some());
+        let Some(to) = to else { return self.board.stop_keeping() };
         self.end_export();
         if from == to {
             // The turn is part of the file now.
@@ -316,8 +322,16 @@ impl App {
             self.forget_text();
             self.view.fit = true;
         }
+        let here = !self.browsing && self.current.as_ref() == Some(&from);
+        if drawn {
+            self.after_saving(&from, &to);
+        }
         let name = to.file_name().unwrap_or_default().to_string_lossy().into_owned();
         self.notify(&format!("{}: {name}", self.s.saved));
+        if drawn && here {
+            // The original is as it was; one wants to see what one has drawn.
+            self.show(to);
+        }
         self.forget_lists();
         self.refresh();
         self.load();

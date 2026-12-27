@@ -16,6 +16,7 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, HSTRING, Interface, PWSTR, Result, w};
 
 use crate::decode::{self, Orientation, Pixels};
+use crate::drawing::{self, Layer};
 
 /// Longer side of what is shown before saving, and of what is enlarged there.
 pub const SHOWN: u32 = 1400;
@@ -49,6 +50,15 @@ impl Format {
             Self::Png => "png",
             Self::Tiff => "tif",
             Self::Bmp => "bmp",
+        }
+    }
+
+    /// What a picture in the format of this name is best saved as.
+    pub fn suited(name: &str) -> Self {
+        match name {
+            // Few colours or transparency, as likely as not.
+            "GIF" | "ICO" => Self::Png,
+            _ => Self::of(name).unwrap_or(Self::Jpeg),
         }
     }
 
@@ -88,12 +98,15 @@ pub struct Plan {
     pub size: (u32, u32),
     /// Keep what the camera wrote.
     pub exif: bool,
+    /// What was drawn on it.
+    pub layer: Option<Layer>,
 }
 
 /// The pixels to be written: upright and in the right size.
 struct Upright {
     path: PathBuf,
     turns: u8,
+    layer: Option<Layer>,
     pixels: Pixels,
     opaque: bool,
     profile: Option<Vec<u8>>,
@@ -109,7 +122,8 @@ pub struct Ready(Arc<Upright>);
 impl Ready {
     pub fn suits(&self, plan: &Plan) -> bool {
         let r = &self.0;
-        r.path == plan.path && r.turns == plan.turns && (r.pixels.w, r.pixels.h) == plan.size
+        let same = r.path == plan.path && r.turns == plan.turns && r.layer == plan.layer;
+        same && (r.pixels.w, r.pixels.h) == plan.size
     }
 
     pub fn single(&self) -> bool {
@@ -184,6 +198,11 @@ pub fn encode(
     run().map_err(|e: windows::core::Error| e.message())
 }
 
+/// The picture with everything that is on it, not yet as a file.
+pub fn flat(f: &IWICImagingFactory, plan: &Plan) -> Result<Pixels> {
+    load(f, plan).map(|from| from.pixels)
+}
+
 /// Pixels as a JPEG, for somebody who does not get the file itself.
 pub fn jpeg(
     f: &IWICImagingFactory,
@@ -193,10 +212,25 @@ pub fn jpeg(
 ) -> Result<Vec<u8>> {
     let path = PathBuf::new();
     let size = (pixels.w, pixels.h);
-    let plan =
-        Plan { path: path.clone(), turns: 0, format: Format::Jpeg, quality, size, exif: false };
-    let opaque = is_opaque(&pixels);
-    let from = Upright { path, turns: 0, pixels, opaque, profile, dpi: (96.0, 96.0), single: true };
+    let plan = Plan {
+        path: path.clone(),
+        turns: 0,
+        format: Format::Jpeg,
+        quality,
+        size,
+        exif: false,
+        layer: None,
+    };
+    let from = Upright {
+        path,
+        turns: 0,
+        layer: None,
+        opaque: is_opaque(&pixels),
+        pixels,
+        profile,
+        dpi: (96.0, 96.0),
+        single: true,
+    };
     write(f, &plan, &from)
 }
 
@@ -205,6 +239,25 @@ fn is_opaque(p: &Pixels) -> bool {
 }
 
 fn load(f: &IWICImagingFactory, plan: &Plan) -> Result<Upright> {
+    let layer = plan.layer.as_ref().map(|l| &l.0);
+    if let Some(base) = layer.and_then(|l| l.base.as_ref()) {
+        let size = (base.pixels.w, base.pixels.h);
+        let how = base.orientation.rotated(plan.turns);
+        let src = decode::source(f, &base.pixels)?;
+        let mut pixels = decode::resized(f, &src, how.apply_size(plan.size))?.oriented(how);
+        drawing::draw_on(f, &mut pixels, &layer.unwrap().strokes, size, how)?;
+        return Ok(Upright {
+            path: plan.path.clone(),
+            turns: plan.turns,
+            layer: plan.layer.clone(),
+            opaque: is_opaque(&pixels),
+            pixels,
+            profile: base.profile.clone(),
+            dpi: (96.0, 96.0),
+            // Never takes the place of the file it was found in.
+            single: false,
+        });
+    }
     let d = decode::open(f, &plan.path)?;
     // SAFETY: plain COM calls on live objects.
     let (container, count) = unsafe { (d.GetContainerFormat()?, d.GetFrameCount()?) };
@@ -215,13 +268,17 @@ fn load(f: &IWICImagingFactory, plan: &Plan) -> Result<Upright> {
     if u32::try_from(u64::from(want.0) * u64::from(want.1) * 4).is_err() {
         return Err(E_OUTOFMEMORY.into());
     }
-    let pixels = decode::resized(f, &src, want)?.oriented(how);
+    let mut pixels = decode::resized(f, &src, want)?.oriented(how);
+    if let Some(layer) = layer {
+        drawing::draw_on(f, &mut pixels, &layer.strokes, decode::size_of(&src)?, how)?;
+    }
     let (mut x, mut y) = (0.0, 0.0);
     // SAFETY: both pointers are valid for the call.
     let known = unsafe { src.GetResolution(&mut x, &mut y) }.is_ok() && x > 1.0 && y > 1.0;
     Ok(Upright {
         path: plan.path.clone(),
         turns: plan.turns,
+        layer: plan.layer.clone(),
         opaque: is_opaque(&pixels),
         pixels,
         profile: decode::profile(f, &frame),
@@ -364,6 +421,7 @@ mod tests {
         Upright {
             path: path.to_owned(),
             turns: 0,
+            layer: None,
             pixels: Pixels { w, h, data },
             opaque,
             profile: None,
@@ -393,6 +451,7 @@ mod tests {
                     quality: 95,
                     size: (80, 40),
                     exif: true,
+                    layer: None,
                 };
                 std::fs::write(&path, write(&f, &plan, &upright(&path, opaque)).unwrap()).unwrap();
                 let d = decode::decode(&f, &path, None).unwrap();
@@ -442,6 +501,7 @@ mod tests {
             quality: 40,
             size,
             exif: false,
+            layer: None,
         };
         let plain = write(&f, &plan, &upright(&path, true)).unwrap();
         let mut file = plain[..2].to_vec();

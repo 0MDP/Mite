@@ -3,10 +3,11 @@
 //! The swap chain has an alpha channel: wherever nothing is drawn, the Mica
 //! backdrop that DWM paints behind the window shows through.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -21,6 +22,7 @@ use windows::core::{IUnknown, Interface, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::decode::Pixels;
+use crate::drawing::{self, Stroke};
 use crate::ui::Rect;
 
 pub type Color = D2D1_COLOR_F;
@@ -112,6 +114,18 @@ pub enum Symbol {
     Camera,
     Dimensions,
     Google,
+    Fit,
+    Broken,
+    Save,
+    Draw,
+    Brush,
+    Marker,
+    Eraser,
+    Laser,
+    Thickness,
+    Palette,
+    RepeatAll,
+    RepeatOne,
 }
 
 impl Symbol {
@@ -180,6 +194,18 @@ impl Symbol {
             Self::Camera => '\u{E722}',
             Self::Dimensions => '\u{E799}',
             Self::Google => '\u{E774}',
+            Self::Fit => '\u{E9A6}',
+            Self::Broken => '\u{E7BA}',
+            Self::Save => '\u{E74E}',
+            Self::Draw => '\u{EC87}',
+            Self::Brush => '\u{E70F}',
+            Self::Marker => '\u{E7E6}',
+            Self::Eraser => '\u{E75C}',
+            Self::Laser => '\u{E945}',
+            Self::Thickness => '\u{EDA8}',
+            Self::Palette => '\u{E790}',
+            Self::RepeatAll => '\u{E8EE}',
+            Self::RepeatOne => '\u{E8ED}',
         }
     }
 }
@@ -325,11 +351,33 @@ pub enum Align {
 
 pub struct Fonts {
     factory: IDWriteFactory,
-    formats: Vec<(Font, IDWriteTextFormat)>,
+    windows_11: bool,
+    /// How large texts are, and what that comes to.
+    scale: Cell<f32>,
+    formats: RefCell<Formats>,
 }
+
+type Formats = Vec<(Font, IDWriteTextFormat)>;
 
 impl Fonts {
     pub fn new(windows_11: bool) -> Result<Self> {
+        // SAFETY: plain COM call.
+        let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let formats = RefCell::new(Self::formats(&factory, windows_11, 1.0)?);
+        Ok(Self { factory, windows_11, scale: Cell::new(1.0), formats })
+    }
+
+    /// Makes texts larger or smaller, but not the icons.
+    fn set_scale(&self, scale: f32) {
+        if self.scale.get() != scale
+            && let Ok(formats) = Self::formats(&self.factory, self.windows_11, scale)
+        {
+            *self.formats.borrow_mut() = formats;
+            self.scale.set(scale);
+        }
+    }
+
+    fn formats(factory: &IDWriteFactory, windows_11: bool, scale: f32) -> Result<Formats> {
         let (text, icons) = if windows_11 {
             (w!("Segoe UI Variable Text"), w!("Segoe Fluent Icons"))
         } else {
@@ -339,7 +387,6 @@ impl Fonts {
         let strong = DWRITE_FONT_WEIGHT_SEMI_BOLD;
         // SAFETY: plain COM calls on live objects.
         unsafe {
-            let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let make = |family: PCWSTR, weight, size| -> Result<IDWriteTextFormat> {
                 let f = factory.CreateTextFormat(
                     family,
@@ -364,6 +411,7 @@ impl Fonts {
             // the middle and below any icon next to them. Here the middle of the
             // letters is centred: half the height of an "x", or of a capital.
             let label = |weight, size: f32, middle: f32| {
+                let size = size * scale;
                 let f = make(text, weight, size)?;
                 let line = size * 1.36;
                 let baseline = line / 2.0 + size * middle;
@@ -371,7 +419,7 @@ impl Fonts {
                 Ok::<_, windows::core::Error>(f)
             };
             let (small, capital) = (0.25, 0.35);
-            let formats = vec![
+            Ok(vec![
                 (Font::Body, label(normal, 14.0, small)?),
                 (Font::Strong, label(strong, 14.0, small)?),
                 (Font::Caption, label(normal, 12.0, small)?),
@@ -383,13 +431,13 @@ impl Fonts {
                 (Font::Icon, make(icons, normal, 16.0)?),
                 (Font::IconCaption, make(icons, normal, 10.0)?),
                 (Font::IconHuge, make(icons, normal, 44.0)?),
-            ];
-            Ok(Self { factory, formats })
+            ])
         }
     }
 
-    fn get(&self, font: Font) -> &IDWriteTextFormat {
-        &self.formats.iter().find(|(f, _)| *f == font).expect("every font is created").1
+    fn get(&self, font: Font) -> IDWriteTextFormat {
+        let formats = self.formats.borrow();
+        formats.iter().find(|(f, _)| *f == font).expect("every font is created").1.clone()
     }
 }
 
@@ -405,6 +453,8 @@ pub struct Gfx {
     pub device: ID3D11Device,
     /// Scratch space for text, to avoid an allocation per label.
     text: RefCell<Vec<u16>>,
+    /// The lines of a drawing, which only change when somebody draws.
+    traces: RefCell<HashMap<usize, (Arc<Stroke>, ID2D1PathGeometry)>>,
     /// Those used so far, in white or black.
     symbols: RefCell<HashMap<(Symbol, [u8; 3]), ID2D1Bitmap1>>,
     size: (u32, u32),
@@ -457,6 +507,7 @@ impl Gfx {
                 kind,
                 device: d3d.clone(),
                 text: RefCell::default(),
+                traces: RefCell::default(),
                 symbols: RefCell::default(),
                 size: (0, 0),
             })
@@ -537,6 +588,12 @@ impl Gfx {
         unsafe { self.ctx.FillEllipse(&e, self.paint(c)) }
     }
 
+    pub fn ring(&self, (x, y): (f32, f32), r: f32, width: f32, c: Color) {
+        let e = D2D1_ELLIPSE { point: Vector2 { x, y }, radiusX: r, radiusY: r };
+        // SAFETY: plain COM calls on live objects.
+        unsafe { self.ctx.DrawEllipse(&e, self.paint(c), width, None::<&ID2D1StrokeStyle>) }
+    }
+
     /// Connected lines with soft ends and corners.
     pub fn lines(&self, points: &[(f32, f32)], width: f32, c: Color) {
         let at = |(x, y): (f32, f32)| Vector2 { x, y };
@@ -557,6 +614,36 @@ impl Gfx {
         };
         // Only fails when memory or the device is gone; `end` reports that.
         let _ = draw();
+    }
+
+    /// Lines of a drawing, in the units of the current transformation.
+    pub fn strokes(&self, all: &[Arc<Stroke>], current: Option<&Stroke>) {
+        let mut made = self.traces.borrow_mut();
+        // Nobody else has these any more.
+        made.retain(|_, (s, _)| Arc::strong_count(s) > 1);
+        for s in all {
+            let path = match made.get(&(Arc::as_ptr(s) as usize)) {
+                Some((_, path)) => path.clone(),
+                None => {
+                    let Ok(path) = drawing::trace(&self.d2d, &s.points) else { continue };
+                    made.insert(Arc::as_ptr(s) as usize, (s.clone(), path.clone()));
+                    path
+                }
+            };
+            self.trace(&path, s);
+        }
+        if let Some(s) = current
+            && let Ok(path) = drawing::trace(&self.d2d, &s.points)
+        {
+            self.trace(&path, s);
+        }
+    }
+
+    fn trace(&self, path: &ID2D1PathGeometry, s: &Stroke) {
+        let [red, green, blue, a] = s.color;
+        let brush = self.paint(rgba(red, green, blue, a));
+        // SAFETY: plain COM call on live objects.
+        unsafe { self.ctx.DrawGeometry(path, brush, s.width, &self.round) }
     }
 
     /// Colour `c` that fades out smoothly.
@@ -879,6 +966,8 @@ impl Gfx {
         if r.w <= 0.0 {
             return;
         }
+        // Clipped at the sides only: a line may be a little lower than its letters.
+        let r = r.inset_xy(0.0, -6.0);
         let format = self.fonts.get(font);
         let align = match align {
             Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -893,7 +982,7 @@ impl Gfx {
             let _ = format.SetTextAlignment(align);
             self.ctx.DrawText(
                 &buf,
-                format,
+                &format,
                 &rect_f(r),
                 self.paint(c),
                 D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
@@ -931,13 +1020,18 @@ impl Gfx {
         }
     }
 
+    /// Makes texts larger or smaller, here and wherever else these fonts are used.
+    pub fn scale_text(&self, scale: f32) {
+        self.fonts.set_scale(scale);
+    }
+
     pub fn text_width(&self, s: &str, font: Font) -> f32 {
         let s: Vec<u16> = s.encode_utf16().collect();
         let mut m = DWRITE_TEXT_METRICS::default();
         // SAFETY: plain COM calls on live objects.
         unsafe {
             let layout =
-                self.fonts.factory.CreateTextLayout(&s, self.fonts.get(font), 10_000.0, 100.0);
+                self.fonts.factory.CreateTextLayout(&s, &self.fonts.get(font), 10_000.0, 100.0);
             let _ = layout.and_then(|l| l.GetMetrics(&mut m));
         }
         m.widthIncludingTrailingWhitespace.ceil()
@@ -975,6 +1069,14 @@ impl Gfx {
         unsafe { self.ctx.SetTransform(m) }
     }
 
+    /// Draws something smaller or larger; the point `at` stays where it is.
+    pub fn scaled(&self, k: f32, at: (f32, f32), draw: impl FnOnce()) {
+        let (x, y) = (at.0 * (1.0 - k), at.1 * (1.0 - k));
+        self.transform(&Matrix3x2 { m11: k, m12: 0.0, m21: 0.0, m22: k, m31: x, m32: y });
+        draw();
+        self.transform(&Matrix3x2::identity());
+    }
+
     /// Runs `draw` with everything outside the rounded rectangle cut off.
     pub fn clipped(&self, r: Rect, radius: f32, draw: impl FnOnce()) {
         // SAFETY: push and pop are balanced; the geometry outlives the layer.
@@ -1005,6 +1107,41 @@ impl Gfx {
     }
 
     // The methods below may only be called in between frames.
+
+    /// Some of the pixels of a bitmap, unchanged, as a tiny picture.
+    pub fn sampled(&self, from: &ID2D1Bitmap1, side: u32) -> Result<Pixels> {
+        // SAFETY: plain COM calls on live objects. `Map` gives access to `h` rows
+        // of `pitch` bytes until `Unmap`.
+        unsafe {
+            let s = from.GetSize();
+            let k = (side as f32 / s.width.max(s.height)).min(1.0);
+            let (w, h) = (((s.width * k) as u32).max(1), ((s.height * k) as u32).max(1));
+            let size = D2D_SIZE_U { width: w, height: h };
+            let props = bitmap_props(D2D1_BITMAP_OPTIONS_TARGET, 96.0);
+            let small = self.ctx.CreateBitmap(size, None, 0, &props)?;
+            self.ctx.SetTarget(&small);
+            self.ctx.SetDpi(96.0, 96.0);
+            self.ctx.BeginDraw();
+            self.ctx.SetTransform(&Matrix3x2::identity());
+            let to = rect_f(Rect::new(0.0, 0.0, w as f32, h as f32));
+            let near = D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+            self.ctx.DrawBitmap(&from.cast::<ID2D1Bitmap>()?, Some(&to), 1.0, near, None, None);
+            let drawn = self.ctx.EndDraw(None, None);
+            self.ctx.SetTarget(None::<&ID2D1Image>);
+            drawn?;
+            let options = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+            let copy = self.ctx.CreateBitmap(size, None, 0, &bitmap_props(options, 96.0))?;
+            copy.CopyFromBitmap(None, &small.cast::<ID2D1Bitmap>()?, None)?;
+            let map = copy.Map(D2D1_MAP_OPTIONS_READ)?;
+            let mut data = Vec::with_capacity(w as usize * h as usize * 4);
+            for y in 0..h as usize {
+                let row = map.bits.add(y * map.pitch as usize);
+                data.extend_from_slice(std::slice::from_raw_parts(row, w as usize * 4));
+            }
+            copy.Unmap()?;
+            Ok(Pixels { w, h, data })
+        }
+    }
 
     /// Uploads a picture and converts it to sRGB on the GPU if it has a profile.
     pub fn upload(&self, p: Pixels, profile: Option<Vec<u8>>) -> Result<Texture> {

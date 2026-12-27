@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -19,6 +19,7 @@ use crate::export::{self, Plan, Ready, Sample};
 use crate::folder::{self, Entry};
 use crate::ocr;
 use crate::remembered;
+use crate::rescue::{self, Rescued};
 use crate::search::{self, Engine};
 use crate::shell;
 use crate::sizes::{self, Sizes};
@@ -73,10 +74,14 @@ pub enum Job {
     Full(PathBuf),
     /// Decode for the clipboard, with this many extra quarter turns.
     Copy(PathBuf, u8),
+    /// The same with what was drawn on it.
+    CopyDrawn(Plan),
     Exif(PathBuf),
     /// Write a picture into memory, from pixels that may be there already.
     /// The last one is the longer side of what is to be shown.
     Encode(Plan, Option<Ready>, u32),
+    /// Get what is left out of a damaged picture.
+    Rescue(PathBuf),
     Ocr(PathBuf, u8),
     /// Read the text on a frame of a video, turned this often.
     OcrFrame(Shot, u8),
@@ -109,8 +114,10 @@ pub enum Done {
         result: Result<Decoded, String>,
     },
     Copy(PathBuf, u8, Option<Pixels>),
+    CopyDrawn(Plan, Option<Pixels>),
     Exif(PathBuf, Exif),
     Encode(Plan, Result<Sample, String>),
+    Rescue(PathBuf, Option<Rescued>),
     Ocr(PathBuf, u8, Result<Vec<ocr::Line>, String>),
     OcrFrame(Shot, Result<Vec<ocr::Line>, String>),
     /// With the address of the page that begins the search.
@@ -137,6 +144,8 @@ pub enum Done {
         path: PathBuf,
         side: i32,
         pixels: Option<Pixels>,
+        /// How bright it is along its edges, 0 to 1.
+        edge: f32,
         length: Option<f64>,
     },
     /// None if it does not move.
@@ -170,6 +179,8 @@ struct Shared {
     sizes: Mutex<Option<Sizes>>,
     done: Mutex<Vec<Done>>,
     hwnd: AtomicIsize,
+    /// The window has been told about what is in `done`.
+    told: AtomicBool,
     screen: (u32, u32),
 }
 
@@ -187,7 +198,10 @@ impl Shared {
         let q = self.queue(&job);
         let mut jobs = q.jobs.lock().unwrap();
         // Asking again for a waiting job only changes its place in the queue.
-        if let Some(i) = jobs.iter().position(|j| *j == job) {
+        // Thumbnails come by the thousand, and never twice.
+        let single = matches!(job, Job::Thumb(..)) && !front;
+        let waiting = if single { None } else { jobs.iter().position(|j| *j == job) };
+        if let Some(i) = waiting {
             if !front {
                 return;
             }
@@ -204,7 +218,9 @@ impl Shared {
     fn finish(&self, done: Done) {
         self.done.lock().unwrap().push(done);
         let hwnd = self.hwnd.load(Ordering::Acquire);
-        if hwnd != 0 {
+        // One message is enough for all there is. Windows delivers these before
+        // everything else, so that many would hold up the mouse and drawing.
+        if hwnd != 0 && !self.told.swap(true, Ordering::AcqRel) {
             // SAFETY: posting to a window that is gone fails harmlessly.
             let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_LOADED, WPARAM(0), LPARAM(0)) };
         }
@@ -225,6 +241,7 @@ impl Loader {
             sizes: Mutex::default(),
             done: Mutex::default(),
             hwnd: AtomicIsize::new(0),
+            told: AtomicBool::new(false),
             screen,
         });
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -256,7 +273,8 @@ impl Loader {
                         // Only asked for once.
                         let first = side <= THUMBS[0] && folder::is_video(&path);
                         let length = if first { shell::duration(&path) } else { None };
-                        s.finish(Done::Thumb { path, side, pixels, length });
+                        let edge = pixels.as_ref().map_or(0.0, |p| p.edge_brightness());
+                        s.finish(Done::Thumb { path, side, pixels, edge, length });
                     }
                 }
             });
@@ -301,6 +319,7 @@ impl Loader {
     }
 
     pub fn take(&self) -> Vec<Done> {
+        self.0.told.store(false, Ordering::Release);
         std::mem::take(&mut *self.0.done.lock().unwrap())
     }
 
@@ -331,7 +350,9 @@ impl Loader {
                     | Job::Exif(p) => keep(p),
                     Job::Sizes(..)
                     | Job::Copy(..)
+                    | Job::CopyDrawn(_)
                     | Job::Encode(..)
+                    | Job::Rescue(_)
                     | Job::Ocr(..)
                     | Job::OcrFrame(..)
                     | Job::Find(..)
@@ -388,6 +409,10 @@ fn run(wic: &IWICImagingFactory, job: Job, shared: &Shared) -> Option<Done> {
             let pixels = upright(wic, &path, turns, None).ok();
             Done::Copy(path, turns, pixels)
         }
+        Job::CopyDrawn(plan) => {
+            let pixels = export::flat(wic, &plan).ok();
+            Done::CopyDrawn(plan, pixels)
+        }
         Job::Exif(path) => {
             let exif = decode::exif(wic, &path);
             Done::Exif(path, exif)
@@ -395,6 +420,10 @@ fn run(wic: &IWICImagingFactory, job: Job, shared: &Shared) -> Option<Done> {
         Job::Encode(plan, ready, shown) => {
             let sample = export::encode(wic, &plan, ready, shown);
             Done::Encode(plan, sample)
+        }
+        Job::Rescue(path) => {
+            let found = rescue::rescue(wic, &path);
+            Done::Rescue(path, found)
         }
         Job::Ocr(path, turns) => {
             let limit = ocr::max_side();
@@ -456,7 +485,7 @@ fn run(wic: &IWICImagingFactory, job: Job, shared: &Shared) -> Option<Done> {
         }
         // These have threads of their own.
         Job::Sizes(list, files) => Done::Sizes(list, measure(shared, &files)),
-        Job::Thumb(path, side) => Done::Thumb { path, side, pixels: None, length: None },
+        Job::Thumb(path, side) => Done::Thumb { path, side, pixels: None, edge: 0.0, length: None },
         Job::Remember(_) | Job::WarmUp => return None,
     })
 }

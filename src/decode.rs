@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, Result, w};
 
 /// Direct3D cannot hold a texture larger than this.
-const MAX_SIDE: u32 = 16384;
+pub const MAX_SIDE: u32 = 16384;
 /// Animations that would take more memory than this are shown as a still.
 const MAX_ANIMATION_BYTES: u64 = 384 << 20;
 
@@ -95,7 +95,7 @@ pub fn factory() -> Result<IWICImagingFactory> {
     unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
 }
 
-fn format_name(g: &GUID, path: &Path) -> &'static str {
+pub fn format_name(g: &GUID, path: &Path) -> &'static str {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     match *g {
         x if x == GUID_ContainerFormatJpeg => "JPEG",
@@ -114,7 +114,7 @@ fn format_name(g: &GUID, path: &Path) -> &'static str {
     }
 }
 
-fn size_of(src: &IWICBitmapSource) -> Result<(u32, u32)> {
+pub fn size_of(src: &IWICBitmapSource) -> Result<(u32, u32)> {
     let (mut w, mut h) = (0, 0);
     // SAFETY: both pointers are valid for the call.
     unsafe { src.GetSize(&mut w, &mut h)? };
@@ -165,11 +165,15 @@ pub fn shrunk(f: &IWICImagingFactory, p: &Pixels, side: u32) -> Result<Pixels> {
         return Ok(p.clone());
     }
     let (w, h) = fit((p.w, p.h), (side, side));
-    // SAFETY: plain COM calls on live objects; the data matches the size.
+    read(&scale(f, &source(f, p)?, (w, h))?)
+}
+
+/// Pixels as a picture of their own.
+pub fn source(f: &IWICImagingFactory, p: &Pixels) -> Result<IWICBitmapSource> {
+    // SAFETY: plain COM call on a live object; the data matches the size.
     unsafe {
         let format = &GUID_WICPixelFormat32bppPBGRA;
-        let all = f.CreateBitmapFromMemory(p.w, p.h, format, p.w * 4, &p.data)?;
-        read(&scale(f, &all.cast()?, (w, h))?)
+        f.CreateBitmapFromMemory(p.w, p.h, format, p.w * 4, &p.data)?.cast()
     }
 }
 
@@ -474,7 +478,7 @@ fn clear(canvas: &mut Pixels, (w, h): (u32, u32), (x0, y0): (u32, u32)) {
 }
 
 /// Number of steps from dark to bright in `Tones`.
-pub const TONES: usize = 64;
+pub const TONES: usize = 256;
 /// How often red, green and blue are how bright in a picture, up to 1.
 pub type Tones = [[f32; TONES]; 3];
 
@@ -486,7 +490,7 @@ impl Pixels {
         let mut out = [[0.0f32; TONES]; 3];
         for p in all.iter().step_by(step).filter(|p| p[3] > 200) {
             for (channel, v) in out.iter_mut().zip([p[2], p[1], p[0]]) {
-                channel[usize::from(v) * TONES / 256] += 1.0;
+                channel[usize::from(v)] += 1.0;
             }
         }
         // Plain black and white would dwarf everything else.
@@ -779,7 +783,7 @@ pub mod tests {
     fn dark_and_bright() {
         let p = Pixels { w: 4, h: 1, data: [[0, 0, 128, 255]; 4].concat() };
         let [red, green, _] = p.tones().unwrap();
-        assert_eq!((red[32], red[0], green[0]), (1.0, 0.0, 1.0));
+        assert_eq!((red[128], red[0], green[0]), (1.0, 0.0, 1.0));
         assert!(Pixels::default().tones().is_none());
     }
 

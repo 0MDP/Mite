@@ -446,6 +446,27 @@ impl Gallery {
         self.visible(self.scroll).find(|i| self.cell(*i).contains(x, y))
     }
 
+    /// The picture at this height that is closest to a point.
+    pub fn closest(&self, x: f32, y: f32) -> Option<usize> {
+        let half = self.gap / 2.0 + 0.5;
+        let y = y.clamp(self.area.y, self.area.bottom());
+        let far = |i: &usize| {
+            let r = self.cell(*i);
+            ((r.x - x).max(x - r.right()).max(0.0) * 8.0) as u32
+        };
+        self.visible(self.scroll)
+            .filter(|i| {
+                let r = self.cell(*i);
+                r.y - half <= y && y <= r.bottom() + half
+            })
+            .min_by_key(far)
+    }
+
+    /// Height of the part that can be seen.
+    pub fn page(&self) -> f32 {
+        self.area.h
+    }
+
     pub fn folder_at(&self, x: f32, y: f32) -> Option<usize> {
         if !self.area.contains(x, y) {
             return None;
