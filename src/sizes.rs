@@ -19,6 +19,7 @@ const RECORD: usize = 12;
 /// Files change and move; past this size it is time to start over.
 const MAX_BYTES: usize = 6 << 20;
 
+/// A number for each file. How loud videos are is kept the same way.
 #[derive(Default)]
 pub struct Sizes {
     known: HashMap<u64, f32>,
@@ -26,8 +27,8 @@ pub struct Sizes {
 }
 
 impl Sizes {
-    pub fn load() -> Self {
-        let Some(path) = file() else { return Self::default() };
+    pub fn open(name: &str) -> Self {
+        let Some(path) = file(name) else { return Self::default() };
         let mut data = std::fs::read(&path).unwrap_or_default();
         if data.len() > MAX_BYTES {
             let _ = std::fs::remove_file(&path);
@@ -62,10 +63,10 @@ impl Sizes {
     }
 }
 
-fn file() -> Option<PathBuf> {
+fn file(name: &str) -> Option<PathBuf> {
     // Tests must not fill the user's file.
     let base = std::env::var_os("LOCALAPPDATA").filter(|_| !cfg!(test))?;
-    Some(PathBuf::from(base).join(crate::APP_ID).join("sizes.bin"))
+    Some(PathBuf::from(base).join(crate::APP_ID).join(name))
 }
 
 /// Changes whenever the file does (FNV-1a).

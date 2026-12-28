@@ -5,13 +5,15 @@
 ![A picture with the filmstrip](docs/viewer.png)
 
 - **Native.** Direct2D, DirectComposition and Mica. No web view, no framework.
-- **Viewer.** Zoom, filmstrip, slideshow, information about the picture, text recognition.
+- **Viewer.** Zoom, filmstrip, slideshow, information about the picture.
+- **Text and codes.** Select text right on the picture, in many languages and at
+  any angle; formulas become LaTeX, and QR codes show where they lead.
 - **Gallery.** All pictures by date or a single folder, in rows that keep the
   shape of every picture or in squares; sorting, grouping, filters and search.
 - **Editor.** Crop, light, colour, looks and drawing; hide faces and texts, erase
   objects and change the background, all on your computer. Every step can be taken
   back, and so can a saved picture.
-- **GIFs and videos** play in place.
+- **GIFs and videos** play in place, all about equally loud.
 - **On a TV.** Google Cast and DLNA, straight from your computer.
 - **Visual search** with Google, Yandex or Bing, in your browser.
 - English and Russian, and everything or only the texts as large as you like.
@@ -51,6 +53,7 @@ AVIF, RAW and some videos may need an extension from the Microsoft Store.
 | `Ctrl+Z`, `Ctrl+Y` | while drawing: take back a line, bring it back |
 | `Ctrl+E` | edit; `←` `→` turn the scale, `Space` shows the original while held |
 | `T`, `I`, `O` | filmstrip, information, text in the picture or video frame |
+| `Ctrl+A`, `Ctrl+C` | with the text shown: select all of it, copy what is selected |
 | `L` | repeat a video, all videos of the folder, or nothing |
 | `H` | hide or show the floating bar |
 | `Ctrl+,` | settings |
@@ -70,6 +73,13 @@ Erasing and backgrounds use [LaMa](https://huggingface.co/Carve/LaMa-ONNX)
 (MIT). They are not part of Mite: it downloads them when you agree to it.
 Faces are found by [YuNet](https://huggingface.co/opencv/face_detection_yunet)
 (MIT), which is [part of Mite](assets/models).
+
+The better text recognition is [PP-OCRv5](https://github.com/PaddlePaddle/PaddleOCR)
+(Apache 2.0). Formulas are found by [Pix2Text MFD](https://huggingface.co/breezedeus/pix2text-mfd)
+(built with Ultralytics YOLO, AGPL-3.0) and written down by
+[Pix2Text MFR](https://huggingface.co/breezedeus/pix2text-mfr) (MIT). These are
+downloaded when you agree to it, too; only their lists of letters are part of Mite.
+QR codes are read by [rqrr](https://github.com/WanzenBug/rqrr) (MIT or Apache 2.0, and ISC).
 
 Mite is an independent project, not affiliated with or endorsed
 by Microsoft. Windows is a trademark of the Microsoft group of companies.

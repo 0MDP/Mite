@@ -128,6 +128,9 @@ pub enum Id {
     GalleryBar,
     PanelClose,
     PanelCopy,
+    PanelMarkdown,
+    /// Tells where the code under the pointer leads.
+    CodeCard,
     /// Makes the panel wider or narrower.
     PanelEdge,
     Backdrop(Backdrop),
@@ -148,6 +151,10 @@ pub enum Id {
     /// Whether videos start at once.
     Autoplay,
     DefaultVolume,
+    /// Whether all videos are equally loud.
+    Even,
+    /// Whether to ask sites that codes lead to for their icon.
+    SiteIcons,
     /// Whether deleting several files has to be confirmed.
     AskDelete,
     /// Brings one of the excluded folders back.
@@ -183,6 +190,8 @@ pub enum Id {
     Yes,
     No,
     NotAgain,
+    /// One of the networks that are offered.
+    Want(u8),
     /// In the editor: leaves it, and steps through what was done.
     EditClose,
     EditUndo,
@@ -205,7 +214,9 @@ pub enum Id {
     /// Whether one can draw on a picture without opening the editor.
     QuickDraw,
     /// Something that takes up room on the disk, and deletes it.
-    Stored(u8),
+    Stored,
+    /// One of the networks.
+    Model(u8),
 }
 
 /// Settings with more than two values.
@@ -295,14 +306,16 @@ pub struct Input {
     pub panel_w: f32,
     /// It holds something that can be copied.
     pub panel_copy: bool,
+    /// The panel shows text, which can be copied in two ways.
+    pub panel_text: bool,
     /// The panel shows the settings.
     pub settings: bool,
     /// How far the settings are scrolled.
     pub settings_scroll: f32,
     /// Number of folders that are left out of the gallery.
     pub excluded: usize,
-    /// Which of what can be deleted from the disk there is.
-    pub stored: [bool; 2],
+    /// There are originals that can be deleted from the disk.
+    pub stored: bool,
     /// One can draw on the picture without opening the editor.
     pub quick_draw: bool,
     pub fullscreen: bool,
@@ -477,20 +490,24 @@ impl Layout {
 fn in_dialog(id: Id) -> bool {
     matches!(id, Id::Dialog | Id::Format(_) | Id::Quality | Id::Side(_) | Id::Percent(_))
         || matches!(id, Id::KeepExif | Id::Save | Id::SaveMenu | Id::Cancel)
-        || matches!(id, Id::Preview | Id::PreviewFit | Id::Yes | Id::No | Id::NotAgain)
+        || matches!(
+            id,
+            Id::Preview | Id::PreviewFit | Id::Yes | Id::No | Id::NotAgain | Id::Want(_)
+        )
 }
 
-/// Puts a question in the middle of everything else, with a choice below it.
+/// Puts a question in the middle of everything else, with what can be ticked below it.
 /// The buttons are as wide as their labels need; `text` is as in [`Input`].
-pub fn question(l: &mut Layout, i: (f32, f32, f32), buttons: [f32; 2], choice: bool) {
+pub fn question(l: &mut Layout, i: (f32, f32, f32), buttons: [f32; 2], choices: &[Id]) {
     const PAD: f32 = 20.0;
     let (w, h, text) = i;
-    let size = ((404.0 * text.max(1.0)).min(w - 32.0), if choice { 172.0 } else { 134.0 });
+    let high = 134.0 + 38.0 * choices.len() as f32;
+    let size = ((404.0 * text.max(1.0)).min(w - 32.0), high);
     let card = Rect::new((w - size.0) / 2.0, (h - size.1) / 2.0, size.0, size.1);
     l.items.push((Id::Dialog, card));
-    let row = Rect::new(card.x + PAD - 8.0, card.y + 78.0, card.w - 2.0 * PAD + 16.0, 32.0);
-    if choice {
-        l.items.push((Id::NotAgain, row));
+    for (n, id) in choices.iter().enumerate() {
+        let y = card.y + 78.0 + 36.0 * n as f32;
+        l.items.push((*id, Rect::new(card.x + PAD - 8.0, y, card.w - 2.0 * PAD + 16.0, 32.0)));
     }
     let (y, [no, yes]) = (card.bottom() - 16.0 - 34.0, buttons);
     let right = card.right() - PAD;
@@ -578,7 +595,8 @@ fn is_setting(id: Id) -> bool {
     matches!(id, Id::Backdrop(_) | Id::Bars(_) | Id::Wheel | Id::Shades | Id::Rounded)
         || matches!(id, Id::Autoplay | Id::DefaultVolume | Id::Include(_) | Id::Exclude)
         || matches!(id, Id::AskDelete | Id::Credit | Id::Choice(_) | Id::Language(_))
-        || matches!(id, Id::UiScale(_) | Id::TextScale(_) | Id::QuickDraw | Id::Stored(_))
+        || matches!(id, Id::UiScale(_) | Id::TextScale(_) | Id::QuickDraw | Id::Stored)
+        || matches!(id, Id::Even | Id::SiteIcons | Id::Model(_))
 }
 
 pub fn layout(i: &Input) -> Layout {
@@ -731,7 +749,12 @@ pub fn layout(i: &Input) -> Layout {
         content.w -= w + GAP;
         l.panel = Some(p);
         l.items.push((Id::Panel, p));
-        panel_buttons(&mut l, p, i.panel_copy);
+        let copies: &[Id] = match (i.panel_copy, i.panel_text) {
+            (true, true) => &[Id::PanelMarkdown, Id::PanelCopy],
+            (true, false) => &[Id::PanelCopy],
+            _ => &[],
+        };
+        panel_buttons(&mut l, p, copies);
         if i.settings {
             settings(&mut l, p, i);
         } else {
@@ -929,17 +952,20 @@ pub fn panel_most(w: f32) -> f32 {
 }
 
 /// Smaller than those of the window, which are right above them.
-fn panel_buttons(l: &mut Layout, panel: Rect, copy: bool) {
+fn panel_buttons(l: &mut Layout, panel: Rect, copies: &[Id]) {
     const SIZE: (f32, f32) = (30.0, 26.0);
-    let count = if copy { 2.0 } else { 1.0 };
+    let count = 1.0 + copies.len() as f32;
     let w = count * SIZE.0 + 2.0 * PLATE + (count - 1.0) * 5.0;
     let plate = Rect::new(panel.right() - 9.0 - w, panel.y + 9.0, w, SIZE.1 + 2.0 * PLATE);
     let y = plate.y + PLATE;
     let close = Rect::new(plate.right() - PLATE - SIZE.0, y, SIZE.0, SIZE.1);
     l.items.push((Id::PanelClose, close));
     let mut lines = Vec::new();
-    if copy {
-        l.items.push((Id::PanelCopy, Rect { x: plate.x + PLATE, ..close }));
+    for (n, id) in copies.iter().enumerate() {
+        let x = plate.x + PLATE + n as f32 * (SIZE.0 + 5.0);
+        l.items.push((*id, Rect { x, ..close }));
+    }
+    if !copies.is_empty() {
         lines.push(Rect::new(close.x - 3.0, plate.y + 8.0, 1.0, plate.h - 16.0));
     }
     l.panel_plate = (plate, lines);
@@ -955,6 +981,7 @@ pub enum Section {
     Video,
     Deleting,
     Hidden,
+    Models,
     Stored,
 }
 
@@ -966,22 +993,24 @@ fn settings(l: &mut Layout, panel: Rect, i: &Input) {
     let mut hidden: Vec<_> =
         (0..i.excluded.min(255)).map(|n| (Id::Include(n as u8), LOW)).collect();
     hidden.push((Id::Exclude, 38.0));
-    let stored: Vec<_> =
-        (0..2).filter(|n| i.stored[*n]).map(|n| (Id::Stored(n as u8), LOW)).collect();
+    let models = 0..crate::fetch::Brain::ALL.len();
     let mut sections = vec![
         (Section::Interface, Choice::ALL.map(|c| (Id::Choice(c), 68.0)).to_vec()),
         (Section::Backdrop, Backdrop::ALL.map(|b| (Id::Backdrop(b), TALL)).to_vec()),
         (Section::Bars, Bars::ALL.map(|b| (Id::Bars(b), TALL)).to_vec()),
         (
             Section::Viewing,
-            [Id::Wheel, Id::Shades, Id::Rounded, Id::QuickDraw].map(|id| (id, LOW)).to_vec(),
+            [Id::Wheel, Id::Shades, Id::Rounded, Id::QuickDraw, Id::SiteIcons]
+                .map(|id| (id, LOW))
+                .to_vec(),
         ),
-        (Section::Video, vec![(Id::Autoplay, LOW), (Id::DefaultVolume, 62.0)]),
+        (Section::Video, vec![(Id::Autoplay, LOW), (Id::DefaultVolume, 62.0), (Id::Even, LOW)]),
         (Section::Deleting, vec![(Id::AskDelete, LOW)]),
         (Section::Hidden, hidden),
+        (Section::Models, models.map(|n| (Id::Model(n as u8), LOW)).collect()),
     ];
-    if !stored.is_empty() {
-        sections.push((Section::Stored, stored));
+    if i.stored {
+        sections.push((Section::Stored, vec![(Id::Stored, LOW)]));
     }
     let head = SPACE + SETTINGS_HEAD;
     let rows = sections.iter().flat_map(|(_, rows)| rows).map(|(_, h)| h + SPACE);
@@ -999,7 +1028,7 @@ fn settings(l: &mut Layout, panel: Rect, i: &Input) {
             let row = Rect::new(panel.x + 14.0, y, panel.w - 28.0, h);
             l.items.push(match id {
                 // Only its button reacts: nobody should bring a folder back by accident.
-                Id::Include(_) | Id::Stored(_) => {
+                Id::Include(_) | Id::Stored => {
                     (id, Rect::new(row.right() - 40.0, y + (h - 32.0) / 2.0, 32.0, 32.0))
                 }
                 _ => (id, row),
@@ -1239,7 +1268,8 @@ mod tests {
             settings: false,
             settings_scroll: 0.0,
             excluded: 2,
-            stored: [true; 2],
+            stored: true,
+            panel_text: false,
             quick_draw: true,
             fullscreen: false,
             floating: false,
@@ -1344,11 +1374,11 @@ mod tests {
 
     #[test]
     fn settings_can_all_be_reached() {
-        for h in [MIN_H, 600.0, 1700.0] {
+        for h in [MIN_H, 600.0, 2400.0] {
             let i = Input { settings: true, ..input(1000.0, h) };
             let l = layout(&i);
             let area = l.settings.unwrap();
-            assert_eq!(l.settings_room == 0.0, h == 1700.0);
+            assert_eq!(l.settings_room == 0.0, h == 2400.0);
             // What is scrolled away does not take clicks.
             let single = |id| is_setting(id) && !matches!(id, Id::Choice(_));
             for (id, r) in l.items.iter().filter(|(id, _)| single(*id)) {

@@ -54,6 +54,8 @@ thread_local! {
     /// When each timer is due. Windows only delivers its own timers while there is
     /// nothing to draw, so while a video plays they are looked after here.
     static DUE: RefCell<Vec<(Timer, Instant)>> = const { RefCell::new(Vec::new()) };
+    /// The settings as they were when they were read or written last.
+    static SAVED: RefCell<Option<Settings>> = const { RefCell::new(None) };
     /// Style and placement to go back to from full screen.
     static WINDOWED: RefCell<Option<(isize, WINDOWPLACEMENT)>> = const { RefCell::new(None) };
 }
@@ -425,6 +427,7 @@ fn prepare_device(hwnd: HWND) {
 /// Connects state and window, draws the first frame and shows the window.
 pub fn start(hwnd: HWND, app: App, maximized: bool) -> Result<()> {
     app.loader.attach(hwnd);
+    SAVED.with(|s| *s.borrow_mut() = Some(app.settings()));
     APP.with(|a| *a.borrow_mut() = Some(app));
     let output = Output { composition: Composition::new(hwnd)?, fonts: crate::fonts()? };
     OUTPUT.with(|o| *o.borrow_mut() = Some(output));
@@ -564,7 +567,23 @@ fn save_settings(hwnd: HWND) {
         || (p.showCmd == SW_SHOWMINIMIZED.0 as u32 && p.flags.contains(WPF_RESTORETOMAXIMIZED));
     if let Some(settings) = with(hwnd, |a| a.settings()) {
         let window = Some([r.left + dx, r.top + dy, r.right + dx, r.bottom + dy]);
-        Settings { window, maximized, ..settings }.save();
+        let before = SAVED.with(|s| s.replace(Some(settings.clone()))).unwrap_or_default();
+        Settings { window, maximized, ..settings }.save(&before);
+    }
+}
+
+/// Folders that were hidden or shown again in another window are so here, too.
+fn learn_hidden(hwnd: HWND) {
+    let Some(there) = Settings::read().map(|s| s.excluded) else { return };
+    let ours = with(hwnd, |a| a.excluded.clone());
+    let unchanged = SAVED.with(|s| s.borrow().as_ref().map(|s| s.excluded.clone())) == ours;
+    if unchanged && ours.as_ref() != Some(&there) {
+        SAVED.with(|s| {
+            if let Some(s) = s.borrow_mut().as_mut() {
+                s.excluded.clone_from(&there);
+            }
+        });
+        with(hwnd, |a| a.set_excluded(there));
     }
 }
 
@@ -658,6 +677,7 @@ fn key_action(key: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> Option<Ac
         (VK_R, _, true, false) => Action::Rotate(3),
         (VK_C, true, false, false) => Action::Copy,
         (VK_C, true, true, false) => Action::CopyPath,
+        (VK_A, true, false, false) => Action::PickAll,
         (VK_O, true, _, false) => Action::OpenFile,
         (VK_F, true, _, false) => Action::Search,
         (VK_L, true, _, false) => Action::EditPath,
@@ -863,6 +883,7 @@ fn on_key(hwnd: HWND, key: VIRTUAL_KEY) -> bool {
                 a.page(if key == VK_NEXT { 1.0 } else { -1.0 });
                 return true;
             }
+            Some(Action::Copy) if a.shows_text() => Action::CopyPicked,
             Some(action) => action,
             None => return false,
         };
@@ -1096,7 +1117,8 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
             let (hide, shape) = with(hwnd, |a| {
                 let shape = match a.hover {
                     Some(Id::Search | Id::Path) => Some(IDC_IBEAM),
-                    Some(Id::Credit) => Some(IDC_HAND),
+                    Some(Id::Credit | Id::CodeCard) => Some(IDC_HAND),
+                    Some(Id::Canvas) if a.on_letters() => Some(IDC_IBEAM),
                     // The size of the pen is drawn instead.
                     Some(Id::Canvas) if a.pen_shown() => return (true, None),
                     Some(Id::Canvas) if a.editor.is_some() => match a.edit_cursor() {
@@ -1146,6 +1168,9 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         }
         WM_ACTIVATE => {
             let active = w.0 & 0xffff != 0;
+            if active {
+                learn_hidden(hwnd);
+            }
             with(hwnd, |a| {
                 a.hold_original(false);
                 if active { a.refresh() } else { a.forget_prepared() }

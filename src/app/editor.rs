@@ -169,7 +169,7 @@ pub struct Editor {
     mask: Option<Arc<Mask>>,
     /// Go on without the network.
     simple: bool,
-    warm: bool,
+    pub(super) warm: bool,
     pub busy: Option<Busy>,
     pub busy_since: Instant,
     /// How many of the last steps one has scrolled past.
@@ -466,6 +466,9 @@ impl App {
             self.count_stored();
             return self.relayout();
         }
+        if let Made::Read(number, read) = made {
+            return self.on_read(number, read);
+        }
         let s = self.s;
         let Some(e) = &mut self.editor else { return };
         let here = |p: &Path| p == e.path;
@@ -624,7 +627,7 @@ impl App {
     }
 
     pub fn get_label(&self, brain: Brain) -> String {
-        let mb = (brain.source().bytes as f64 / 1e6).round();
+        let mb = (brain.bytes() as f64 / 1e6).round();
         format!("{} ({mb} {})", self.s.get, self.s.mb)
     }
 
@@ -1714,24 +1717,14 @@ impl App {
 
     // ---- Settings ----
 
-    /// How much room there is to be won.
+    /// Which networks there are, and how much room the originals take up.
     pub(super) fn count_stored(&mut self) {
-        let models = fetch::folder().map_or(0, |dir| {
-            let size = |b: Brain| std::fs::metadata(b.file(&dir)).map_or(0, |m| m.len());
-            Brain::ALL.into_iter().map(size).sum()
-        });
-        self.stored = [models, crate::originals::size()];
+        self.models = Brain::ALL.map(|b| self.has(b));
+        self.stored = crate::originals::size();
     }
 
-    pub(super) fn delete_stored(&mut self, what: u8) {
-        if what == 0 {
-            self.loader.studio().ask(Task::Forget);
-            if let Some(e) = &mut self.editor {
-                e.warm = false;
-            }
-        } else {
-            crate::originals::clear();
-        }
+    pub(super) fn delete_stored(&mut self) {
+        crate::originals::clear();
         self.count_stored();
         self.effects.push(Effect::StopTimer(Timer::Tip));
         self.relayout();

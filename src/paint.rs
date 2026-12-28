@@ -10,17 +10,19 @@ use windows::core::Interface;
 use windows_numerics::Matrix3x2;
 
 use crate::app::{
-    About, Action, App, Block, INFO_TOP, INKS, Menu, MenuItem, PERCENTS, Panel, TRAIL, TextScan,
-    Trail, rainbow, shortened,
+    About, Action, App, Block, INFO_TOP, INKS, Menu, MenuItem, NETWORKS, PERCENTS, Panel, TRAIL,
+    TextScan, Trail, model_rows, rainbow, shortened,
 };
 use crate::catalog::{Heading, Place};
 use crate::decode::Tones;
 use crate::drawing::Tool;
 use crate::export::Format;
+use crate::fetch::Brain;
 use crate::field::Field;
 use crate::folder::{self, Kind};
 use crate::gallery::{PAD, TickKind};
 use crate::gfx::{Align, Color, Font, Gfx, Icon, SOFT_REACH, Shade, Symbol, rect_f, rgba};
+use crate::ocr::Slab;
 use crate::settings::{Backdrop, Bars, Language, Repeat, SCALES, TEXT_SCALES};
 use crate::sound::{self, BANDS};
 use crate::ui::{self, Choice, Extra, Id, Rect, Section};
@@ -982,24 +984,85 @@ impl App {
             }
             g.transform(&Matrix3x2::identity());
             self.drawing(g, shown);
-            self.text_marks(g);
+            self.text_marks(g, shown);
         });
+        self.codes_on_picture(g);
     }
 
-    /// Highlights recognised lines on the picture.
-    fn text_marks(&self, g: &Gfx) {
-        let TextScan::Done(lines) = &self.text else { return };
-        let over = match (self.hover, self.mouse) {
-            (Some(Id::Canvas), Some((x, y))) => self.text_line_at(x, y),
-            (Some(Id::Panel), Some((x, y))) => self.panel_line_at(x, y),
-            _ => None,
-        };
-        for (i, line) in lines.iter().enumerate() {
-            let Some(r) = self.text_rect(line) else { continue };
-            let strong = over == Some(i);
-            g.fill(r, 4.0, self.theme.accent(if strong { 0.34 } else { 0.14 }));
-            g.stroke(r, 4.0, 1.0, self.theme.accent(if strong { 1.0 } else { 0.55 }));
+    /// Brings forward what is written on the picture, and what was picked of it.
+    fn text_marks(&self, g: &Gfx, picture: Rect) {
+        let blocks = self.blocks_on_screen();
+        if blocks.is_empty() {
+            return;
         }
+        let t = &self.theme;
+        let level = |s: &Slab| Rect::new(s.x - s.w / 2.0, s.y - s.h / 2.0, s.w, s.h);
+        let holes: Vec<_> = blocks.iter().map(|b| (level(b), b.angle)).collect();
+        let seen = picture.meet(self.layout.canvas);
+        g.cover_except(seen, rgba(0.0, 0.0, 0.0, 0.34), &holes, 5.0);
+        let over = self.block_over();
+        for (i, (r, angle)) in holes.into_iter().enumerate() {
+            g.turned(angle, r.center(), || {
+                if over == Some(i) {
+                    g.fill(r, 5.0, t.accent(0.10));
+                    g.stroke(r, 5.0, 1.2, t.accent(0.85));
+                } else {
+                    // One of the two can be seen on anything.
+                    g.stroke(r, 5.0, 1.0, rgba(1.0, 1.0, 1.0, 0.26));
+                    g.stroke(r.inset(1.0), 4.0, 1.0, rgba(0.0, 0.0, 0.0, 0.10));
+                }
+            });
+        }
+        for s in self.picked_on_screen() {
+            g.turned(s.angle, (s.x, s.y), || g.fill(level(&s), 2.0, t.accent(0.38)));
+        }
+    }
+
+    /// Frames around codes, and a card that tells where the one under the pointer
+    /// leads.
+    fn codes_on_picture(&self, g: &Gfx) {
+        let t = &self.theme;
+        let card = self.code_card();
+        g.clipped(self.layout.canvas, 0.0, || {
+            for (i, code) in self.codes().iter().enumerate() {
+                let Some(c) = self.code_shape(i) else { continue };
+                let over = card.is_some_and(|(other, _)| std::ptr::eq(other, code));
+                // Of the same stuff as the card, with the same fine edge.
+                let glass = Color { a: 0.86, ..t.flyout() };
+                g.corners(&c, 12.0, Some(7.0), rgba(0.0, 0.0, 0.0, 0.10));
+                g.corners(&c, 12.0, Some(5.0), glass);
+                if over {
+                    g.corners(&c, 12.0, None, t.accent(0.08));
+                    g.corners(&c, 12.0, Some(2.0), t.accent(1.0));
+                }
+            }
+        });
+        let Some((code, r)) = card else { return };
+        self.flyout(g, r, 9.0);
+        let glow = self.glow_of(Id::CodeCard);
+        g.fill(r.inset(4.0), 6.0, t.ink(0.06 * glow));
+        let tile = Rect::new(r.x + 11.0, r.center().1 - 16.0, 32.0, 32.0);
+        g.fill(tile, 7.0, t.ink(0.06));
+        let icon = code.host().and_then(|h| self.sites.get(h)?.as_ref());
+        match icon.and_then(|i| i.bitmap.cast::<ID2D1Bitmap1>().ok()) {
+            Some(b) => g.image(&b, tile.inset(6.0)),
+            None => g.symbol(Symbol::Link, 18.0, tile, t.accent(1.0)),
+        }
+        let (title, whole) = self.code_words(code);
+        let line = |y: f32, h: f32| Rect::new(tile.right() + 11.0, r.y + y, r.w - 96.0, h);
+        let fitting = |s: &str, font| shortened(s, r.w - 96.0, |s| g.text_width(s, font));
+        let title = fitting(&title, Font::Strong);
+        g.text(&title, Font::Strong, line(8.0, 20.0), Align::Left, t.text());
+        g.text(
+            &end_cut(&whole, r.w - 96.0, g),
+            Font::Caption,
+            line(28.0, 17.0),
+            Align::Left,
+            t.dim(),
+        );
+        let symbol = if code.link().is_some() { Symbol::Open } else { Symbol::Copy };
+        let at = Rect::new(r.right() - 34.0, r.y, 22.0, r.h);
+        g.symbol(symbol, 16.0, at, t.ink(0.55 + 0.4 * glow));
     }
 
     fn welcome(&self, g: &Gfx) {
@@ -1543,6 +1606,10 @@ impl App {
                 g.symbol(symbol, 15.0, r, c);
             }
         }
+        if let Some(r) = self.layout.rect(Id::PanelMarkdown) {
+            let c = self.button_in(g, Id::PanelMarkdown, r, false, 5.0);
+            g.text("MD", Font::Digits, r, Align::Center, c);
+        }
         let held = self.pressed == Some(Id::PanelEdge);
         let near = if held { 1.0 } else { self.glow_of(Id::PanelEdge) };
         if near > 0.0 {
@@ -1587,6 +1654,19 @@ impl App {
         }
         self.switch(g, Id::AskDelete, self.ask_delete, s.ask_delete, s.ask_delete_note);
         self.switch(g, Id::Autoplay, self.autoplay, s.autoplay, s.autoplay_note);
+        self.switch(g, Id::Even, self.even, s.even, s.even_note);
+        self.switch(g, Id::SiteIcons, self.site_icons, s.site_icons, s.site_icons_note);
+        for (n, (id, brain)) in model_rows().enumerate() {
+            let (here, getting) = (self.models[n], self.is_getting(brain));
+            let size = format!("{} {}", (brain.bytes() as f64 / 1e6).round(), s.mb);
+            let state = match (getting, here) {
+                (true, _) => s.getting,
+                (_, true) => s.model_here,
+                _ => s.model_missing,
+            };
+            let name = self.model_name(brain);
+            self.switch(g, id, here || getting, name, &format!("{state}, {size}"));
+        }
         for (section, line) in &self.layout.sections {
             let name = match section {
                 Section::Interface => s.interface,
@@ -1596,6 +1676,7 @@ impl App {
                 Section::Video => s.video,
                 Section::Deleting => s.deleting,
                 Section::Hidden => s.hidden_folders,
+                Section::Models => s.models,
                 Section::Stored => s.stored,
             };
             g.text(name, Font::Caption, *line, Align::Left, t.dim());
@@ -1650,16 +1731,14 @@ impl App {
             g.text(&path, Font::Caption, line(26.0, 18.0), Align::Left, t.dim());
             self.icon_button(g, id, Symbol::Close, false);
         }
-        for (n, name) in [s.stored_models, s.stored_originals].into_iter().enumerate() {
-            let id = Id::Stored(n as u8);
-            let Some(button) = self.layout.rect(id) else { continue };
+        if let Some(button) = self.layout.rect(Id::Stored) {
             let r = Rect::new(panel.x + 14.0, button.y - 9.0, panel.w - 28.0, 50.0);
             g.fill(r, 7.0, t.ink(0.035));
             g.stroke(r, 7.0, 1.0, t.faint());
             let line = |y: f32, h: f32| Rect::new(r.x + 13.0, r.y + y, r.w - 57.0, h);
-            g.text(name, Font::Strong, line(6.0, 20.0), Align::Left, t.text());
-            g.text(&s.size(self.stored[n]), Font::Caption, line(26.0, 18.0), Align::Left, t.dim());
-            self.icon_button(g, id, Symbol::Delete, false);
+            g.text(s.stored_originals, Font::Strong, line(6.0, 20.0), Align::Left, t.text());
+            g.text(&s.size(self.stored), Font::Caption, line(26.0, 18.0), Align::Left, t.dim());
+            self.icon_button(g, Id::Stored, Symbol::Delete, false);
         }
         if let Some(r) = self.layout.rect(Id::Exclude) {
             g.fill(r, 7.0, t.ink(0.035 + 0.04 * self.glow_of(Id::Exclude)));
@@ -1738,6 +1817,15 @@ impl App {
     }
 
     /// Something in the settings that is either on or off.
+    fn model_name(&self, brain: Brain) -> &'static str {
+        match brain {
+            Brain::Text => self.s.model_text,
+            Brain::Formulas => self.s.model_formulas,
+            Brain::Eraser => self.s.model_eraser,
+            Brain::Cutter => self.s.model_cutter,
+        }
+    }
+
     fn switch(&self, g: &Gfx, id: Id, on: bool, name: &str, note: &str) {
         let (Some(r), t) = (self.layout.rect(id), &self.theme) else { return };
         g.fill(r, 7.0, t.ink(0.035 + 0.04 * self.glow_of(id)));
@@ -1976,35 +2064,32 @@ impl App {
     }
 
     fn text_panel(&self, g: &Gfx, r: Rect) {
-        let t = &self.theme;
-        let note = Rect::new(r.x + 18.0, r.y + 44.0, r.w - 36.0, 22.0);
-        let lines = match &self.text {
-            TextScan::Done(lines) if !lines.is_empty() => lines,
-            TextScan::Running => {
-                return g.text(self.s.reading_text, Font::Caption, note, Align::Left, t.dim());
-            }
-            TextScan::Failed => {
-                return g.text(self.s.failed, Font::Caption, note, Align::Left, t.dim());
-            }
-            _ => return g.text(self.s.no_text, Font::Caption, note, Align::Left, t.dim()),
+        let (t, s) = (&self.theme, self.s);
+        let note = match &self.text {
+            TextScan::Done(r) if r.unfinished => s.reading_formulas,
+            TextScan::Done(r) if !r.blocks.is_empty() => s.text_hint,
+            TextScan::Running => s.reading_text,
+            TextScan::Failed => s.failed,
+            _ => s.no_text,
         };
-        g.text(self.s.text_hint, Font::Caption, note, Align::Left, t.dim());
-        let over = self.mouse.and_then(|(x, y)| match self.hover {
-            Some(Id::Panel) => self.panel_line_at(x, y),
-            Some(Id::Canvas) => self.text_line_at(x, y),
-            _ => None,
-        });
+        let at = Rect::new(r.x + 18.0, r.y + 44.0, r.w - 36.0, 22.0);
+        g.text(note, Font::Caption, at, Align::Left, t.dim());
+        let over = self.block_over();
         let list = Rect::new(r.x, r.y + 74.0, r.w, r.h - 82.0);
         g.clipped(list, 0.0, || {
-            for (i, line) in lines.iter().enumerate() {
-                let row = self.panel_row(i);
-                if row.bottom() < list.y || row.y > list.bottom() {
+            for (i, passage) in self.passages.iter().enumerate() {
+                let (at, high) = self.passage_rect(i);
+                if at.bottom() < list.y || at.y > list.bottom() {
                     continue;
                 }
                 if over == Some(i) {
-                    g.fill(row, 5.0, t.ink(0.075));
+                    g.fill(at, 6.0, t.ink(0.075));
                 }
-                g.text(&line.text, Font::Body, row.inset_xy(8.0, 0.0), Align::Left, t.text());
+                for (n, line) in passage.lines.iter().enumerate() {
+                    let y = at.y + 5.0 + n as f32 * high;
+                    let line_at = Rect::new(at.x + 8.0, y, at.w - 8.0, high);
+                    g.text(line, Font::Body, line_at, Align::Left, t.text());
+                }
             }
         });
     }
@@ -2136,6 +2221,17 @@ impl App {
                 let title = format!("{} {}?", s.apply_question, s.count(files.len(), s.files));
                 (title, s.apply_note)
             }
+            About::Networks => (s.ask_networks.to_owned(), s.ask_networks_note),
+            About::Forgetting(brain) => {
+                let title = format!("{} «{}»?", s.delete_model, self.model_name(*brain));
+                let note = match brain {
+                    Brain::Text => s.without_text,
+                    Brain::Formulas => s.without_formulas,
+                    Brain::Eraser => s.without_eraser,
+                    Brain::Cutter => s.without_cutter,
+                };
+                (title, note)
+            }
             About::Leaving => (s.unsaved_drawing.to_owned(), s.unsaved_note),
             About::Discarding => (s.discard_drawing.to_owned(), s.discard_note),
             About::Deleting(files) => {
@@ -2145,16 +2241,26 @@ impl App {
         };
         g.text(&title, Font::Title, line(15.0, 26.0), Align::Left, t.text());
         g.text(note, Font::Caption, line(44.0, 20.0), Align::Left, t.dim());
-        if let Some(r) = self.layout.rect(Id::NotAgain) {
-            g.fill(r, 6.0, t.ink(0.06 * self.glow_of(Id::NotAgain)));
+        for id in self.choices(q) {
+            let Some(r) = self.layout.rect(id) else { continue };
+            let (on, label) = match id {
+                Id::Want(n) => {
+                    let brain = NETWORKS[usize::from(n)];
+                    let mb = (brain.bytes() as f64 / 1e6).round();
+                    let label = format!("{}, {mb} {}", self.model_name(brain), s.mb);
+                    (q.wants[usize::from(n)], label)
+                }
+                _ => (q.not_again, s.not_again.to_owned()),
+            };
+            g.fill(r, 6.0, t.ink(0.06 * self.glow_of(id)));
             let mark = Rect::new(r.x + 8.0, r.center().1 - 9.0, 18.0, 18.0);
-            if q.not_again {
+            if on {
                 self.tick(g, mark);
             } else {
                 g.stroke(mark.inset(0.5), 5.0, 1.2, t.ink(0.45));
             }
-            let label = Rect::new(mark.right() + 10.0, r.y, r.right() - mark.right() - 14.0, r.h);
-            g.text(s.not_again, Font::Body, label, Align::Left, t.text());
+            let at = Rect::new(mark.right() + 10.0, r.y, r.right() - mark.right() - 14.0, r.h);
+            g.text(&label, Font::Body, at, Align::Left, t.text());
         }
         if let Some(r) = self.layout.rect(Id::No) {
             self.plate(g, r, self.glow_of(Id::No));
@@ -2293,6 +2399,17 @@ impl App {
         self.flyout(g, r, 5.0);
         g.text(&s, Font::Caption, r, Align::Center, self.theme.text());
     }
+}
+
+/// As much of a text as there is room for: of an address, its beginning counts.
+fn end_cut(s: &str, width: f32, g: &Gfx) -> String {
+    // Nobody reads that much on a small card.
+    let mut s: String = s.chars().take(200).collect();
+    if g.text_width(&s, Font::Caption) <= width {
+        return s;
+    }
+    while s.pop().is_some() && g.text_width(&(s.clone() + "…"), Font::Caption) > width {}
+    s + "…"
 }
 
 /// Light of the three colours mixed; the bits say which of them there are.

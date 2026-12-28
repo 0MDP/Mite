@@ -46,6 +46,14 @@ impl Entry {
         Self { path, modified: None, created: None, bytes: 0 }
     }
 
+    /// With what the disk knows about it.
+    pub fn read(path: PathBuf) -> Self {
+        match std::fs::metadata(&path) {
+            Ok(m) => Self::with(path, &m),
+            Err(_) => Self::new(path),
+        }
+    }
+
     fn with(path: PathBuf, m: &std::fs::Metadata) -> Self {
         Self { path, modified: m.modified().ok(), created: m.created().ok(), bytes: m.len() }
     }

@@ -114,7 +114,7 @@ impl Scene {
     fn with(file: &Path, dark: bool, backdrop: Backdrop, files: usize) -> Self {
         // SAFETY: first COM call of this thread.
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        let settings = Settings { backdrop, ..Settings::default() };
+        let settings = Settings { backdrop, asked_text: true, ..Settings::default() };
         let accent = if dark { [0.38, 0.80, 1.0] } else { [0.0, 0.37, 0.72] };
         let theme = Theme { dark, accent, mica: backdrop != Backdrop::Plain };
         let mut app =
@@ -1230,7 +1230,10 @@ fn wheel_and_side_buttons() {
 
     s.app.act(Action::Settings);
     s.settle();
-    s.app.on_wheel(s.app.layout.settings.unwrap().center().0, 300.0, -99.0, false, false);
+    let area = s.app.layout.settings.unwrap();
+    while s.app.layout.rect(Id::Wheel).unwrap().bottom() > area.bottom() {
+        s.app.on_wheel(area.center().0, 300.0, -1.0, false, false);
+    }
     s.click(Id::Wheel);
     s.draw("wheel switch");
     assert!(s.app.settings().wheel_leafs);
@@ -2786,5 +2789,197 @@ fn an_edited_photo_stays_where_it_is() {
             places.push([r.x, r.y, r.w, r.h].map(f32::round));
         }
         assert!(places.iter().all(|p| *p == places[0]), "{places:?}");
+    }
+}
+
+#[test]
+fn text_is_picked() {
+    use crate::ocr::{Reading, Slab};
+    let folder = Folder::new("text");
+    let mut s = Scene::new(&folder.file(4), true, Backdrop::Mica);
+    let (w, h) = s.app.shown_size().unwrap();
+    let line = |y: f32, w: f32| Slab { x: 60.0 + w / 2.0, y, w, h: 30.0, angle: 0.0 };
+    let turned = Slab { x: w as f32 * 0.7, y: h as f32 * 0.5, w: 330.0, h: 34.0, angle: 0.4 };
+    let lines = [
+        ("Sales have grown by 50 % compared", line(80.0, 560.0)),
+        ("to last year.", line(120.0, 200.0)),
+        ("Another paragraph", line(260.0, 290.0)),
+        ("turned text", turned),
+    ];
+    s.app.read_for_test(Reading::made_of(&lines, (w, h)));
+    s.settle();
+    assert_eq!(s.app.reading().unwrap().blocks.len(), 3);
+    s.draw("text read");
+
+    let stage = s.app.stage().unwrap();
+    let r = s.app.view.image_rect(&stage);
+    let k = r.w / w as f32;
+    let at = |x: f32, y: f32| (r.x + x * k, r.y + y * k);
+    let copied = |s: &mut Scene| {
+        let text = s.app.effects.drain(..).rev().find_map(|e| match e {
+            Effect::CopyText(t, _) => Some(t),
+            _ => None,
+        });
+        text.unwrap_or_default()
+    };
+    s.app.effects.clear();
+    drag(&mut s, &[at(60.0, 80.0), at(200.0, 90.0), at(160.0, 121.0)]);
+    s.draw("text picked");
+    assert_eq!(copied(&mut s), "", "only picked so far");
+    s.app.act(Action::Copy);
+    let some = copied(&mut s);
+    assert!(some.starts_with("Sales have grown by 50 % compared to la"), "{some}");
+    s.app.act(Action::CopyPicked);
+    assert_eq!(copied(&mut s), some);
+    // A click means all of it, and shows that.
+    drag(&mut s, &[at(100.0, 80.0)]);
+    assert_eq!(copied(&mut s), "Sales have grown by 50 % compared to last year.");
+    s.app.act(Action::CopyPicked);
+    assert_eq!(copied(&mut s), "Sales have grown by 50 % compared to last year.");
+    let (x, y) = at(80.0, 80.0);
+    s.app.on_double_click(x, y);
+    assert_eq!(copied(&mut s), "Sales");
+    s.app.act(Action::PickAll);
+    s.app.act(Action::Copy);
+    assert!(copied(&mut s).contains("last year.\r\n\r\nAnother"));
+    s.click(Id::PanelMarkdown);
+    assert!(copied(&mut s).contains("last year.\n\n"));
+    let (r, _) = s.app.passage_rect(1);
+    s.app.on_mouse_move(r.x + 20.0, r.center().1);
+    s.settle();
+    s.draw("text panel");
+    s.app.on_mouse_down(r.x + 20.0, r.center().1);
+    s.app.on_mouse_up(r.x + 20.0, r.center().1);
+    assert_eq!(copied(&mut s), "Another paragraph");
+    // Beside the text, the picture is still a picture.
+    drag(&mut s, &[at(w as f32 * 0.5, h as f32 * 0.9)]);
+    assert!(s.app.picked_on_screen().is_empty() && copied(&mut s).is_empty());
+    // Not the picture, either.
+    s.app.effects.clear();
+    s.app.act(Action::CopyPicked);
+    assert_eq!(s.app.toast.as_deref(), Some(s.app.s.pick_first));
+    assert!(!s.app.effects.iter().any(|e| matches!(e, Effect::CopyFiles(..))));
+    // The wheel only zooms, whatever it does otherwise.
+    let (x, y) = at(w as f32 * 0.5, h as f32 * 0.9);
+    let (index, scale) = (s.app.index(), s.app.view.image_rect(&stage).w);
+    s.app.on_wheel(x, y, 2.0, false, true);
+    s.app.on_wheel(x, y, 1.0, true, false);
+    assert!(s.app.index() == index && s.app.shows_text());
+    s.settle();
+    assert!(s.app.view.image_rect(&s.app.stage().unwrap()).w > scale);
+}
+
+#[test]
+fn codes_lead_somewhere() {
+    let folder = Folder::new("codes");
+    std::fs::write(folder.file(4), bmp(&crate::codes::tests::picture(6.0, 0.2))).unwrap();
+    for dark in [true, false] {
+        let mut s = Scene::new(&folder.file(4), dark, Backdrop::Mica);
+        s.wait(|a| !a.codes().is_empty());
+        let (x, y) = s.app.view.image_rect(&s.app.stage().unwrap()).center();
+        assert!(s.app.code_card().is_none());
+        s.app.on_mouse_move(x, y);
+        s.settle();
+        let (_, card) = s.app.code_card().unwrap();
+        // On the way to the card it stays.
+        s.app.on_mouse_move(card.center().0, card.y - 3.0);
+        s.app.on_mouse_move(card.center().0, card.center().1);
+        s.settle();
+        s.draw(if dark { "code dark" } else { "code light" });
+        assert_eq!(s.app.hover, Some(Id::CodeCard));
+        s.app.effects.clear();
+        s.app.on_mouse_down(card.center().0, card.center().1);
+        s.app.on_mouse_up(card.center().0, card.center().1);
+        let leads = |e: &Effect| matches!(e, Effect::OpenLink(l) if l == "https://github.com/0MDP");
+        assert!(s.app.effects.iter().any(leads));
+        s.app.on_mouse_move(card.x - 100.0, 200.0);
+        assert!(s.app.code_card().is_none());
+        s.app.act(Action::Rotate(1));
+        s.wait(|a| !a.codes().is_empty());
+        s.app.act(Action::Go(1));
+        assert!(s.app.codes().is_empty());
+    }
+}
+
+#[test]
+fn networks_are_offered_once() {
+    let folder = Folder::new("offer");
+    for dark in [true, false] {
+        let mut s = Scene::new(&folder.file(4), dark, Backdrop::Mica);
+        let settings = Settings { asked_text: false, ..s.app.settings() };
+        assert!(s.app.settings().asked_text);
+        s.app = {
+            let theme = s.app.theme;
+            let mut app =
+                App::new(Loader::new((1920, 1080)), strings(settings.language), theme, settings);
+            app.size = (1560, 820);
+            app.set_renderer(s.app.gfx.take().unwrap());
+            app.open(folder.file(4));
+            app
+        };
+        s.wait(|a| a.picture().is_some());
+        s.settle();
+        s.app.act(Action::Ocr);
+        s.settle();
+        s.hover(Id::Want(1));
+        s.draw(if dark { "offer dark" } else { "offer light" });
+        assert_eq!(s.app.question.as_ref().unwrap().wants, [true, false]);
+        s.click(Id::Want(0));
+        assert_eq!(s.app.question.as_ref().unwrap().wants, [false, false]);
+        s.app.effects.clear();
+        s.click(Id::No);
+        assert!(s.app.effects.iter().any(|e| matches!(e, Effect::SaveSettings)));
+        assert!(s.app.question.is_none() && s.app.settings().asked_text);
+        s.wait(|a| !matches!(a.text, TextScan::Running));
+        s.app.act(Action::Ocr);
+        s.app.act(Action::Ocr);
+        assert!(s.app.question.is_none());
+    }
+}
+
+#[test]
+fn networks_in_the_settings() {
+    let folder = Folder::new("models");
+    for dark in [true, false] {
+        let mut s = Scene::new(&folder.file(4), dark, Backdrop::Mica);
+        s.app.act(Action::Settings);
+        s.app.models_for_test([true, false, true, false], false);
+        s.settle();
+        let panel = s.app.layout.panel.unwrap();
+        s.app.on_wheel(panel.center().0, panel.center().1, -50.0, false, false);
+        s.settle();
+        s.draw(if dark { "models dark" } else { "models light" });
+        s.app.on_wheel(panel.center().0, panel.center().1, 6.0, false, false);
+        s.settle();
+        s.draw(if dark { "models above dark" } else { "models above light" });
+    }
+}
+
+/// Reads the pictures in `MITE_PAGES` with the networks in `MITE_MODELS`.
+#[test]
+#[ignore]
+fn pages_are_read() {
+    let dir = std::env::var_os("MITE_PAGES").unwrap();
+    for file in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+        let files = std::fs::read_dir(file.parent().unwrap()).unwrap().count();
+        let mut s = Scene::new_with(&file, true, files);
+        s.app.act(Action::Ocr);
+        let begun = Instant::now();
+        s.wait(|a| !matches!(a.text, TextScan::Running));
+        println!("text after {:?}", begun.elapsed());
+        while s.app.reading().is_some_and(|r| r.unfinished) {
+            assert!(begun.elapsed() < Duration::from_secs(50));
+            s.app.on_loaded();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let name = file.file_stem().unwrap().to_string_lossy().into_owned();
+        println!("==== {name}, {:?}", begun.elapsed());
+        s.settle();
+        s.draw(&format!("page {name}"));
+        let Some(r) = s.app.reading() else { panic!("nothing was read") };
+        println!("{}\n---- {:?}", r.markdown(), r.codes);
+        for l in &r.lines {
+            println!("{:.0} {:.0}, {:.0} x {:.0}: {}", l.at.x, l.at.y, l.at.w, l.at.h, l.text);
+        }
     }
 }

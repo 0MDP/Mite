@@ -12,6 +12,7 @@ mod editor;
 mod export;
 mod info;
 mod outside;
+mod reading;
 mod waiting;
 
 use std::cell::{Cell, OnceCell};
@@ -23,6 +24,7 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::UI::Shell::IAssocHandler;
 
 use crate::catalog::{Filters, Group, How, Known, Listing, Place, Query, Sort, within};
+use crate::codes::Code;
 use crate::decode::{Decoded, Exif, Frame, Orientation, Pixels, Tones};
 use crate::drawing::{Point, Tool};
 use crate::edit::Recipe;
@@ -32,7 +34,8 @@ use crate::folder::{self, Entry};
 use crate::gallery::{Gallery, Look, SIZE, SIZES};
 use crate::gfx::{Font, Gfx, Icon, Symbol, Texture};
 use crate::i18n::{Strings, strings};
-use crate::loader::{Done, Job, Loader, MOVING_THREADS, Shot, THUMBS, TINY};
+use crate::loader::{Done, Job, Loader, MOVING_THREADS, THUMBS, TINY};
+use crate::ocr::Spot;
 use crate::paint::Theme;
 use crate::search::Engine;
 use crate::settings::{Backdrop, Bars, Language, Repeat, Settings};
@@ -42,10 +45,10 @@ use crate::strip::Strip;
 use crate::ui::{self, Extra, Id, Layout, Rect, Room};
 use crate::video::Player;
 use crate::view::{self, Stage, View};
-use crate::{ocr, shell, sizes};
+use crate::{shell, sizes};
 pub use address::{MAX_RECENT, shortened};
 pub use board::{Board, INKS, TRAIL, Trail, rainbow};
-pub use deletion::{About, Question};
+pub use deletion::{About, NETWORKS, Question};
 pub use editor::{Aspect, Control, EditCursor, Editor, Hold};
 pub use export::{Export, PERCENTS, Step};
 #[cfg(test)]
@@ -53,6 +56,8 @@ pub use info::Does;
 pub use info::{Block, INFO_TOP};
 use outside::Tv;
 use waiting::{Batch, Fetching};
+
+pub use reading::{TextScan, model_rows};
 
 pub use waiting::Notice;
 
@@ -216,6 +221,8 @@ pub enum Action {
     Copy,
     CopyPath,
     CopyAllText,
+    /// Only text: never the picture, as long as the text of it is shown.
+    CopyPicked,
     Reveal,
     Wallpaper,
     Properties,
@@ -300,7 +307,20 @@ pub enum Action {
     NoticeStop,
     /// Whether one can draw without opening the editor.
     QuickDraw,
-    DeleteStored(u8),
+    DeleteStored,
+    /// Downloads one of the networks, or deletes it.
+    Model(u8),
+    /// One of the networks offered in a question.
+    Want(u8),
+    /// All videos equally loud, or as they are.
+    Even,
+    /// Icons of the sites that codes lead to.
+    SiteIcons,
+    /// Goes where the code under the pointer leads.
+    OpenCode,
+    /// Picks all of the text that was read.
+    PickAll,
+    CopyMarkdown,
     /// Asks for a folder that no gallery is to show.
     Exclude,
     /// Shows the excluded folder with this number again.
@@ -396,13 +416,6 @@ pub enum Panel {
     Info,
     Text,
     Settings,
-}
-
-pub enum TextScan {
-    None,
-    Running,
-    Done(Vec<ocr::Line>),
-    Failed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -506,6 +519,11 @@ enum Drag {
     },
     Thickness,
     Hue,
+    /// Picks some of the text on the picture, beginning here.
+    Text {
+        from: Spot,
+        moved: bool,
+    },
     /// Picks what lies between two files in the gallery.
     Choose {
         from: usize,
@@ -734,9 +752,26 @@ pub struct App {
     pub panel: Option<Panel>,
     pub exif: Option<(PathBuf, Exif)>,
     pub text: TextScan,
-    /// Number of frames of videos that were read so far.
-    shots: u64,
-    /// The same for the web.
+    /// How many times something was read, to tell what is outdated.
+    reads: u64,
+    /// The part of the text that is picked.
+    picked: Option<(Spot, Spot)>,
+    /// The text as it is in the panel.
+    pub passages: Vec<reading::Passage>,
+    /// What codes were found in a file that is turned this often.
+    codes: Option<(PathBuf, u8, Vec<Code>)>,
+    /// The one the pointer is at, and how wide its card is.
+    code_over: Option<(usize, f32)>,
+    /// Icons of the sites they lead to, if they have one, and whether to ask.
+    pub sites: HashMap<String, Option<Texture>>,
+    pub site_icons: bool,
+    asked_text: bool,
+    /// Whether all videos are to be equally loud, how loud they are, and what the
+    /// sound of the current one is multiplied with.
+    pub even: bool,
+    loud: HashMap<PathBuf, f32>,
+    gain: f32,
+    /// Frames of videos that were looked up in the web.
     finds: u64,
     pub text_scroll: f32,
     pub menu: Option<Menu>,
@@ -758,11 +793,12 @@ pub struct App {
     copied: Option<Recipe>,
     batch: Option<Batch>,
     fetching: Option<Fetching>,
-    fetch_next: Option<Brain>,
+    fetch_next: VecDeque<Brain>,
     news: Option<Notice>,
     pub quick_draw: bool,
-    /// Bytes of the networks and of the originals.
-    pub stored: [u64; 2],
+    /// Bytes of the originals, and which networks there are.
+    pub stored: u64,
+    pub models: [bool; Brain::ALL.len()],
     pub ask_delete: bool,
     /// What can be brought back, the last at the end.
     recycled: Vec<Vec<shell::Recycled>>,
@@ -883,7 +919,17 @@ impl App {
             panel: None,
             exif: None,
             text: TextScan::None,
-            shots: 0,
+            reads: 0,
+            picked: None,
+            passages: Vec::new(),
+            codes: None,
+            code_over: None,
+            sites: HashMap::new(),
+            site_icons: settings.site_icons,
+            asked_text: settings.asked_text,
+            even: settings.even,
+            loud: HashMap::new(),
+            gain: 1.0,
             finds: 0,
             text_scroll: 0.0,
             menu: None,
@@ -899,10 +945,11 @@ impl App {
             copied: None,
             batch: None,
             fetching: None,
-            fetch_next: None,
+            fetch_next: VecDeque::new(),
             news: None,
             quick_draw: settings.quick_draw,
-            stored: [0; 2],
+            stored: 0,
+            models: Default::default(),
             ask_delete: settings.ask_delete,
             recycled: Vec::new(),
             saving: false,
@@ -951,6 +998,9 @@ impl App {
             glow: self.shades,
             rounded: self.rounded,
             quick_draw: self.quick_draw,
+            even: self.even,
+            site_icons: self.site_icons,
+            asked_text: self.asked_text,
             bars: self.bars,
             filters: self.filters.clone(),
             recent: self.recent.clone(),
@@ -1054,13 +1104,14 @@ impl App {
                 panel: self.panel.is_some(),
                 panel_w: self.panel_w,
                 panel_copy: match (self.panel, &self.text) {
-                    (Some(Panel::Text), TextScan::Done(lines)) => !lines.is_empty(),
+                    (Some(Panel::Text), TextScan::Done(r)) => !r.blocks.is_empty(),
                     (panel, _) => panel == Some(Panel::Info),
                 },
+                panel_text: self.panel == Some(Panel::Text),
                 settings: self.panel == Some(Panel::Settings),
                 settings_scroll: self.settings_scroll,
                 excluded: self.excluded.len(),
-                stored: self.stored.map(|n| n > 0),
+                stored: self.stored > 0,
                 quick_draw: self.quick_draw,
                 fullscreen: self.fullscreen,
                 floating: self.bars == Bars::Floating,
@@ -1102,12 +1153,13 @@ impl App {
         }
         if let Some(q) = &self.question {
             let (w, h) = (self.width(), self.height());
-            let choice = matches!(q.about, About::Deleting(_));
+            let choices = self.choices(q);
             let buttons = q.answers(self.s).map(|s| label(s, 40.0).max(96.0));
             let text = f32::from(self.text_scale) / 100.0;
-            ui::question(&mut self.layout, (w, h, text), buttons, choice);
+            ui::question(&mut self.layout, (w, h, text), buttons, &choices);
         }
         self.fit_preview();
+        self.arrange_passages();
         self.settings_scroll = self.settings_scroll.min(self.layout.settings_room);
         self.dirty = true;
         if self.editor.is_some() {
@@ -1345,7 +1397,7 @@ impl App {
         self.stop_typing();
         self.end_export();
         self.question = None;
-        self.text = TextScan::None;
+        self.forget_reading();
         self.menu = None;
         self.drag = None;
         self.board.current = None;
@@ -2004,7 +2056,7 @@ impl App {
         if self.errors.contains_key(&path) {
             self.learn_basics();
         }
-        self.text = TextScan::None;
+        self.forget_reading();
         if self.panel != Some(Panel::Info) {
             self.text_scroll = 0.0;
         }
@@ -2042,6 +2094,7 @@ impl App {
         if let Some(path) = self.current.as_ref().filter(|_| self.is_video()) {
             let own = self.volumes.iter().find(|(p, _)| p == path);
             self.volume = own.map_or(self.default_volume, |(_, v)| *v);
+            self.begin_gain();
         }
         (self.begun, self.waited) = (None, true);
         (self.only_sound, self.live) = (false, Live::default());
@@ -2059,7 +2112,7 @@ impl App {
         let ready = self.prepared.iter().position(|p| self.current.as_ref() == Some(&p.path));
         if let Some(i) = ready.filter(|_| play) {
             let mut player = self.prepared.swap_remove(i);
-            player.set_volume(self.volume, self.is_silent());
+            player.set_volume(self.volume, self.is_silent(), self.gain);
             player.play(self.autoplay);
             self.waited = false;
             self.effects.push(Effect::StopTimer(Timer::Play));
@@ -2117,7 +2170,7 @@ impl App {
             // One has been faster.
             if self.video.is_none() && self.can_play && !self.browsing {
                 let player = player.map(|mut p| {
-                    p.set_volume(self.volume, self.is_silent());
+                    p.set_volume(self.volume, self.is_silent(), self.gain);
                     p.play(self.starts());
                     p
                 });
@@ -2165,7 +2218,7 @@ impl App {
         }
         match player {
             Ok(p) => {
-                p.set_volume(self.volume, self.is_silent());
+                p.set_volume(self.volume, self.is_silent(), self.gain);
                 self.video = Some(p);
             }
             Err(e) => self.video_failed(path, e.message().to_string()),
@@ -2351,7 +2404,7 @@ impl App {
 
     fn tell_volume(&self) {
         if let Some(v) = &self.video {
-            v.set_volume(self.volume, self.is_silent());
+            v.set_volume(self.volume, self.is_silent(), self.gain);
         }
     }
 
@@ -2409,6 +2462,9 @@ impl App {
             // Only a click: from the one that was picked last.
             let last = self.anchor.as_ref().and_then(|p| self.gallery.index_of(p));
             self.choose_between(last.unwrap_or(*from), *from, before);
+        }
+        if let Some(Drag::Text { from, moved: false }) = drag {
+            self.copy_block_at(from);
         }
         if let Some(Drag::Seek { playing }) = drag {
             if let Some(v) = self.video.as_mut().filter(|_| playing) {
@@ -2468,6 +2524,11 @@ impl App {
             }
         }
         let photo = !folder::is_video(&current);
+        let unheard = !photo && self.even && !self.loud.contains_key(&current);
+        if unheard && !Entry::new(current.clone()).is_in_cloud() {
+            self.queue(Job::Loudness(current.clone()), false);
+        }
+        self.look_for_codes();
         if photo
             && self.panel == Some(Panel::Info)
             && self.exif.as_ref().is_none_or(|e| e.0 != current)
@@ -2783,33 +2844,22 @@ impl App {
                         None => self.notify(self.s.failed),
                     }
                 }
-                Done::Ocr(path, turns, lines) => {
-                    self.pending.remove(&Job::Ocr(path.clone(), turns));
-                    let now = self.turns.get(&path).copied().unwrap_or(0);
-                    let wanted = self.panel == Some(Panel::Text);
-                    if wanted && self.current.as_ref() == Some(&path) && now == turns {
-                        self.text = lines.map_or(TextScan::Failed, TextScan::Done);
-                    }
+                Done::Codes(path, turns, codes) => self.on_codes(path, turns, codes),
+                Done::SiteIcon(host, icon) => {
+                    self.pending.remove(&Job::SiteIcon(host.clone()));
+                    let g = self.gfx.as_ref();
+                    let icon = icon.and_then(|p| g?.upload(p, None).ok());
+                    self.sites.insert(host, icon);
                 }
+                Done::Loudness(path, loud) => self.on_loudness(path, loud),
                 Done::Find(job, page) => self.on_found(job, page),
                 Done::Device(device) => self.on_device(device),
                 Done::Looked => self.on_looked(),
                 Done::Cast(number, news) => self.on_cast_news(number, news),
-                Done::OcrFrame(shot, lines) => {
-                    // Nothing asks for the same one again.
-                    let number = shot.0;
-                    self.pending.retain(|j| !matches!(j, Job::OcrFrame(s, _) if *s == shot));
-                    if number == self.shots && matches!(self.text, TextScan::Running) {
-                        self.text = lines.map_or(TextScan::Failed, TextScan::Done);
-                    }
-                }
             }
             self.dirty = true;
         }
-        if self.panel == Some(Panel::Text) && self.layout.panel_plate.1.is_empty() {
-            // What was read can be copied now.
-            self.relayout();
-        }
+        self.look_for_codes();
         if moving {
             self.load_moving();
         }
@@ -3017,6 +3067,9 @@ impl App {
         for p in &mut self.programs {
             p.icon = p.icon.take().and_then(|t| g.adopt(t));
         }
+        for icon in self.sites.values_mut() {
+            *icon = icon.take().and_then(|t| g.adopt(t));
+        }
         self.gfx = Some(g);
         self.redo_rescued();
         self.redo_editor();
@@ -3099,7 +3152,10 @@ impl App {
                 let free = self.menu.is_none() && self.pressed.is_none() && self.browsing;
                 self.named = self.pointed_at().filter(|_| free);
             }
-            Timer::Prepare => self.prepare_videos(),
+            Timer::Prepare => {
+                self.prepare_videos();
+                self.listen_near();
+            }
             Timer::Slow => self.slow = true,
             Timer::News => {
                 self.news = None;
@@ -3176,6 +3232,7 @@ impl App {
         let dt = self.last_frame.map_or(1.0 / 60.0, |t| (now - t).as_secs_f32().min(0.05));
         let mut moving = self.view.step(dt);
         moving |= self.step_video();
+        moving |= self.step_gain(dt);
         moving |= self.choose_beyond(dt);
         moving |= self.step_live(dt);
         moving |= self.step_laser();
@@ -3316,6 +3373,15 @@ impl App {
             Some(Drag::Timeline) => return self.drag_timeline(y),
             Some(Drag::Seek { .. }) => return self.seek_to(x),
             Some(Drag::Volume) => return self.volume_to(x),
+            Some(Drag::Text { from, moved }) => {
+                let (px, py) = self.pressed_at;
+                *moved |= (x - px).hypot(y - py) > DRAG_START;
+                if *moved {
+                    let from = *from;
+                    self.pick_to(from, x, y);
+                }
+                return;
+            }
             Some(Drag::Choose { from, .. }) => {
                 // A shaking hand is not meant to pick anything yet.
                 let from = *from;
@@ -3357,6 +3423,7 @@ impl App {
             self.effects.extend([Effect::Capture(false), Effect::DragOut(files)]);
             return;
         }
+        self.track_code(x, y);
         let in_menu = self.menu.as_ref().is_some_and(|m| m.covers(x, y));
         self.set_hover(if in_menu { None } else { self.hit(x, y) });
         if let Some(menu) = &mut self.menu {
@@ -3400,7 +3467,7 @@ impl App {
 
     pub fn on_mouse_leave(&mut self) {
         self.forget_name();
-        self.mouse = None;
+        (self.mouse, self.code_over) = (None, None);
         self.set_hover(None);
         self.point_beside_menu();
         if self.video.is_some() {
@@ -3526,8 +3593,7 @@ impl App {
                 self.hue_to(x);
             }
             Some(Id::Canvas) => {
-                if let Some(i) = self.text_line_at(x, y) {
-                    self.copy_line(i);
+                if self.press_text(x, y) {
                     // Letting go must not start the video.
                     self.pressed = None;
                 } else if self.stage().is_some_and(|s| self.view.can_drag(&s)) {
@@ -3587,8 +3653,8 @@ impl App {
                 }
             }
             Some(Id::Panel) => {
-                if let Some(i) = self.panel_line_at(x, y) {
-                    self.copy_line(i);
+                if let Some(i) = self.block_in_panel(x, y) {
+                    self.copy_block(i);
                 }
             }
             Some(id) => {
@@ -3622,7 +3688,7 @@ impl App {
         if self.opened.is_some_and(|t| t.elapsed() < DOUBLE_CLICK) {
             return;
         }
-        if self.text_line_at(x, y).is_some() {
+        if self.code_card().is_some_and(|(_, r)| r.contains(x, y)) || self.pick_word(x, y) {
             return;
         }
         if self.video.is_some() {
@@ -3683,7 +3749,9 @@ impl App {
             Some(Id::Film | Id::FilmBar | Id::FilmPrev | Id::FilmNext) => {
                 self.scroll_film(self.film_target - ticks * 160.0);
             }
-            Some(Id::Panel | Id::PanelClose | Id::PanelCopy | Id::PanelEdge) => {
+            Some(
+                Id::Panel | Id::PanelClose | Id::PanelCopy | Id::PanelMarkdown | Id::PanelEdge,
+            ) => {
                 self.text_scroll = (self.text_scroll - ticks * 60.0).clamp(0.0, self.text_room());
             }
             Some(Id::Volume | Id::Mute) => self.act(Action::Louder(ticks * 0.05)),
@@ -3691,7 +3759,8 @@ impl App {
                 self.zoom_gallery(self.look.size * GALLERY_ZOOM.powf(ticks), Some((x, y)));
             }
             _ if self.browsing => self.scroll_gallery(self.gallery.target - ticks * 150.0),
-            _ if shift || ctrl != self.wheel_leafs => {
+            // Whoever reads what is on the picture does not want another one.
+            _ if (shift || ctrl != self.wheel_leafs) && self.panel != Some(Panel::Text) => {
                 if self.wheel_rest * ticks < 0.0 {
                     self.wheel_rest = 0.0;
                 }
@@ -3739,6 +3808,11 @@ impl App {
                 Some(Id::Preview)
             }
             Some(Id::Draw) if !self.draw_visible() => Some(Id::Canvas),
+            Some(Id::Canvas | Id::Prev | Id::Next)
+                if self.code_card().is_some_and(|(_, r)| r.contains(x, y)) =>
+            {
+                Some(Id::CodeCard)
+            }
             _ => hit,
         }
     }
@@ -3769,34 +3843,7 @@ impl App {
         seen.find(|i| self.strip.cell(film, self.film_scroll, *i).contains(x, y))
     }
 
-    // ---- Recognised text ----
-
-    /// Position of a recognised line on the canvas.
-    pub fn text_rect(&self, line: &ocr::Line) -> Option<Rect> {
-        let r = self.view.image_rect(&self.stage()?);
-        let a = line.at;
-        Some(Rect::new(r.x + a.x * r.w, r.y + a.y * r.h, a.w * r.w, a.h * r.h).inset(-3.0))
-    }
-
-    pub fn text_line_at(&self, x: f32, y: f32) -> Option<usize> {
-        let TextScan::Done(lines) = &self.text else { return None };
-        lines.iter().position(|l| self.text_rect(l).is_some_and(|r| r.contains(x, y)))
-    }
-
-    /// Row of a recognised line in the side panel.
-    pub fn panel_row(&self, index: usize) -> Rect {
-        let p = self.layout.panel.unwrap_or_default();
-        let y = p.y + 76.0 + index as f32 * 30.0 - self.text_scroll;
-        Rect::new(p.x + 10.0, y, p.w - 20.0, 30.0)
-    }
-
-    pub fn panel_line_at(&self, x: f32, y: f32) -> Option<usize> {
-        let TextScan::Done(lines) = &self.text else { return None };
-        if self.panel != Some(Panel::Text) || y < self.layout.panel?.y + 76.0 {
-            return None;
-        }
-        (0..lines.len()).find(|i| self.panel_row(*i).contains(x, y))
-    }
+    // ---- The panel ----
 
     /// Something would happen on a click in the panel.
     pub fn points_at_fact(&self) -> bool {
@@ -3807,9 +3854,7 @@ impl App {
     fn text_room(&self) -> f32 {
         match (&self.text, self.panel, self.layout.panel) {
             (_, Some(Panel::Info), Some(p)) => (self.info(self.gfx.as_ref()).height - p.h).max(0.0),
-            (TextScan::Done(lines), Some(Panel::Text), Some(p)) => {
-                (lines.len() as f32 * 30.0 + 88.0 - p.h).max(0.0)
-            }
+            (TextScan::Done(_), Some(Panel::Text), Some(p)) => self.passages_room(p.h),
             _ => 0.0,
         }
     }
@@ -3817,18 +3862,11 @@ impl App {
     /// Another frame of the video will be shown: what was read is not there.
     fn forget_text(&mut self) {
         if self.is_video() && !matches!(self.text, TextScan::None) {
-            self.text = TextScan::None;
+            self.forget_reading();
             if self.panel == Some(Panel::Text) {
                 self.panel = None;
             }
             self.relayout();
-        }
-    }
-
-    fn copy_line(&mut self, index: usize) {
-        if let TextScan::Done(lines) = &self.text {
-            let text = lines[index].text.clone();
-            self.effects.push(Effect::CopyText(text, self.s.text_copied));
         }
     }
 
@@ -3875,7 +3913,13 @@ impl App {
             Id::Later => Action::Later,
             Id::NoticeStop => Action::NoticeStop,
             Id::QuickDraw => Action::QuickDraw,
-            Id::Stored(n) => Action::DeleteStored(n),
+            Id::Stored => Action::DeleteStored,
+            Id::Model(n) => Action::Model(n),
+            Id::Want(n) => Action::Want(n),
+            Id::Even => Action::Even,
+            Id::SiteIcons => Action::SiteIcons,
+            Id::CodeCard => Action::OpenCode,
+            Id::PanelMarkdown => Action::CopyMarkdown,
             Id::Tool(tool) => Action::Take(tool),
             Id::Extra(extra) => Action::Extra(extra),
             Id::Ink(n) => Action::Ink(n),
@@ -3996,6 +4040,12 @@ impl App {
         if let Some(q) = &mut self.question {
             match action {
                 Action::NotAgain => return q.not_again = !q.not_again,
+                Action::Want(n) => {
+                    if let Some(w) = q.wants.get_mut(usize::from(n)) {
+                        *w = !*w;
+                    }
+                    return;
+                }
                 Action::Answer(yes) => return self.answer(yes),
                 // Whatever the question is about, nothing gets lost that way.
                 Action::Escape => return self.answer(false),
@@ -4013,7 +4063,21 @@ impl App {
                 self.quick_draw = !self.quick_draw;
                 return self.relayout();
             }
-            Action::DeleteStored(n) => return self.delete_stored(n),
+            Action::DeleteStored => return self.delete_stored(),
+            Action::Model(n) => {
+                if let Some(brain) = Brain::ALL.get(usize::from(n)) {
+                    self.switch_model(*brain);
+                }
+                return;
+            }
+            Action::OpenCode => return self.open_code(),
+            Action::SiteIcons => return self.site_icons = !self.site_icons,
+            Action::Even => {
+                self.even = !self.even;
+                self.begin_gain();
+                self.tell_volume();
+                return self.listen_near();
+            }
             Action::ApplyEdits => {
                 if let Some(path) = self.target.take() {
                     self.ask_to_apply(self.applicable(&self.together_with(path)));
@@ -4036,7 +4100,7 @@ impl App {
                     self.effects.push(Effect::ToggleFullscreen);
                 }
                 self.panel = (self.panel != Some(Panel::Settings)).then_some(Panel::Settings);
-                self.text = TextScan::None;
+                self.forget_reading();
                 self.settings_scroll = 0.0;
                 self.count_stored();
                 return self.relayout();
@@ -4057,7 +4121,7 @@ impl App {
                 return self.load_moving();
             }
             Action::AskDelete => return self.ask_delete = !self.ask_delete,
-            Action::Answer(_) | Action::NotAgain => return,
+            Action::Answer(_) | Action::NotAgain | Action::Want(_) => return,
             // In a field it would mean something else.
             Action::Undo | Action::Redo if self.typing() => return,
             // While drawing, nobody thinks of files that were deleted.
@@ -4083,7 +4147,7 @@ impl App {
             Action::Issues => return self.effects.push(Effect::OpenLink(ISSUES.to_owned())),
             Action::ClosePanel => {
                 self.panel = None;
-                self.text = TextScan::None;
+                self.forget_reading();
                 return self.relayout();
             }
             Action::Home => return self.open_gallery(Place::Home),
@@ -4101,6 +4165,8 @@ impl App {
         let video = self.is_video();
         match action {
             Action::Print | Action::Wallpaper if video => {}
+            Action::CopyPicked => self.copy_shown_text(),
+            Action::Copy if self.layer().is_none() && self.copy_picked() => {}
             Action::Copy if video => self.effects.push(Effect::CopyFiles(vec![path], None)),
             Action::PlayPause => {
                 self.forget_text();
@@ -4184,21 +4250,13 @@ impl App {
             Action::CopyAllText if self.panel == Some(Panel::Info) => {
                 self.effects.push(Effect::CopyText(self.info_text(), self.s.copied));
             }
-            Action::CopyAllText => {
-                if let TextScan::Done(lines) = &self.text
-                    && !lines.is_empty()
-                {
-                    let all: Vec<_> = lines.iter().map(|l| l.text.as_str()).collect();
-                    let text = all.join("\r\n");
-                    self.effects.push(Effect::CopyText(text, self.s.text_copied));
-                }
-            }
+            Action::CopyAllText => self.copy_all_text(false),
+            Action::CopyMarkdown => self.copy_all_text(true),
             Action::Rotate(n) => {
                 *self.turns.entry(path).or_insert(0) += n;
                 let turns = self.turns.values_mut();
                 turns.for_each(|t| *t %= 4);
-                self.shots += 1;
-                self.text = TextScan::None;
+                self.forget_reading();
                 if self.panel == Some(Panel::Text) {
                     self.panel = None;
                 }
@@ -4218,7 +4276,7 @@ impl App {
             }
             Action::Info => {
                 self.panel = (self.panel != Some(Panel::Info)).then_some(Panel::Info);
-                self.text = TextScan::None;
+                self.forget_reading();
                 self.text_scroll = 0.0;
                 self.relayout();
                 self.load();
@@ -4229,22 +4287,8 @@ impl App {
                     self.scroll_film(self.film_target + n * (film.w - 2.0 * self.strip.cell_w()));
                 }
             }
-            Action::Ocr if self.panel == Some(Panel::Text) => self.act(Action::ClosePanel),
-            Action::Ocr => {
-                let turns = self.turns.get(&path).copied().unwrap_or(0);
-                let job = if video {
-                    let Some(frame) = self.still() else { return };
-                    self.shots += 1;
-                    Job::OcrFrame(Shot(self.shots, frame), turns)
-                } else {
-                    Job::Ocr(path, turns)
-                };
-                self.panel = Some(Panel::Text);
-                self.text = TextScan::Running;
-                self.text_scroll = 0.0;
-                self.queue(job, true);
-                self.relayout();
-            }
+            Action::Ocr => self.read_picture(),
+            Action::PickAll => self.pick_all(),
             Action::Slideshow => {
                 self.slideshow = !self.slideshow;
                 if self.slideshow {
@@ -4320,7 +4364,12 @@ impl App {
             | Action::On(_)
             | Action::NoticeStop
             | Action::QuickDraw
-            | Action::DeleteStored(_)
+            | Action::DeleteStored
+            | Action::Model(_)
+            | Action::OpenCode
+            | Action::SiteIcons
+            | Action::Even
+            | Action::Want(_)
             | Action::ApplyEdits
             | Action::Export(_)
             | Action::ClosePanel
@@ -4426,6 +4475,16 @@ impl App {
     fn list_again(&mut self) {
         // At once: this is about what others should not see.
         self.effects.push(Effect::SaveSettings);
+        self.show_list_again();
+    }
+
+    /// Another window has changed them.
+    pub fn set_excluded(&mut self, excluded: Vec<PathBuf>) {
+        self.excluded = excluded;
+        self.show_list_again();
+    }
+
+    fn show_list_again(&mut self) {
         self.relayout();
         if self.gallery.loaded || self.browsing {
             let job = self.gallery_job(self.gallery.place.clone(), self.gallery.known.clone());
@@ -4962,7 +5021,8 @@ impl App {
                 (self.room_name(room), "")
             }
             Id::NoticeStop => (s.cancel, ""),
-            Id::Stored(_) => (s.delete_stored, ""),
+            Id::Stored => (s.delete_stored, ""),
+            Id::PanelMarkdown => (s.copy_markdown, ""),
             Id::Draw if self.board.open => (s.stop_drawing, "B"),
             Id::Draw => (s.draw, "B"),
             Id::Tool(Tool::Brush) => (s.brush, ""),

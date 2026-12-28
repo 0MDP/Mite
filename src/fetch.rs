@@ -17,9 +17,15 @@ use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::*;
 use windows::core::{Error, HSTRING, PCWSTR, PWSTR, Result, w};
 
-/// A neural network.
+use crate::ocr;
+
+/// Neural networks that belong together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Brain {
+    /// Read text in many languages and at any angle.
+    Text,
+    /// Find formulas and write them down.
+    Formulas,
     /// Fills in what is behind something that was erased.
     Eraser,
     /// Tells the foreground from the background.
@@ -36,49 +42,114 @@ pub struct Source {
 }
 
 impl Brain {
-    pub const ALL: [Self; 2] = [Self::Eraser, Self::Cutter];
+    pub const ALL: [Self; 4] = [Self::Text, Self::Formulas, Self::Eraser, Self::Cutter];
 
-    pub fn source(self) -> Source {
-        const LAMA: &str = "Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx";
-        const BIREFNET: &str =
-            "onnx-community/BiRefNet_lite-ONNX/resolve/main/onnx/model_fp16.onnx";
-        let everywhere = |path: &str| {
-            ["https://huggingface.co", "https://hf-mirror.com"].map(|s| format!("{s}/{path}"))
+    /// The files it consists of.
+    pub fn sources(self) -> Vec<Source> {
+        let one = |name: &str, path: &str, bytes: u64, sha256: &str| {
+            let mirrors = ["https://huggingface.co", "https://hf-mirror.com"];
+            Source {
+                name: name.to_owned(),
+                bytes,
+                sha256: sha256.to_owned(),
+                mirrors: mirrors.map(|s| format!("{s}/{path}")).to_vec(),
+            }
         };
         match self {
-            Self::Eraser => Source {
-                name: "lama.onnx".to_owned(),
-                bytes: 208_044_816,
-                sha256: "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6"
-                    .to_owned(),
-                mirrors: everywhere(LAMA).to_vec(),
-            },
+            Self::Text => vec![
+                one(
+                    ocr::FINDER,
+                    "PaddlePaddle/PP-OCRv5_mobile_det_onnx/resolve/main/inference.onnx",
+                    4_826_518,
+                    "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d",
+                ),
+                one(
+                    ocr::WRITINGS[0],
+                    "PaddlePaddle/eslav_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.onnx",
+                    7_887_627,
+                    "b3018ef2b09a0250b6e0c8e871c927098363e5fd4df890cc68e8358eb0aaf1bd",
+                ),
+                one(
+                    ocr::WRITINGS[1],
+                    "PaddlePaddle/latin_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.onnx",
+                    8_042_023,
+                    "7888113072263cb471b93f66dd5e2ad70548dc526fa1ace760d0d973dd121498",
+                ),
+                one(
+                    ocr::WRITINGS[2],
+                    "PaddlePaddle/PP-OCRv5_mobile_rec_onnx/resolve/main/inference.onnx",
+                    16_534_782,
+                    "da72dc72ca4dc220df0dfde68c1dedc31c58d3e76a25871122e5056227d50092",
+                ),
+            ],
+            Self::Formulas => vec![
+                one(
+                    ocr::FORMULAS[0],
+                    "breezedeus/pix2text-mfd/resolve/main/mfd-v20240618.onnx",
+                    44_573_224,
+                    "51a8854743b17ae654729af8db82a630c1ccfa06debf4856c8b28055f87d02c1",
+                ),
+                one(
+                    ocr::FORMULAS[1],
+                    "breezedeus/pix2text-mfr/resolve/main/encoder_model.onnx",
+                    87_496_990,
+                    "bd8d5c322792e9ec45793af5569e9748f82a3d728a9e00213dbfc56c1486f37d",
+                ),
+                one(
+                    ocr::FORMULAS[2],
+                    "breezedeus/pix2text-mfr/resolve/main/decoder_model.onnx",
+                    30_114_937,
+                    "fd0f92d7a012f3dae41e1ac79421aea0ea888b5a66cb3f9a004e424f82f3daed",
+                ),
+            ],
+            Self::Eraser => vec![one(
+                "lama.onnx",
+                "Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx",
+                208_044_816,
+                "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6",
+            )],
             Self::Cutter => {
-                let mut mirrors = everywhere(BIREFNET).to_vec();
-                mirrors.push(
+                let mut s = one(
+                    "birefnet-lite.onnx",
+                    "onnx-community/BiRefNet_lite-ONNX/resolve/main/onnx/model_fp16.onnx",
+                    114_538_221,
+                    "d39b897ceb16ae654c1731f3dba0cf9b368d9cae74b5a57459b455cc8bfec402",
+                );
+                s.mirrors.push(
                     "https://www.modelscope.cn/models/onnx-community/BiRefNet_lite-ONNX\
                      /resolve/master/onnx/model_fp16.onnx"
                         .to_owned(),
                 );
-                Source {
-                    name: "birefnet-lite.onnx".to_owned(),
-                    bytes: 114_538_221,
-                    sha256: "d39b897ceb16ae654c1731f3dba0cf9b368d9cae74b5a57459b455cc8bfec402"
-                        .to_owned(),
-                    mirrors,
-                }
+                vec![s]
             }
         }
     }
 
-    pub fn file(self, dir: &Path) -> PathBuf {
-        dir.join(self.source().name)
+    pub fn bytes(self) -> u64 {
+        self.sources().iter().map(|s| s.bytes).sum()
     }
 
-    /// Whether it has been downloaded.
+    /// The only file, or the first one.
+    pub fn file(self, dir: &Path) -> PathBuf {
+        dir.join(&self.sources()[0].name)
+    }
+
+    /// Whether all of it has been downloaded.
     pub fn is_here(self, dir: &Path) -> bool {
-        let size = std::fs::metadata(self.file(dir)).map(|m| m.len());
-        size.is_ok_and(|n| n == self.source().bytes)
+        self.sources().iter().all(|s| s.is_here(dir))
+    }
+
+    pub fn delete(self, dir: &Path) {
+        for s in self.sources() {
+            let _ = std::fs::remove_file(dir.join(format!("{}.part", s.name)));
+            let _ = std::fs::remove_file(dir.join(s.name));
+        }
+    }
+}
+
+impl Source {
+    fn is_here(&self, dir: &Path) -> bool {
+        std::fs::metadata(dir.join(&self.name)).is_ok_and(|m| m.len() == self.bytes)
     }
 }
 
@@ -113,15 +184,50 @@ const PATIENCE: i32 = 12_000;
 /// What is read from each of them to see how quick it is.
 const SAMPLE: u64 = 384 << 10;
 
-/// Gets the file into `dir`. Returns the last progress it has reported.
-pub fn fetch(s: &Source, dir: &Path, stop: &AtomicBool, report: &dyn Fn(Progress)) -> Progress {
-    let how = match try_all(s, dir, stop, report) {
-        Ok(true) => Progress::Finished,
-        Ok(false) => Progress::Cancelled,
-        Err(_) => Progress::Failed,
-    };
+/// Gets the files into `dir`, except those that are there. Returns the last
+/// progress it has reported.
+pub fn fetch(all: &[Source], dir: &Path, stop: &AtomicBool, report: &dyn Fn(Progress)) -> Progress {
+    let mut before = 0;
+    let mut how = Progress::Finished;
+    for s in all {
+        if !s.is_here(dir) {
+            // Of several files, only the bytes are of interest.
+            let tell = |p| match p {
+                Progress::Loading { done, speed } => {
+                    report(Progress::Loading { done: before + done, speed });
+                }
+                _ if before > 0 => {}
+                p => report(p),
+            };
+            how = match try_all(s, dir, stop, &tell) {
+                Ok(true) => Progress::Finished,
+                Ok(false) => Progress::Cancelled,
+                Err(_) => Progress::Failed,
+            };
+            if how != Progress::Finished {
+                break;
+            }
+        }
+        before += s.bytes;
+    }
     report(how);
     how
+}
+
+/// Something small from the internet, of at most this many bytes.
+pub fn small(url: &str, most: usize) -> Option<Vec<u8>> {
+    let mut r = Response::get(url, 0, None).ok()?;
+    let mut out = Vec::new();
+    let mut buffer = vec![0u8; 16 << 10];
+    loop {
+        match r.read(&mut buffer).ok()? {
+            0 => return (!out.is_empty()).then_some(out),
+            n => out.extend(&buffer[..n]),
+        }
+        if out.len() > most {
+            return None;
+        }
+    }
 }
 
 fn try_all(s: &Source, dir: &Path, stop: &AtomicBool, report: &dyn Fn(Progress)) -> Result<bool> {
@@ -432,6 +538,39 @@ mod tests {
     }
 
     #[test]
+    fn only_its_own_files_are_deleted() {
+        let dir = folder("delete");
+        for s in Brain::ALL.into_iter().flat_map(Brain::sources) {
+            std::fs::write(dir.join(s.name), "x").unwrap();
+        }
+        let part = format!("{}.part", ocr::WRITINGS[1]);
+        std::fs::write(dir.join(part), "x").unwrap();
+        Brain::Text.delete(&dir);
+        let left = |b: Brain| b.sources().iter().filter(|s| dir.join(&s.name).exists()).count();
+        assert_eq!(Brain::ALL.map(left), [0, 3, 1, 1]);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 5);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn several_files_are_one() {
+        let dir = folder("several");
+        let s = source(&dir, vec![server(data(), usize::MAX - 3_000_000)]);
+        let all =
+            [Source { name: "a".to_owned(), ..s.clone() }, Source { name: "b".to_owned(), ..s }];
+        std::fs::write(dir.join("a"), data()).unwrap();
+        let last = Mutex::new(0);
+        let tell = |p| match p {
+            Progress::Loading { done, .. } => *last.lock().unwrap() = done,
+            Progress::Looking | Progress::Checking => panic!("only for the first one"),
+            _ => {}
+        };
+        assert_eq!(fetch(&all, &dir, &AtomicBool::new(false), &tell), Progress::Finished);
+        assert!(all.iter().all(|s| s.is_here(&dir)) && *last.lock().unwrap() >= 3_000_000);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn another_server_goes_on() {
         let dir = folder("mirrors");
         let mut wrong = data();
@@ -445,7 +584,7 @@ mod tests {
         let s = source(&dir, mirrors);
         let seen = Mutex::new(Vec::new());
         let stop = AtomicBool::new(false);
-        let how = fetch(&s, &dir, &stop, &|p| seen.lock().unwrap().push(p));
+        let how = fetch(std::slice::from_ref(&s), &dir, &stop, &|p| seen.lock().unwrap().push(p));
         assert_eq!(how, Progress::Finished);
         assert!(std::fs::read(dir.join("file")).unwrap() == data());
         assert_eq!(seen.lock().unwrap()[0], Progress::Looking);
@@ -453,10 +592,10 @@ mod tests {
         // Of the right size, but not the right file.
         std::fs::remove_file(dir.join("file")).unwrap();
         let s = Source { mirrors: vec![server(wrong, usize::MAX - 3_000_000)], ..s };
-        assert_eq!(fetch(&s, &dir, &stop, &|_| ()), Progress::Failed);
+        assert_eq!(fetch(std::slice::from_ref(&s), &dir, &stop, &|_| ()), Progress::Failed);
         assert!(!dir.join("file").exists());
         stop.store(true, Ordering::Relaxed);
-        assert_eq!(fetch(&s, &dir, &stop, &|_| ()), Progress::Cancelled);
+        assert_eq!(fetch(std::slice::from_ref(&s), &dir, &stop, &|_| ()), Progress::Cancelled);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -464,8 +603,7 @@ mod tests {
     #[test]
     #[ignore]
     fn real_mirrors() {
-        for brain in Brain::ALL {
-            let s = brain.source();
+        for s in Brain::ALL.into_iter().flat_map(Brain::sources) {
             let asked = s.mirrors.iter().map(|url| {
                 let r = Response::get(url, 1000, Some(2000)).map(|r| (r.from, r.total));
                 println!("{url}: {r:?}");

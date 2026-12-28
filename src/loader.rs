@@ -14,11 +14,12 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::cast::{self, Caster, Device, News};
 use crate::catalog::{self, Known, Listing, Place, Query};
+use crate::codes::{self, Code};
 use crate::decode::{self, Decoded, Exif, Frame, Orientation, Pixels};
 use crate::export::{self, Plan, Ready, Sample};
 use crate::fetch::{self, Brain, Progress};
 use crate::folder::{self, Entry};
-use crate::ocr;
+use crate::loudness;
 use crate::remembered;
 use crate::rescue::{self, Rescued};
 use crate::search::{self, Engine};
@@ -39,6 +40,9 @@ pub const MOVING_THREADS: usize = 2;
 const MEASURED_FIRST: usize = 120;
 /// The same on either side of a file that is opened, for the filmstrip.
 const MEASURED_BESIDE: usize = 25;
+
+/// Longer side of a picture that is searched for codes.
+const CODES_SIDE: u32 = 2000;
 
 /// A frame of a video, taken at this moment. The number tells it from others.
 #[derive(Clone)]
@@ -84,9 +88,11 @@ pub enum Job {
     Encode(Plan, Option<Ready>, u32),
     /// Get what is left out of a damaged picture.
     Rescue(PathBuf),
-    Ocr(PathBuf, u8),
-    /// Read the text on a frame of a video, turned this often.
-    OcrFrame(Shot, u8),
+    Codes(PathBuf, u8),
+    /// Of a site a code leads to.
+    SiteIcon(String),
+    /// How loud a video is.
+    Loudness(PathBuf),
     /// Get a search for this picture ready, turned this often.
     Find(Engine, Subject, u8),
     /// List the folder this file is in.
@@ -120,8 +126,10 @@ pub enum Done {
     Exif(PathBuf, Exif),
     Encode(Plan, Result<Sample, String>),
     Rescue(PathBuf, Option<Rescued>),
-    Ocr(PathBuf, u8, Result<Vec<ocr::Line>, String>),
-    OcrFrame(Shot, Result<Vec<ocr::Line>, String>),
+    Codes(PathBuf, u8, Vec<Code>),
+    SiteIcon(String, Option<Pixels>),
+    /// In LUFS.
+    Loudness(PathBuf, f32),
     /// With the address of the page that begins the search.
     Find(Job, Result<String, String>),
     /// Something files can be shown on, and that there will be no more.
@@ -181,6 +189,7 @@ struct Shared {
     moving: Queue,
     /// Work nobody is waiting for.
     slow: Queue,
+    sound: Queue,
     sizes: Mutex<Option<Sizes>>,
     /// Started when a picture is edited for the first time.
     studio: OnceLock<Studio>,
@@ -197,6 +206,7 @@ impl Shared {
             Job::Thumb(..) | Job::WarmUp => &self.thumbs,
             Job::Moving(..) => &self.moving,
             Job::Sizes(..) | Job::Remember(_) => &self.slow,
+            Job::Loudness(_) => &self.sound,
             _ => &self.work,
         }
     }
@@ -245,6 +255,7 @@ impl Loader {
             thumbs: Queue::default(),
             moving: Queue::default(),
             slow: Queue::default(),
+            sound: Queue::default(),
             sizes: Mutex::default(),
             studio: OnceLock::new(),
             done: Mutex::default(),
@@ -313,6 +324,24 @@ impl Loader {
                 }
             }
         });
+        let t = s.clone();
+        std::thread::spawn(move || {
+            // SAFETY: as above.
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let mut known = None;
+            loop {
+                if let Job::Loudness(path) = t.sound.next() {
+                    let known = known.get_or_insert_with(|| Sizes::open("loudness.bin"));
+                    let entry = Entry::read(path.clone());
+                    let mut loud = known.get(&entry);
+                    if loud == sizes::UNKNOWN {
+                        loud = loudness::measure(&path).unwrap_or(loudness::SILENT);
+                        known.add(&[(&entry, loud)]);
+                    }
+                    t.finish(Done::Loudness(path, loud));
+                }
+            }
+        });
         Self(s)
     }
 
@@ -355,14 +384,15 @@ impl Loader {
                     | Job::Full(p)
                     | Job::Thumb(p, _)
                     | Job::Moving(p, _)
+                    | Job::Codes(p, _)
                     | Job::Exif(p) => keep(p),
                     Job::Sizes(..)
                     | Job::Copy(..)
                     | Job::CopyDrawn(_)
                     | Job::Encode(..)
                     | Job::Rescue(_)
-                    | Job::Ocr(..)
-                    | Job::OcrFrame(..)
+                    | Job::SiteIcon(_)
+                    | Job::Loudness(_)
                     | Job::Find(..)
                     | Job::Folder(_)
                     | Job::Inside(_)
@@ -411,16 +441,28 @@ impl Loader {
         self.0.studio.get_or_init(start).clone()
     }
 
+    /// Only what was read with this number is still of interest.
+    pub fn want_reading(&self, number: u64) {
+        if let Some(studio) = self.0.studio.get() {
+            studio.want(number);
+        }
+    }
+
     /// Downloads a network, unless it is told to stop.
     pub fn fetch(&self, brain: Brain, stop: Arc<AtomicBool>) {
         let s = self.0.clone();
         std::thread::spawn(move || {
             let tell = |progress| s.finish(Done::Fetch(brain, progress));
             match fetch::folder() {
-                Some(dir) => drop(fetch::fetch(&brain.source(), &dir, &stop, &tell)),
+                Some(dir) => drop(fetch::fetch(&brain.sources(), &dir, &stop, &tell)),
                 None => tell(Progress::Failed),
             }
         });
+    }
+
+    /// Drops all videos that wait to be listened to.
+    pub fn forget_loudness(&self) -> Vec<Job> {
+        self.0.sound.jobs.lock().unwrap().drain(..).collect()
     }
 
     /// Drops all waiting questions for proportions.
@@ -435,6 +477,8 @@ fn run(wic: &IWICImagingFactory, job: Job, shared: &Shared) -> Option<Done> {
             let result = decode::decode(wic, &path, Some(shared.screen));
             Done::Image { path, full: false, result }
         }
+        // Has a thread of its own.
+        Job::Loudness(_) => return None,
         Job::Full(path) => {
             let result = decode::decode(wic, &path, None);
             Done::Image { path, full: true, result }
@@ -459,18 +503,17 @@ fn run(wic: &IWICImagingFactory, job: Job, shared: &Shared) -> Option<Done> {
             let found = rescue::rescue(wic, &path);
             Done::Rescue(path, found)
         }
-        Job::Ocr(path, turns) => {
-            let limit = ocr::max_side();
-            let lines =
-                upright(wic, &path, turns, Some((limit, limit))).and_then(|p| ocr::read(&p));
-            Done::Ocr(path, turns, lines)
-        }
-        Job::OcrFrame(shot, turns) => {
+        Job::Codes(path, turns) => {
+            // Nobody asked for this: it must not be in the way of anything.
             let turned = Orientation::default().rotated(turns);
-            let lines = decode::shrunk(wic, &shot.1, ocr::max_side())
-                .map_err(|e| e.message())
-                .and_then(|p| ocr::read(&p.oriented(turned)));
-            Done::OcrFrame(shot, lines)
+            let picture = decode::without_lock(wic, &path, CODES_SIDE);
+            let found = picture.map(|p| codes::find(&p.oriented(turned)));
+            Done::Codes(path, turns, found.unwrap_or_default())
+        }
+        Job::SiteIcon(host) => {
+            let data = codes::icon_address(&host).and_then(|url| fetch::small(&url, 400 << 10));
+            let icon = data.and_then(|d| decode::from_memory(wic, &d, 48).ok()).map(|i| i.0);
+            Done::SiteIcon(host, icon)
         }
         Job::Find(engine, subject, turns) => {
             let picture = match &subject {
@@ -533,7 +576,7 @@ fn gallery(shared: &Shared, query: Query, known: Known, old: bool) -> Done {
 /// What is known about the proportions of files, after looking at some of them.
 fn proportions(shared: &Shared, files: &[Entry], look: Range<usize>) -> Vec<f32> {
     let mut sizes = shared.sizes.lock().unwrap();
-    let sizes = sizes.get_or_insert_with(Sizes::load);
+    let sizes = sizes.get_or_insert_with(|| Sizes::open("sizes.bin"));
     let mut aspects: Vec<f32> = files.iter().map(|e| sizes.get(e)).collect();
     let mut new = Vec::new();
     for (e, a) in files.iter().zip(&mut aspects).take(look.end).skip(look.start) {
@@ -549,7 +592,7 @@ fn proportions(shared: &Shared, files: &[Entry], look: Range<usize>) -> Vec<f32>
 fn measure(shared: &Shared, files: &[(usize, Entry)]) -> Vec<(usize, f32)> {
     let found: Vec<_> = files.iter().map(|(i, e)| (*i, sizes::aspect(e))).collect();
     let new: Vec<_> = files.iter().map(|(_, e)| e).zip(found.iter().map(|f| f.1)).collect();
-    shared.sizes.lock().unwrap().get_or_insert_with(Sizes::load).add(&new);
+    shared.sizes.lock().unwrap().get_or_insert_with(|| Sizes::open("sizes.bin")).add(&new);
     found
 }
 

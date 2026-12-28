@@ -605,7 +605,7 @@ impl App {
         let (t, s) = (&self.theme, self.s);
         let (title, note) = match brain {
             Brain::Eraser => (s.offer_eraser, s.offer_eraser_note),
-            Brain::Cutter => (s.offer_cutter, s.offer_cutter_note),
+            _ => (s.offer_cutter, s.offer_cutter_note),
         };
         // With the buttons beside it, it begins with an icon.
         let beside = self.layout.rect(Id::Get).is_some_and(|b| b.x >= r.right());
@@ -615,7 +615,7 @@ impl App {
             g.fill(tile, 9.0, t.accent(0.15));
             let symbol = match brain {
                 Brain::Eraser => Symbol::Eraser,
-                Brain::Cutter => Symbol::Behind,
+                _ => Symbol::Behind,
             };
             g.symbol(symbol, 24.0, tile, t.accent(1.0));
             left = tile.right() + 14.0;

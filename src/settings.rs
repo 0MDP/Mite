@@ -151,6 +151,12 @@ pub struct Settings {
     pub recent: Vec<PathBuf>,
     /// Folders that no gallery shows, with everything inside.
     pub excluded: Vec<PathBuf>,
+    /// Quiet videos are played louder and loud ones quieter.
+    pub even: bool,
+    /// Asks the site a QR code leads to for its icon.
+    pub site_icons: bool,
+    /// Whether the networks that read text are wanted has been answered.
+    pub asked_text: bool,
 }
 
 const SORTS: [(&str, Sort); 4] = [
@@ -203,8 +209,25 @@ impl Default for Settings {
             filters: Filters::new(),
             recent: Vec::new(),
             excluded: Vec::new(),
+            even: true,
+            site_icons: false,
+            asked_text: false,
         }
     }
+}
+
+/// Removes from the list what was removed between `before` and `now`, and puts
+/// what is new in front.
+fn merge<T: Clone + PartialEq>(
+    all: &mut Vec<T>,
+    before: &[T],
+    now: &[T],
+    same: fn(&T, &T) -> bool,
+) {
+    all.retain(|a| now.iter().any(|n| same(n, a)) || !before.iter().any(|b| same(b, a)));
+    let new: Vec<T> = now.iter().filter(|n| !before.contains(n)).cloned().collect();
+    all.retain(|a| !new.iter().any(|n| same(n, a)));
+    all.splice(0..0, new);
 }
 
 fn volume(s: &str) -> Option<f32> {
@@ -224,17 +247,63 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        let text = file().and_then(|f| std::fs::read_to_string(f).ok());
-        Self::parse(&text.unwrap_or_default())
+        Self::read().unwrap_or_default()
     }
 
-    /// Losing the window position is not worth an error message.
-    pub fn save(&self) {
+    /// None if there is no file, or it cannot be read just now.
+    pub fn read() -> Option<Self> {
+        file().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| Self::parse(&t))
+    }
+
+    /// Losing the window position is not worth an error message. Of what another
+    /// window has saved in the meantime, everything stays that is as it was in
+    /// this one: `before` is what this window began with, or saved last.
+    pub fn save(&self, before: &Self) {
         let Some(f) = file() else { return };
         if let Some(dir) = f.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(f, self.to_text());
+        let all = match Self::read() {
+            Some(there) => self.merged(before, there),
+            None => self.clone(),
+        };
+        // Another window must never find half of a file.
+        let new = f.with_extension(format!("{}.new", std::process::id()));
+        if std::fs::write(&new, all.to_text()).is_ok() && std::fs::rename(&new, f).is_err() {
+            let _ = std::fs::remove_file(new);
+        }
+    }
+
+    /// What has changed here since `before`, put into what is `there` by now.
+    fn merged(&self, before: &Self, there: Self) -> Self {
+        let mut all = there;
+        macro_rules! take {
+            ($($name:ident),*) => {$(
+                if self.$name != before.$name {
+                    all.$name = self.$name.clone();
+                }
+            )*};
+        }
+        take!(filmstrip, backdrop, language, ui_scale, text_scale, how, look, film_h, panel_w);
+        take!(ask_delete, volume, autoplay, repeat, muted, wheel_leafs, glow, rounded);
+        take!(quick_draw, bars, even, site_icons, asked_text);
+        // The window that is closed last decides where the next one opens.
+        (all.window, all.maximized) = (self.window, self.maximized);
+
+        merge(&mut all.excluded, &before.excluded, &self.excluded, |a, b| a == b);
+        merge(&mut all.recent, &before.recent, &self.recent, |a, b| a == b);
+        merge(&mut all.volumes, &before.volumes, &self.volumes, |a, b| a.0 == b.0);
+        all.recent.truncate(MAX_RECENT);
+        all.volumes.truncate(MAX_VOLUMES);
+        all.filters.retain(|place, _| {
+            self.filters.contains_key(place) || !before.filters.contains_key(place)
+        });
+        for (place, formats) in &self.filters {
+            if before.filters.get(place) != Some(formats) {
+                all.filters.insert(place.clone(), formats.clone());
+            }
+        }
+        all
     }
 
     fn parse(text: &str) -> Self {
@@ -300,6 +369,9 @@ impl Settings {
                 "exclude" if !value.is_empty() => s.excluded.push(value.into()),
                 "recent" if s.recent.len() < MAX_RECENT => s.recent.push(value.into()),
                 "glow" => s.glow = value == "1",
+                "even-volume" => s.even = value == "1",
+                "site-icons" => s.site_icons = value == "1",
+                "asked-text" => s.asked_text = value == "1",
                 "rounded" => s.rounded = value == "1",
                 "quick-draw" => s.quick_draw = value == "1",
                 "bars" => {
@@ -362,6 +434,9 @@ impl Settings {
         out += &format!("quick-draw={}\n", u8::from(self.quick_draw));
         out += &format!("bars={}\n", self.bars.name());
         out += &format!("wheel-leafs={}\n", u8::from(self.wheel_leafs));
+        out += &format!("even-volume={}\n", u8::from(self.even));
+        out += &format!("site-icons={}\n", u8::from(self.site_icons));
+        out += &format!("asked-text={}\n", u8::from(self.asked_text));
         // A path that is not proper Unicode is not worth the trouble.
         for dir in self.recent.iter().filter_map(|d| d.to_str()) {
             out += &format!("recent={dir}\n");
@@ -417,9 +492,39 @@ mod tests {
                 filters: [(PathBuf::new(), formats), ("D:\\a=b, c".into(), icons)].into(),
                 recent: vec!["D:\\Фото = 1".into(), "C:\\b".into()],
                 excluded: vec!["D:\\Личное".into()],
+                even: false,
+                site_icons: true,
+                asked_text: true,
             };
             assert_eq!(Settings::parse(&s.to_text()), s);
         }
+    }
+
+    /// Two windows are open at once, and the older one is closed last.
+    #[test]
+    fn windows_do_not_undo_each_other() {
+        let began = Settings {
+            excluded: vec!["D:\\old".into(), "D:\\shown again".into()],
+            recent: vec!["D:\\a".into()],
+            ..Settings::default()
+        };
+        // The second one hides a folder, shows another one, and is closed.
+        let mut second = began.clone();
+        second.excluded = vec!["D:\\old".into(), "D:\\own".into()];
+        second.volumes = vec![("D:\\v.mp4".into(), 0.3)];
+        second.glow = false;
+        let there = second.merged(&began, began.clone());
+        assert_eq!(there.excluded.len(), 2);
+        // The first one knows nothing of it.
+        let mut first = began.clone();
+        first.recent.insert(0, "D:\\b".into());
+        first.volume = 0.1;
+        let all = first.merged(&began, there);
+        assert!(all.excluded.contains(&"D:\\own".into()) && all.excluded.len() == 2);
+        assert!(!all.excluded.contains(&"D:\\shown again".into()));
+        assert_eq!(all.recent, [PathBuf::from("D:\\b"), "D:\\a".into()]);
+        assert_eq!(all.volumes, second.volumes);
+        assert!(!all.glow && all.volume == 0.1);
     }
 
     #[test]

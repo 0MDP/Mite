@@ -170,3 +170,23 @@
 - The original of an edited picture is kept, and can be returned to even after
   saving several times.
 - Settings: the button for quick drawing on a picture can be hidden.
+- Text in pictures: the first time, Mite offers a better model for it (more
+  languages, turned text, exact signs) and one for formulas. Without them, Windows
+  reads the text as before.
+- Text in pictures: lines are joined to paragraphs. The rest of the picture gets a
+  little darker, each paragraph has a fine frame, and a click copies it. Text can
+  be selected on the picture (a double click takes a word, `Ctrl+A` everything),
+  and all of it can be copied as Markdown.
+- Text in pictures: while it is shown, `Ctrl+C` only copies text and the wheel only
+  zooms. Switches, arrows and other small signs are not taken for letters any more.
+- Formulas are also found on dark pictures, on pages that lie on their side and in
+  the middle of Russian text. They come after the text, which can be used meanwhile.
+- QR codes in photos and paused videos are framed. A card beside them shows where
+  they lead and opens it; only links to web pages are opened, the rest is copied.
+  The icon of the site is only loaded if that is switched on in the settings.
+- Videos are about equally loud (EBU R 128). Mite measures the current one and
+  those next to it, and remembers the result. Nothing gets louder than it is in
+  the file. This can be switched off in the settings.
+- Settings: every model can be downloaded and deleted on its own.
+- Settings: several open windows do not undo each other's changes any more, which
+  could make hidden folders appear again.

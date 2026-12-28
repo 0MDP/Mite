@@ -3,11 +3,16 @@
 use std::path::{Path, PathBuf};
 
 use super::{App, Effect};
+use crate::fetch::Brain;
 use crate::i18n::Strings;
 use crate::shell::Recycled;
+use crate::ui::Id;
 
 /// Deletions that can be undone, one after the other.
 const MOST: usize = 50;
+
+/// Those that read, in the order they are offered in.
+pub const NETWORKS: [Brain; 2] = [Brain::Text, Brain::Formulas];
 
 /// What a question is about.
 #[derive(Clone, Debug, PartialEq)]
@@ -20,11 +25,17 @@ pub enum About {
     Discarding,
     /// Whether the copied edits are to be applied to these files.
     Applying(Vec<PathBuf>),
+    /// Which networks to download before text is read for the first time.
+    Networks,
+    /// Whether to delete a network.
+    Forgetting(Brain),
 }
 
 pub struct Question {
     pub about: About,
     pub not_again: bool,
+    /// Whether the networks for text and for formulas are wanted.
+    pub wants: [bool; 2],
 }
 
 impl Question {
@@ -34,6 +45,8 @@ impl Question {
             About::Deleting(_) => [s.cancel, s.delete_all],
             About::Leaving => [s.cancel, s.close],
             About::Applying(_) => [s.cancel, s.apply],
+            About::Networks => [s.as_it_is, s.get],
+            About::Forgetting(_) => [s.cancel, s.delete_all],
             // "Cancel" could mean either of the two here.
             About::Discarding => [s.go_back, s.discard],
         }
@@ -55,9 +68,19 @@ impl App {
     pub(super) fn ask(&mut self, about: About) {
         self.menu = None;
         self.stop_typing();
-        self.question = Some(Question { about, not_again: false });
+        self.question = Some(Question { about, not_again: false, wants: [true, false] });
         self.set_hover(None);
         self.relayout();
+    }
+
+    /// What can be ticked in a question.
+    pub fn choices(&self, q: &Question) -> Vec<Id> {
+        let missing = |n: &u8| !self.has(NETWORKS[usize::from(*n)]);
+        match q.about {
+            About::Deleting(_) => vec![Id::NotAgain],
+            About::Networks => [0, 1].into_iter().filter(missing).map(Id::Want).collect(),
+            _ => Vec::new(),
+        }
     }
 
     pub(super) fn answer(&mut self, yes: bool) {
@@ -66,7 +89,19 @@ impl App {
         self.set_hover(None);
         self.relayout();
         match q.about {
+            About::Networks => {
+                self.asked_text = true;
+                self.effects.push(Effect::SaveSettings);
+                for (brain, wanted) in NETWORKS.into_iter().zip(q.wants) {
+                    if yes && wanted && !self.has(brain) {
+                        self.get(brain);
+                    }
+                }
+                // For now with what there is.
+                self.read_again();
+            }
             _ if !yes => {}
+            About::Forgetting(brain) => self.forget_model(brain),
             About::Leaving => self.give_up_drawing(),
             About::Applying(files) => self.apply_to(files),
             About::Discarding if self.editor.is_some() => self.leave_editor(),

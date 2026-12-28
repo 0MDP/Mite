@@ -24,6 +24,8 @@ pub struct Fetching {
     brain: Brain,
     stop: Arc<AtomicBool>,
     progress: Progress,
+    /// It is not wanted any more, and what is there of it is to be deleted.
+    drop: bool,
 }
 
 /// Pictures that are changed one after the other.
@@ -50,7 +52,7 @@ impl App {
     // ---- Downloads ----
 
     pub fn is_getting(&self, brain: Brain) -> bool {
-        self.fetching.as_ref().is_some_and(|f| f.brain == brain) || self.fetch_next == Some(brain)
+        self.fetching.as_ref().is_some_and(|f| f.brain == brain) || self.fetch_next.contains(&brain)
     }
 
     pub(super) fn get(&mut self, brain: Brain) {
@@ -58,13 +60,23 @@ impl App {
             return;
         }
         if self.fetching.is_some() {
-            self.fetch_next = Some(brain);
+            self.fetch_next.push_back(brain);
             return self.relayout();
         }
         let stop = Arc::new(AtomicBool::new(false));
         self.loader.fetch(brain, stop.clone());
-        self.fetching = Some(Fetching { brain, stop, progress: Progress::Looking });
+        self.fetching = Some(Fetching { brain, stop, progress: Progress::Looking, drop: false });
         self.news = None;
+        self.relayout();
+    }
+
+    /// Whoever switches it off does not want what is there of it, either.
+    pub(super) fn stop_getting(&mut self, brain: Brain) {
+        self.fetch_next.retain(|b| *b != brain);
+        if let Some(f) = self.fetching.as_mut().filter(|f| f.brain == brain) {
+            f.drop = true;
+            f.stop.store(true, Ordering::Relaxed);
+        }
         self.relayout();
     }
 
@@ -79,12 +91,19 @@ impl App {
             Progress::Failed => Some((s.not_fetched, s.not_fetched_note, false)),
             Progress::Cancelled => None,
         };
-        self.fetching = None;
+        let dropped = self.fetching.take().is_some_and(|f| f.drop);
+        if dropped {
+            self.forget_model(brain);
+        }
         if let Some((title, note, well)) = ended {
             self.tell(title.to_owned(), note.to_owned(), well);
         }
+        self.count_stored();
         self.warm_up_eraser();
-        if let Some(next) = self.fetch_next.take() {
+        if progress == Progress::Finished && matches!(brain, Brain::Text | Brain::Formulas) {
+            self.on_reader();
+        }
+        if let Some(next) = self.fetch_next.pop_front() {
             self.get(next);
         }
         self.relayout();
@@ -93,7 +112,7 @@ impl App {
     #[cfg(test)]
     pub fn fetch_for_test(&mut self, brain: Brain, progress: Progress) {
         let stop = Arc::default();
-        self.fetching.get_or_insert(Fetching { brain, stop, progress });
+        self.fetching.get_or_insert(Fetching { brain, stop, progress, drop: false });
         self.on_fetch(brain, progress);
         self.relayout();
     }
@@ -122,10 +141,12 @@ impl App {
         }
         let f = self.fetching.as_ref()?;
         let title = match f.brain {
+            Brain::Text => s.getting_text,
+            Brain::Formulas => s.getting_formulas,
             Brain::Eraser => s.getting_eraser,
             Brain::Cutter => s.getting_cutter,
         };
-        let all = f.brain.source().bytes;
+        let all = f.brain.bytes();
         let mb = |bytes: f64| s.number(bytes / 1e6, if bytes < 10e6 { 1 } else { 0 });
         let (detail, part) = match f.progress {
             Progress::Loading { done, speed } => {

@@ -13,6 +13,7 @@
 mod app;
 mod cast;
 mod catalog;
+mod codes;
 mod decode;
 mod drawing;
 mod edit;
@@ -24,6 +25,7 @@ mod gallery;
 mod gfx;
 mod i18n;
 mod loader;
+mod loudness;
 mod model;
 mod ocr;
 mod originals;

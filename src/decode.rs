@@ -312,16 +312,31 @@ pub fn from_memory(
     data: &[u8],
     side: u32,
 ) -> Result<(Pixels, Option<Vec<u8>>)> {
-    // SAFETY: the stream only reads, and is gone before the data is.
+    let (frame, _) = first_of(f, data)?;
+    let src: IWICBitmapSource = frame.cast()?;
+    let size = fit(size_of(&src)?, (side, side));
+    Ok((resized(f, &src, size)?, profile(f, &frame)))
+}
+
+/// The same for a file, upright. Meanwhile, the file can be replaced or deleted.
+pub fn without_lock(f: &IWICImagingFactory, path: &Path, side: u32) -> Result<Pixels> {
+    let data = std::fs::read(path)?;
+    let (frame, container) = first_of(f, &data)?;
+    let src: IWICBitmapSource = frame.cast()?;
+    let pixels = resized(f, &src, fit(size_of(&src)?, (side, side)))?;
+    Ok(pixels.oriented(orientation(&frame, &container)))
+}
+
+/// The frame to show, which must not outlive the data.
+fn first_of(f: &IWICImagingFactory, data: &[u8]) -> Result<(IWICBitmapFrameDecode, GUID)> {
+    // SAFETY: the stream only reads.
     unsafe {
         let stream = f.CreateStream()?;
         stream.InitializeFromMemory(data)?;
         let d =
             f.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
-        let frame = d.GetFrame(0)?;
-        let src: IWICBitmapSource = frame.cast()?;
-        let size = fit(size_of(&src)?, (side, side));
-        Ok((resized(f, &src, size)?, profile(f, &frame)))
+        let container = d.GetContainerFormat()?;
+        Ok((main_frame(&d, &container)?, container))
     }
 }
 

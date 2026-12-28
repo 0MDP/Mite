@@ -667,6 +667,40 @@ impl Gfx {
         self.connected(points, width, c, None);
     }
 
+    /// A shape with four round corners: its edge this wide, or all of it.
+    pub fn corners(&self, p: &[(f32, f32); 4], radius: f32, width: Option<f32>, c: Color) {
+        // A point on the way from one corner to another.
+        let on = |a: (f32, f32), b: (f32, f32)| {
+            let k = (radius / (b.0 - a.0).hypot(b.1 - a.1).max(1.0)).min(0.5);
+            Vector2 { x: a.0 + (b.0 - a.0) * k, y: a.1 + (b.1 - a.1) * k }
+        };
+        let draw = || -> Result<()> {
+            // SAFETY: plain COM calls on live objects.
+            unsafe {
+                let path = self.d2d.CreatePathGeometry()?;
+                let sink = path.Open()?;
+                sink.BeginFigure(on(p[0], p[1]), D2D1_FIGURE_BEGIN_FILLED);
+                for i in 1..=4 {
+                    let (before, here, next) = (p[i - 1], p[i % 4], p[(i + 1) % 4]);
+                    sink.AddLine(on(here, before));
+                    sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                        point1: Vector2 { x: here.0, y: here.1 },
+                        point2: on(here, next),
+                    });
+                }
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink.Close()?;
+                match width {
+                    Some(w) => self.ctx.DrawGeometry(&path, self.paint(c), w, None),
+                    None => self.ctx.FillGeometry(&path, self.paint(c), None),
+                }
+            }
+            Ok(())
+        };
+        // Only fails when memory or the device is gone; `end` reports that.
+        let _ = draw();
+    }
+
     /// Lines of a drawing, in the units of the current transformation.
     pub fn strokes(&self, all: &[Arc<Stroke>], current: Option<&Stroke>) {
         let mut made = self.traces.borrow_mut();
@@ -1126,6 +1160,42 @@ impl Gfx {
         self.transform(&Matrix3x2 { m11: k, m12: 0.0, m21: 0.0, m22: k, m31: x, m32: y });
         draw();
         self.transform(&Matrix3x2::identity());
+    }
+
+    /// Draws something turned by an angle around a point.
+    pub fn turned(&self, angle: f32, (x, y): (f32, f32), draw: impl FnOnce()) {
+        let (s, c) = angle.sin_cos();
+        let (m31, m32) = (x - x * c + y * s, y - x * s - y * c);
+        self.transform(&Matrix3x2 { m11: c, m12: s, m21: -s, m22: c, m31, m32 });
+        draw();
+        self.transform(&Matrix3x2::identity());
+    }
+
+    /// Covers a part of the picture, except for rounded rectangles that are turned
+    /// around their middle.
+    pub fn cover_except(&self, r: Rect, c: Color, holes: &[(Rect, f32)], radius: f32) {
+        // SAFETY: push and pop are balanced; the blend mode is set back.
+        unsafe {
+            let params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: rect_f(r),
+                geometricMask: ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            self.ctx.PushLayer(&params, None::<&ID2D1Layer>);
+            self.fill(r, 0.0, c);
+            self.ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+            for (hole, angle) in holes {
+                self.turned(*angle, hole.center(), || {
+                    self.fill(*hole, radius, Color { a: 0.0, ..c });
+                });
+            }
+            self.ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+            self.ctx.PopLayer();
+        }
     }
 
     /// Runs `draw` with everything outside the rounded rectangle cut off.

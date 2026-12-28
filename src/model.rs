@@ -14,6 +14,7 @@ use windows::core::{HSTRING, Interface, Result};
 
 use crate::decode::{self, Pixels};
 use crate::edit::{Hole, Mask, SQUARE};
+use crate::ocr::{Formulas, Reader};
 use crate::ui::Rect;
 
 /// A network that is ready to be used.
@@ -24,7 +25,7 @@ pub struct Network {
 }
 
 impl Network {
-    fn open(path: &Path, kind: LearningModelDeviceKind) -> Result<Self> {
+    pub fn open(path: &Path, kind: LearningModelDeviceKind) -> Result<Self> {
         Self::new(&LearningModel::LoadFromFilePath(&HSTRING::from(path))?, kind)
     }
 
@@ -55,7 +56,7 @@ impl Network {
     }
 
     /// The first of what [`Network::some`] returns.
-    fn run(&self, inputs: &[(&[i64], &[f32])]) -> Result<Vec<f32>> {
+    pub fn run(&self, inputs: &[(&[i64], &[f32])]) -> Result<Vec<f32>> {
         self.some(inputs, &self.outputs[..1])?.pop().ok_or(E_FAIL.into())
     }
 
@@ -72,7 +73,22 @@ impl Network {
                 binding.Bind(name, &t)?;
             }
         }
-        let made = self.session.Evaluate(&binding, &HSTRING::new())?;
+        self.go(&binding, names)
+    }
+
+    /// What comes after these `parts`, for a network that writes: its first input
+    /// is what there is already, and the second one what it writes about.
+    pub fn next(&self, parts: &[i64], shape: &[i64], about: &[f32]) -> Result<Vec<f32>> {
+        let [(first, _), (second, _)] = &self.inputs[..] else { return Err(E_FAIL.into()) };
+        let binding = LearningModelBinding::CreateFromSession(&self.session)?;
+        let count = [1, parts.len() as i64];
+        binding.Bind(first, &TensorInt64Bit::CreateFromShapeArrayAndDataArray(&count, parts)?)?;
+        binding.Bind(second, &TensorFloat::CreateFromShapeArrayAndDataArray(shape, about)?)?;
+        self.go(&binding, &self.outputs[..1])?.pop().ok_or(E_FAIL.into())
+    }
+
+    fn go(&self, binding: &LearningModelBinding, names: &[HSTRING]) -> Result<Vec<Vec<f32>>> {
+        let made = self.session.Evaluate(binding, &HSTRING::new())?;
         let one = |name: &HSTRING| {
             let out = made.Outputs()?.Lookup(name)?;
             match out.cast::<TensorFloat>() {
@@ -140,6 +156,8 @@ pub struct Networks {
     /// That does not work here.
     slow: bool,
     faces: Option<Network>,
+    pub reader: Reader,
+    pub formulas: Formulas,
 }
 
 /// Finds faces: YuNet, small enough to be part of the program. It looks at squares
@@ -191,6 +209,11 @@ impl Networks {
     /// Lets go of the files.
     pub fn close(&mut self) {
         *self = Self { slow: self.slow, ..Self::default() };
+    }
+
+    /// Frees the memory of those that read.
+    pub fn rest(&mut self) {
+        (self.reader, self.formulas) = Default::default();
     }
 
     /// Invents what may be behind what is to be erased.

@@ -432,11 +432,13 @@ impl Player {
         self.wanted = Some(time.clamp(0.0, self.duration()));
     }
 
-    pub fn set_volume(&self, volume: f32, muted: bool) {
+    /// `gain` is what makes it as loud as other videos. Nothing gets louder than
+    /// it is in the file, so that nothing is ever cut off.
+    pub fn set_volume(&self, volume: f32, muted: bool, gain: f32) {
         // SAFETY: as above.
         unsafe {
             // Ears hear ratios: half the way should sound half as loud.
-            let _ = self.engine.SetVolume(f64::from(volume * volume));
+            let _ = self.engine.SetVolume(f64::from((volume * volume * gain).min(1.0)));
             let _ = self.engine.SetMuted(muted);
         }
     }

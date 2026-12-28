@@ -3,22 +3,29 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::time::Duration;
 
 use windows::Win32::Graphics::Imaging::IWICImagingFactory;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
-use crate::decode::{self, Pixels, Tones};
+use crate::codes;
+use crate::decode::{self, Orientation, Pixels, Tones};
 use crate::edit::{self, Borrowed, Hole, Look, Mask, Patch, Recipe, Rub};
 use crate::fetch::{self, Brain};
 use crate::model::Networks;
-use crate::ocr;
+use crate::ocr::{self, Line, Reading};
 use crate::ui::Rect;
 
 /// Longer side of the picture one works on, as long as it is not enlarged.
 pub const DRAFT: u32 = 2560;
 /// The same for the small pictures of the looks.
 const TINY: u32 = 160;
+/// And of one that is read.
+const PAGE: u32 = 4096;
+/// After so long, the networks that read are not needed for now.
+const REST: Duration = Duration::from_secs(60);
 
 /// A picture that is being edited, upright and as it was.
 pub struct Base {
@@ -52,8 +59,18 @@ pub enum Task {
     Erase(Arc<Base>, Vec<Arc<Patch>>, Rub, bool),
     Cut(Arc<Base>),
     Find(Arc<Base>, Subject),
-    /// Let go of the files of the networks, and delete them.
-    Forget,
+    /// Read what is written in a picture that is turned so many times. The number
+    /// tells the results apart.
+    Read(u64, Page, u8),
+    /// Let go of the files of a network, and delete them.
+    Forget(Brain),
+}
+
+/// What is to be read.
+pub enum Page {
+    File(PathBuf),
+    /// Of a video.
+    Frame(Arc<Pixels>),
 }
 
 /// What can be found to be hidden.
@@ -71,6 +88,7 @@ pub enum Made {
     Erased(PathBuf, Option<Patch>),
     Cut(PathBuf, Option<Mask>),
     Found(PathBuf, Subject, Vec<Rect>),
+    Read(u64, Result<Reading, String>),
     Forgotten,
 }
 
@@ -78,39 +96,66 @@ pub enum Made {
 pub struct Studio {
     quick: Sender<Task>,
     slow: Sender<Task>,
+    /// The number of the only reading that is still of interest.
+    wanted: Arc<AtomicU64>,
 }
 
 impl Studio {
     pub fn new(tell: impl Fn(Made) + Send + Clone + 'static) -> Self {
+        let wanted = Arc::new(AtomicU64::new(0));
         let start = |tell: Box<dyn Fn(Made) + Send>| {
             let (send, tasks) = channel::<Task>();
+            let wanted = wanted.clone();
             std::thread::spawn(move || {
                 // SAFETY: the thread keeps COM for its whole life.
                 let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
                 let Ok(wic) = decode::factory() else { return };
                 let mut networks = Networks::default();
-                while let Ok(task) = tasks.recv() {
-                    if let Some(made) = run(&wic, task, &mut networks) {
-                        tell(made);
+                loop {
+                    match tasks.recv_timeout(REST) {
+                        Ok(task) => {
+                            if let Some(made) = run(&wic, task, &mut networks, &wanted, &tell) {
+                                tell(made);
+                            }
+                        }
+                        Err(RecvTimeoutError::Timeout) => networks.rest(),
+                        Err(RecvTimeoutError::Disconnected) => return,
                     }
                 }
             });
             send
         };
-        Self { quick: start(Box::new(tell.clone())), slow: start(Box::new(tell)) }
+        let (quick, slow) = (start(Box::new(tell.clone())), start(Box::new(tell)));
+        Self { quick, slow, wanted }
+    }
+
+    /// Readings with other numbers are given up.
+    pub fn want(&self, number: u64) {
+        self.wanted.store(number, Ordering::Relaxed);
     }
 
     pub fn ask(&self, task: Task) {
         let slow = matches!(
             task,
-            Task::WarmUp | Task::Erase(..) | Task::Cut(_) | Task::Find(..) | Task::Forget
+            Task::WarmUp
+                | Task::Erase(..)
+                | Task::Cut(_)
+                | Task::Find(..)
+                | Task::Read(..)
+                | Task::Forget(_)
         );
         // Fails only if the thread could not start, and then nothing works.
         let _ = if slow { self.slow.send(task) } else { self.quick.send(task) };
     }
 }
 
-fn run(wic: &IWICImagingFactory, task: Task, networks: &mut Networks) -> Option<Made> {
+fn run(
+    wic: &IWICImagingFactory,
+    task: Task,
+    networks: &mut Networks,
+    wanted: &AtomicU64,
+    tell: &dyn Fn(Made),
+) -> Option<Made> {
     let file = |brain: Brain| {
         let dir = fetch::folder().filter(|dir| brain.is_here(dir))?;
         Some(brain.file(&dir))
@@ -168,21 +213,43 @@ fn run(wic: &IWICImagingFactory, task: Task, networks: &mut Networks) -> Option<
         Task::Find(base, what) => {
             let found = match what {
                 Subject::Faces => faces(networks, &base.pixels),
-                Subject::Texts => texts(wic, &base.pixels),
+                Subject::Texts => texts(wic, networks, &base.pixels),
             };
             let (w, h) = (base.size.0 as f32, base.size.1 as f32);
             let whole = Rect::new(0.0, 0.0, w, h);
             let place = |r: Rect| Rect::new(r.x * w, r.y * h, r.w * w, r.h * h).meet(whole);
             Made::Found(base.path.clone(), what, found.into_iter().map(place).collect())
         }
-        Task::Forget => {
+        Task::Read(number, page, turns) => {
+            let still = || wanted.load(Ordering::Relaxed) == number;
+            if !still() {
+                return None;
+            }
+            let found = match page {
+                Page::File(path) => open(wic, &path, Some(PAGE)).map(|b| b.pixels),
+                Page::Frame(p) => Ok(p.as_ref().clone()),
+            };
+            let turned = Orientation::default().rotated(turns);
+            let read = found.map(|p| p.oriented(turned)).and_then(|p| {
+                let mut lines = read(wic, networks, &p)?;
+                let (size, codes) = ((p.w, p.h), codes::find(&p));
+                let dir = fetch::folder().filter(|dir| Brain::Formulas.is_here(dir));
+                let Some(dir) = dir else { return Ok(Reading::new(lines, size, codes)) };
+                // They take a while.
+                let first = Reading::new(lines.clone(), size, codes.clone());
+                if !first.blocks.is_empty() {
+                    tell(Made::Read(number, Ok(Reading { unfinished: true, ..first })));
+                }
+                // Without them there is still the text.
+                let _ = networks.formulas.read(&dir, p, &mut lines, &still);
+                Ok(Reading::new(lines, size, codes))
+            });
+            Made::Read(number, read)
+        }
+        Task::Forget(brain) => {
             networks.close();
             if let Some(dir) = fetch::folder() {
-                for brain in Brain::ALL {
-                    let file = brain.file(&dir);
-                    let _ = std::fs::remove_file(file.with_extension("onnx.part"));
-                    let _ = std::fs::remove_file(file);
-                }
+                brain.delete(&dir);
             }
             Made::Forgotten
         }
@@ -210,11 +277,34 @@ fn faces(networks: &mut Networks, p: &Pixels) -> Vec<Rect> {
     networks.faces(p).unwrap_or_default().into_iter().map(more).collect()
 }
 
-fn texts(wic: &IWICImagingFactory, p: &Pixels) -> Vec<Rect> {
-    let lines = decode::shrunk(wic, p, ocr::max_side()).ok().and_then(|p| ocr::read(&p).ok());
-    let more = |l: ocr::Line| {
-        let r = l.at;
-        Rect::new(r.x - r.h * 0.12, r.y - r.h * 0.12, r.w + r.h * 0.24, r.h * 1.24)
+fn texts(wic: &IWICImagingFactory, networks: &mut Networks, p: &Pixels) -> Vec<Rect> {
+    let (w, h) = (p.w as f32, p.h as f32);
+    let more = |l: Line| {
+        let r = l.at.grown(l.at.h * 0.12).bounds();
+        Rect::new(r.x / w, r.y / h, r.w / w, r.h / h)
     };
-    lines.unwrap_or_default().into_iter().map(more).collect()
+    read(wic, networks, p).unwrap_or_default().into_iter().map(more).collect()
+}
+
+/// With our own networks if they are there, else with what Windows has.
+fn read(
+    wic: &IWICImagingFactory,
+    networks: &mut Networks,
+    p: &Pixels,
+) -> Result<Vec<Line>, String> {
+    let dir = fetch::folder();
+    let with = |brain: Brain| dir.as_deref().filter(|dir| brain.is_here(dir));
+    let own = with(Brain::Text).and_then(|dir| networks.reader.read(dir, p).ok());
+    match own {
+        Some(lines) => Ok(lines),
+        None => {
+            let small = decode::shrunk(wic, p, ocr::max_side()).map_err(|e| e.message())?;
+            let k = p.w as f32 / small.w as f32;
+            let back = |mut l: Line| {
+                l.at = l.at.placed((0.0, 0.0), k);
+                l
+            };
+            Ok(ocr::read(&small)?.into_iter().map(back).collect())
+        }
+    }
 }
