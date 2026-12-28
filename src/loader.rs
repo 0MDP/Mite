@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Imaging::IWICImagingFactory;
@@ -20,6 +21,7 @@ use crate::export::{self, Plan, Ready, Sample};
 use crate::fetch::{self, Brain, Progress};
 use crate::folder::{self, Entry};
 use crate::loudness;
+use crate::meaning::{self, Pace, Seeker};
 use crate::remembered;
 use crate::rescue::{self, Rescued};
 use crate::search::{self, Engine};
@@ -105,6 +107,14 @@ pub enum Job {
     Remembered(Query),
     /// Keep what was found for the next time.
     Remember(Known),
+    /// Find out what can be seen on all pictures of a gallery.
+    Look(Query, Pace),
+    /// Do not go on with that.
+    StopLooking,
+    /// Get ready to find pictures by what they show.
+    WarmWords,
+    /// Delete what is needed for that.
+    ForgetLooks,
     /// Find out the proportions of these files, for the list with this number.
     Sizes(u64, Vec<(usize, Entry)>),
     /// With the length of its longer side.
@@ -149,6 +159,8 @@ pub enum Done {
         old: bool,
     },
     Sizes(u64, Vec<(usize, f32)>),
+    /// How many pictures have not been looked at yet, and how many there are.
+    Seen(usize, usize),
     /// Videos come with their length in seconds.
     Thumb {
         path: PathBuf,
@@ -181,6 +193,18 @@ impl Queue {
             }
         }
     }
+
+    /// The next one, if it comes in time.
+    fn within(&self, time: Duration) -> Option<Job> {
+        let jobs = self.jobs.lock().unwrap();
+        let (mut jobs, _) =
+            self.ready.wait_timeout_while(jobs, time, |jobs| jobs.is_empty()).unwrap();
+        jobs.pop_front()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.jobs.lock().unwrap().is_empty()
+    }
 }
 
 struct Shared {
@@ -190,6 +214,8 @@ struct Shared {
     /// Work nobody is waiting for.
     slow: Queue,
     sound: Queue,
+    /// What has to do with what pictures show.
+    looks: Queue,
     sizes: Mutex<Option<Sizes>>,
     /// Started when a picture is edited for the first time.
     studio: OnceLock<Studio>,
@@ -207,6 +233,8 @@ impl Shared {
             Job::Moving(..) => &self.moving,
             Job::Sizes(..) | Job::Remember(_) => &self.slow,
             Job::Loudness(_) => &self.sound,
+            Job::Gallery(query) if query.meaning => &self.looks,
+            Job::Look(..) | Job::StopLooking | Job::WarmWords | Job::ForgetLooks => &self.looks,
             _ => &self.work,
         }
     }
@@ -256,6 +284,7 @@ impl Loader {
             moving: Queue::default(),
             slow: Queue::default(),
             sound: Queue::default(),
+            looks: Queue::default(),
             sizes: Mutex::default(),
             studio: OnceLock::new(),
             done: Mutex::default(),
@@ -342,6 +371,8 @@ impl Loader {
                 }
             }
         });
+        let t = s.clone();
+        std::thread::spawn(move || seek(&t));
         Self(s)
     }
 
@@ -399,6 +430,10 @@ impl Loader {
                     | Job::Gallery(_)
                     | Job::Remembered(_)
                     | Job::Remember(_)
+                    | Job::Look(..)
+                    | Job::StopLooking
+                    | Job::WarmWords
+                    | Job::ForgetLooks
                     | Job::WarmUp => true,
                 };
                 if !stay {
@@ -537,21 +572,12 @@ fn run(wic: &IWICImagingFactory, job: Job, shared: &Shared) -> Option<Done> {
             Done::Inside(dir, folders)
         }
         Job::Gallery(query) => {
-            let known = match &query.known {
-                Some(k) => k.clone(),
-                None => {
-                    let known = Known(Arc::new(catalog::find(&query.place)));
-                    if query.place == Place::Home {
-                        shared.push(Job::Remember(known.clone()), false);
-                    }
-                    known
-                }
-            };
-            gallery(shared, query, known, false)
+            let known = known(shared, &query);
+            gallery(shared, query, known, &[], false)
         }
         Job::Remembered(query) => {
             let known = Known(Arc::new(remembered::load()?));
-            gallery(shared, query, known, true)
+            gallery(shared, query, known, &[], true)
         }
         Job::Moving(path, side) => {
             // Not worth a download.
@@ -564,11 +590,70 @@ fn run(wic: &IWICImagingFactory, job: Job, shared: &Shared) -> Option<Done> {
         Job::Sizes(list, files) => Done::Sizes(list, measure(shared, &files)),
         Job::Thumb(path, side) => Done::Thumb { path, side, pixels: None, edge: 0.0, length: None },
         Job::Remember(_) | Job::WarmUp => return None,
+        Job::Look(..) | Job::StopLooking | Job::WarmWords | Job::ForgetLooks => return None,
     })
 }
 
-fn gallery(shared: &Shared, query: Query, known: Known, old: bool) -> Done {
-    let list = query.arrange(&known.0);
+/// Has pictures looked at whenever there is nothing else to do, and searches them.
+fn seek(shared: &Shared) {
+    // SAFETY: the thread keeps COM for its whole life.
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let mut seeker = Seeker::default();
+    let mut told = Instant::now();
+    let tell = |seeker: &Seeker| {
+        let (left, all) = seeker.left();
+        shared.finish(Done::Seen(left, all));
+    };
+    loop {
+        let idle = seeker.left().0 == 0;
+        match shared.looks.within(if idle { meaning::REST } else { Duration::ZERO }) {
+            Some(Job::Gallery(query)) => {
+                let known = known(shared, &query);
+                let hits = seeker.hits(&query, &known.0);
+                shared.finish(gallery(shared, query, known, &hits, false));
+            }
+            Some(Job::Look(query, pace)) => {
+                let known = known(shared, &query);
+                seeker.look_at(&query, &known.0, pace);
+                tell(&seeker);
+            }
+            Some(Job::StopLooking) => {
+                seeker.stop();
+                tell(&seeker);
+            }
+            Some(Job::WarmWords) => seeker.warm_up(),
+            Some(Job::ForgetLooks) => {
+                seeker.forget();
+                shared.finish(Done::Studio(Made::Forgotten));
+            }
+            Some(_) => {}
+            None if idle => seeker.rest(),
+            None => {
+                // The thumbnails of the gallery come first.
+                seeker.look(Duration::from_millis(20), shared.thumbs.is_empty());
+                if seeker.left().0 == 0 || told.elapsed() > Duration::from_millis(250) {
+                    told = Instant::now();
+                    tell(&seeker);
+                }
+            }
+        }
+    }
+}
+
+/// What there is at a place, after looking for it unless that is known.
+fn known(shared: &Shared, query: &Query) -> Known {
+    if let Some(known) = &query.known {
+        return known.clone();
+    }
+    let known = Known(Arc::new(catalog::find(&query.place)));
+    if query.place == Place::Home {
+        shared.push(Job::Remember(known.clone()), false);
+    }
+    known
+}
+
+fn gallery(shared: &Shared, query: Query, known: Known, hits: &[PathBuf], old: bool) -> Done {
+    let list = query.arrange(&known.0, hits);
     let aspects = proportions(shared, &list.files, 0..MEASURED_FIRST);
     Done::Gallery { query, known, list, aspects, old }
 }

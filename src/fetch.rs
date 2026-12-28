@@ -17,7 +17,7 @@ use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::*;
 use windows::core::{Error, HSTRING, PCWSTR, PWSTR, Result, w};
 
-use crate::ocr;
+use crate::{meaning, ocr};
 
 /// Neural networks that belong together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -30,6 +30,8 @@ pub enum Brain {
     Eraser,
     /// Tells the foreground from the background.
     Cutter,
+    /// Finds pictures by what they show.
+    Search,
 }
 
 /// A file that several servers have.
@@ -42,7 +44,8 @@ pub struct Source {
 }
 
 impl Brain {
-    pub const ALL: [Self; 4] = [Self::Text, Self::Formulas, Self::Eraser, Self::Cutter];
+    pub const ALL: [Self; 5] =
+        [Self::Text, Self::Formulas, Self::Eraser, Self::Cutter, Self::Search];
 
     /// The files it consists of.
     pub fn sources(self) -> Vec<Source> {
@@ -122,6 +125,26 @@ impl Brain {
                 );
                 vec![s]
             }
+            Self::Search => vec![
+                one(
+                    meaning::FILES[0],
+                    "onnx-community/siglip2-base-patch32-256-ONNX/resolve/main/onnx/vision_model_uint8.onnx",
+                    95_915_855,
+                    "82b3e1153198db893a275b0bf08c787e88b60e3213379b2cef2efc31f9e91b9a",
+                ),
+                one(
+                    meaning::FILES[1],
+                    "onnx-community/siglip2-base-patch32-256-ONNX/resolve/main/onnx/text_model_uint8.onnx",
+                    283_438_275,
+                    "46614a439103fffabe33f3ab308f7f3e72361d6f105fe39a5078756ccbf62bc1",
+                ),
+                one(
+                    meaning::FILES[2],
+                    "onnx-community/siglip2-base-patch32-256-ONNX/resolve/main/tokenizer.model",
+                    4_241_003,
+                    "61a7b147390c64585d6c3543dd6fc636906c9af3865a5548f27f31aee1d4c8e2",
+                ),
+            ],
         }
     }
 
@@ -547,8 +570,8 @@ mod tests {
         std::fs::write(dir.join(part), "x").unwrap();
         Brain::Text.delete(&dir);
         let left = |b: Brain| b.sources().iter().filter(|s| dir.join(&s.name).exists()).count();
-        assert_eq!(Brain::ALL.map(left), [0, 3, 1, 1]);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 5);
+        assert_eq!(Brain::ALL.map(left), [0, 3, 1, 1, 3]);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 8);
         let _ = std::fs::remove_dir_all(dir);
     }
 

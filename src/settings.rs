@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use crate::app::{MAX_RECENT, MAX_VOLUMES};
 use crate::catalog::{Filters, Group, How, Place, Sort};
 use crate::gallery::{Look, SIZE, SIZES};
+use crate::meaning::Pace;
 use crate::ui::{FILM_H, FILM_HS, PANEL_W, PANEL_WS};
 
 /// What is behind the window's contents.
@@ -157,6 +158,14 @@ pub struct Settings {
     pub site_icons: bool,
     /// Whether the networks that read text are wanted has been answered.
     pub asked_text: bool,
+    /// The same for those that find pictures by what they show.
+    pub asked_search: bool,
+    /// Pictures are also found by what they show, if there is a network for that.
+    pub clever: bool,
+    /// How fast they are looked at for that, once it has been allowed.
+    pub scan: Option<Pace>,
+    /// That was put off once.
+    pub put_off: bool,
 }
 
 const SORTS: [(&str, Sort); 4] = [
@@ -165,6 +174,7 @@ const SORTS: [(&str, Sort); 4] = [
     ("name", Sort::Name),
     ("size", Sort::Size),
 ];
+const PACES: [(&str, Pace); 2] = [("slow", Pace::Slow), ("fast", Pace::Fast)];
 const GROUPS: [(&str, Group); 5] = [
     ("none", Group::None),
     ("day", Group::Day),
@@ -212,6 +222,10 @@ impl Default for Settings {
             even: true,
             site_icons: false,
             asked_text: false,
+            asked_search: false,
+            clever: true,
+            scan: None,
+            put_off: false,
         }
     }
 }
@@ -286,7 +300,8 @@ impl Settings {
         }
         take!(filmstrip, backdrop, language, ui_scale, text_scale, how, look, film_h, panel_w);
         take!(ask_delete, volume, autoplay, repeat, muted, wheel_leafs, glow, rounded);
-        take!(quick_draw, bars, even, site_icons, asked_text);
+        take!(quick_draw, bars, even, site_icons, asked_text, asked_search);
+        take!(clever, scan, put_off);
         // The window that is closed last decides where the next one opens.
         (all.window, all.maximized) = (self.window, self.maximized);
 
@@ -372,6 +387,10 @@ impl Settings {
                 "even-volume" => s.even = value == "1",
                 "site-icons" => s.site_icons = value == "1",
                 "asked-text" => s.asked_text = value == "1",
+                "asked-search" => s.asked_search = value == "1",
+                "ai-search" => s.clever = value == "1",
+                "scan" => s.scan = named(&PACES, value),
+                "scan-put-off" => s.put_off = value == "1",
                 "rounded" => s.rounded = value == "1",
                 "quick-draw" => s.quick_draw = value == "1",
                 "bars" => {
@@ -437,6 +456,10 @@ impl Settings {
         out += &format!("even-volume={}\n", u8::from(self.even));
         out += &format!("site-icons={}\n", u8::from(self.site_icons));
         out += &format!("asked-text={}\n", u8::from(self.asked_text));
+        out += &format!("asked-search={}\n", u8::from(self.asked_search));
+        out += &format!("ai-search={}\n", u8::from(self.clever));
+        out += &format!("scan={}\n", self.scan.map_or("ask", |p| name_of(&PACES, p)));
+        out += &format!("scan-put-off={}\n", u8::from(self.put_off));
         // A path that is not proper Unicode is not worth the trouble.
         for dir in self.recent.iter().filter_map(|d| d.to_str()) {
             out += &format!("recent={dir}\n");
@@ -495,6 +518,10 @@ mod tests {
                 even: false,
                 site_icons: true,
                 asked_text: true,
+                asked_search: true,
+                clever: false,
+                scan: Some(Pace::Fast),
+                put_off: true,
             };
             assert_eq!(Settings::parse(&s.to_text()), s);
         }

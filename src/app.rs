@@ -13,6 +13,7 @@ mod export;
 mod info;
 mod outside;
 mod reading;
+mod seeing;
 mod waiting;
 
 use std::cell::{Cell, OnceCell};
@@ -35,6 +36,7 @@ use crate::gallery::{Gallery, Look, SIZE, SIZES};
 use crate::gfx::{Font, Gfx, Icon, Symbol, Texture};
 use crate::i18n::{Strings, strings};
 use crate::loader::{Done, Job, Loader, MOVING_THREADS, THUMBS, TINY};
+use crate::meaning::Pace;
 use crate::ocr::Spot;
 use crate::paint::Theme;
 use crate::search::Engine;
@@ -58,6 +60,7 @@ use outside::Tv;
 use waiting::{Batch, Fetching};
 
 pub use reading::{TextScan, model_rows};
+pub use seeing::Offered;
 
 pub use waiting::Notice;
 
@@ -91,6 +94,8 @@ const BLEND: Duration = Duration::from_millis(160);
 const SLOW: Duration = Duration::from_millis(300);
 /// How often Windows is told that somebody is watching.
 const AWAKE: Duration = Duration::from_secs(20);
+/// Seconds until a press has spread over its button.
+const RIPPLE: f32 = 0.35;
 const SLIDE_TIME: Duration = Duration::from_secs(4);
 const TOAST_TIME: Duration = Duration::from_millis(1800);
 const TIP_DELAY: Duration = Duration::from_millis(550);
@@ -249,6 +254,12 @@ pub enum Action {
     Subfolders,
     Search,
     ClearSearch,
+    /// Whether pictures are also found by what they show, and how fast they are
+    /// looked at for that.
+    Clever,
+    Scan(Pace),
+    /// Asks for one more folder to be hidden, in the question about that.
+    HideOther,
     /// Turns the path into a field to type into.
     EditPath,
     /// Goes to a folder from the list below that field.
@@ -766,6 +777,22 @@ pub struct App {
     pub sites: HashMap<String, Option<Texture>>,
     pub site_icons: bool,
     asked_text: bool,
+    asked_search: bool,
+    /// The pictures that are looked at to find them by what they show, how many of
+    /// them are left and how many there are, and when a search has last used that.
+    looked_at: Option<(Known, Vec<PathBuf>)>,
+    pub unseen: (usize, usize),
+    sought: Instant,
+    /// Whether that is wanted, how fast it may be done, and whether it was put off.
+    clever: bool,
+    pub scan: Option<Pace>,
+    put_off: bool,
+    /// A card tells how far it is.
+    scan_card: bool,
+    /// After the questions, something is going to be typed.
+    then_type: bool,
+    /// The last press on a button: where it was, and how far it has spread.
+    pub ripple: Option<(Id, (f32, f32), f32)>,
     /// Whether all videos are to be equally loud, how loud they are, and what the
     /// sound of the current one is multiplied with.
     pub even: bool,
@@ -927,6 +954,16 @@ impl App {
             sites: HashMap::new(),
             site_icons: settings.site_icons,
             asked_text: settings.asked_text,
+            asked_search: settings.asked_search,
+            looked_at: None,
+            unseen: (0, 0),
+            sought: Instant::now(),
+            clever: settings.clever,
+            scan: settings.scan,
+            put_off: settings.put_off,
+            scan_card: false,
+            then_type: false,
+            ripple: None,
             even: settings.even,
             loud: HashMap::new(),
             gain: 1.0,
@@ -1001,6 +1038,10 @@ impl App {
             even: self.even,
             site_icons: self.site_icons,
             asked_text: self.asked_text,
+            asked_search: self.asked_search,
+            clever: self.clever,
+            scan: self.scan,
+            put_off: self.put_off,
             bars: self.bars,
             filters: self.filters.clone(),
             recent: self.recent.clone(),
@@ -1112,6 +1153,7 @@ impl App {
                 settings_scroll: self.settings_scroll,
                 excluded: self.excluded.len(),
                 stored: self.stored > 0,
+                scan: self.scan.is_some() && self.models[Brain::Search as usize],
                 quick_draw: self.quick_draw,
                 fullscreen: self.fullscreen,
                 floating: self.bars == Bars::Floating,
@@ -1436,7 +1478,13 @@ impl App {
 
     fn gallery_job(&self, place: Place, known: Option<Known>) -> Job {
         let (how, excluded) = (self.how.clone(), self.excluded.clone());
-        Job::Gallery(Query { place, how, excluded, known })
+        let meaning = !how.search.trim().is_empty() && self.finds_by_content();
+        Job::Gallery(Query { place, how, meaning, excluded, known })
+    }
+
+    #[cfg(test)]
+    pub fn is_listing(&self) -> bool {
+        self.pending.iter().any(|j| matches!(j, Job::Gallery(_)))
     }
 
     /// Selects the picture one came from. If the gallery was `kept`, it stays as it
@@ -1544,6 +1592,7 @@ impl App {
         let first = !self.gallery.loaded;
         self.gallery.known = Some(known);
         self.gallery.loaded = true;
+        self.look_at_pictures();
         if same && !first {
             return;
         }
@@ -1696,6 +1745,16 @@ impl App {
     }
 
     fn start_typing(&mut self) {
+        if self.ask_before_search() {
+            return;
+        }
+        self.type_search();
+    }
+
+    fn type_search(&mut self) {
+        if self.finds_by_content() {
+            self.loader.urgent(Job::WarmWords);
+        }
         self.stop_typing();
         self.search.active = true;
         self.menu = None;
@@ -2797,6 +2856,7 @@ impl App {
                     moving = true;
                 }
                 Done::Sizes(list, found) => sized |= self.on_sizes(list, found),
+                Done::Seen(left, all) => self.on_seen(left, all),
                 Done::Folder(file, list, aspects) => {
                     let wanted = !self.browsing
                         && self.source.is_none()
@@ -3283,6 +3343,11 @@ impl App {
             }
             *v > 0.0 || to > 0.0
         });
+        if let Some((.., spread)) = &mut self.ripple {
+            *spread += dt / RIPPLE;
+            moving = true;
+        }
+        self.ripple.take_if(|r| r.2 >= 1.0);
         if let Some(i) = self.pointed_at() {
             self.lit.entry(i).or_insert(0.0);
         }
@@ -3525,6 +3590,8 @@ impl App {
         }
         self.pressed = hit;
         self.pressed_at = (x, y);
+        let button = hit.filter(|id| !matches!(id, Id::Canvas | Id::Film | Id::Timeline));
+        self.ripple = button.map(|id| (id, (x, y), 0.0));
         self.effects.push(Effect::Capture(true));
         if self.editor.is_some() && !self.layout.blocked() {
             return self.press_in_editor(hit, (x, y));
@@ -3932,6 +3999,9 @@ impl App {
             Id::Up => Action::Up,
             Id::Subfolders => Action::Subfolders,
             Id::SearchClear => Action::ClearSearch,
+            Id::Clever => Action::Clever,
+            Id::Scan(pace) => Action::Scan(pace),
+            Id::HideOther => Action::HideOther,
             Id::Wheel => Action::Wheel,
             Id::Shades => Action::Shades,
             Id::Rounded => Action::Rounded,
@@ -4040,12 +4110,8 @@ impl App {
         if let Some(q) = &mut self.question {
             match action {
                 Action::NotAgain => return q.not_again = !q.not_again,
-                Action::Want(n) => {
-                    if let Some(w) = q.wants.get_mut(usize::from(n)) {
-                        *w = !*w;
-                    }
-                    return;
-                }
+                Action::Want(n) => return q.want(n),
+                Action::HideOther => return self.effects.push(Effect::AskFolder),
                 Action::Answer(yes) => return self.answer(yes),
                 // Whatever the question is about, nothing gets lost that way.
                 Action::Escape => return self.answer(false),
@@ -4133,6 +4199,9 @@ impl App {
                 return;
             }
             Action::Undo => return self.undo(),
+            Action::HideOther => return,
+            Action::Clever => return self.switch_clever(),
+            Action::Scan(pace) => return self.set_pace(pace),
             Action::Exclude => return self.effects.push(Effect::AskFolder),
             Action::Include(n) => {
                 if usize::from(n) < self.excluded.len() {
@@ -4366,6 +4435,9 @@ impl App {
             | Action::QuickDraw
             | Action::DeleteStored
             | Action::Model(_)
+            | Action::Clever
+            | Action::Scan(_)
+            | Action::HideOther
             | Action::OpenCode
             | Action::SiteIcons
             | Action::Even
@@ -4462,13 +4534,23 @@ impl App {
 
     /// Leaves a folder with everything inside out of every gallery.
     pub fn exclude(&mut self, dir: PathBuf) {
-        if !self.excluded.iter().any(|e| within(&dir, e)) {
-            self.excluded.retain(|e| !within(e, &dir));
-            self.recent.retain(|r| !within(r, &dir));
-            self.excluded.push(dir);
+        // Maybe only for the question on screen, which has not been answered yet.
+        let Some(dir) = self.offer_to_hide(dir) else { return };
+        if self.leave_out(dir) {
             self.list_again();
         }
         self.notify(self.s.folder_hidden);
+    }
+
+    /// Returns whether that changes anything.
+    fn leave_out(&mut self, dir: PathBuf) -> bool {
+        let new = !self.excluded.iter().any(|e| within(&dir, e));
+        if new {
+            self.excluded.retain(|e| !within(e, &dir));
+            self.recent.retain(|r| !within(r, &dir));
+            self.excluded.push(dir);
+        }
+        new
     }
 
     /// The excluded folders have changed.
@@ -5020,6 +5102,7 @@ impl App {
             Id::Room(room) if self.editor.as_ref().is_none_or(|e| e.room != room) => {
                 (self.room_name(room), "")
             }
+            Id::NoticeStop if self.notice().is_some_and(|n| n.goes_on) => (s.hide_card, ""),
             Id::NoticeStop => (s.cancel, ""),
             Id::Stored => (s.delete_stored, ""),
             Id::PanelMarkdown => (s.copy_markdown, ""),
@@ -5050,6 +5133,8 @@ impl App {
             },
             Id::Search if self.layout.search_compact => (s.search, "Ctrl+F"),
             Id::SearchClear => (s.clear_search, "Esc"),
+            Id::Clever if self.is_clever() => (s.clever_on, ""),
+            Id::Clever => (s.clever_off, ""),
             Id::Formats => (s.formats, ""),
             Id::Sort => (s.sort, ""),
             Id::Group => (s.group, ""),

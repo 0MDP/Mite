@@ -2,7 +2,7 @@
 //! twenty thousand names the way File Explorer does takes a moment.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -86,7 +86,8 @@ pub struct How {
     pub group: Group,
     /// Only for the place that is shown.
     pub formats: Formats,
-    /// Only what has all these words in its name. Not remembered.
+    /// Only what has all these words in its name, or shows what they say. Not
+    /// remembered.
     pub search: String,
 }
 
@@ -152,6 +153,8 @@ impl std::fmt::Debug for Known {
 pub struct Query {
     pub place: Place,
     pub how: How,
+    /// What is searched for may also be something to be seen on the pictures.
+    pub meaning: bool,
     /// Folders that are not to be shown.
     pub excluded: Vec<PathBuf>,
     /// Spares looking at the disk again if only `how` has changed.
@@ -165,8 +168,15 @@ impl Query {
         self.excluded.iter().map(PathBuf::as_path).filter(|dir| !here(dir)).collect()
     }
 
-    pub fn arrange(&self, found: &Found) -> Listing {
-        arrange(found, &self.how, &self.hides())
+    /// With pictures that show what is searched for, the best ones first.
+    pub fn arrange(&self, found: &Found, hits: &[PathBuf]) -> Listing {
+        arrange(found, &self.how, &self.hides(), hits)
+    }
+
+    /// All files that are not in one of the excluded folders.
+    pub fn files<'a>(&self, found: &'a Found) -> impl Iterator<Item = &'a Entry> {
+        let hides: Vec<PathBuf> = self.hides().into_iter().map(Path::to_owned).collect();
+        found.files.iter().filter(move |e| !hides.iter().any(|dir| within(&e.path, dir)))
     }
 }
 
@@ -185,6 +195,10 @@ pub enum Heading {
     Year(u16),
     Format(String),
     NoDate,
+    /// What was searched for is in their names.
+    Named,
+    /// It can be seen on them.
+    Seen,
 }
 
 /// What to show, in order.
@@ -292,7 +306,7 @@ fn sort_folders(folders: &mut Vec<&Folder>, how: &How) {
     folders.extend(keyed.into_iter().map(|(.., f)| f));
 }
 
-fn arrange(found: &Found, how: &How, hides: &[&Path]) -> Listing {
+fn arrange(found: &Found, how: &How, hides: &[&Path], hits: &[PathBuf]) -> Listing {
     let mut hidden = vec![false; hides.len()];
     let mut shown = |path: &Path| {
         let at = hides.iter().position(|dir| within(path, dir));
@@ -324,6 +338,14 @@ fn arrange(found: &Found, how: &How, hides: &[&Path]) -> Listing {
     sort_folders(&mut folders, how);
     let kinds = folders.iter().map(|f| f.kind.clone()).collect();
     let folders = folders.into_iter().map(|f| f.entry.path.clone()).collect();
+    let ranks: HashMap<&Path, usize> =
+        hits.iter().enumerate().map(|(i, p)| (p.as_path(), i)).collect();
+    let mut seen: Vec<(usize, &Entry)> = there
+        .iter()
+        .filter_map(|e| Some((*ranks.get(&*e.path)?, *e)))
+        .filter(|(_, e)| how.shows(&e.extension()) && !matches(&e.path))
+        .collect();
+    seen.sort_by_key(|(rank, _)| *rank);
     let mut files: Vec<&Entry> =
         there.into_iter().filter(|e| how.shows(&e.extension()) && matches(&e.path)).collect();
     match how.sort {
@@ -337,6 +359,14 @@ fn arrange(found: &Found, how: &How, hides: &[&Path]) -> Listing {
     }
     if how.descending {
         files.reverse();
+    }
+
+    if !seen.is_empty() {
+        // How well they fit counts more than when they were taken.
+        let groups = [(Heading::Named, files.len()), (Heading::Seen, seen.len())];
+        let groups = groups.into_iter().filter(|(_, n)| *n > 0).collect();
+        let files = files.into_iter().chain(seen.into_iter().map(|(_, e)| e)).cloned().collect();
+        return Listing { folders, kinds, files, groups, marks: Vec::new(), formats, hidden };
     }
 
     let by_date = matches!(how.sort, Sort::Modified | Sort::Created);
@@ -430,7 +460,7 @@ mod tests {
         let files = Vec::new();
         let found = Found { folders: all, files };
         let list = |sort, descending| {
-            let l = arrange(&found, &How { sort, descending, ..How::default() }, &[]);
+            let l = arrange(&found, &How { sort, descending, ..How::default() }, &[], &[]);
             let first = l.kinds.iter().filter(|k| **k == Kind::Suggested).count();
             assert!(l.kinds[..first].iter().all(|k| *k == Kind::Suggested));
             let names: Vec<_> = l.folders.iter().map(|p| p.display().to_string()).collect();
@@ -448,13 +478,13 @@ mod tests {
     #[test]
     fn videos_are_left_out_until_asked_for() {
         let mut how = How::default();
-        let l = arrange(&found(), &how, &[]);
+        let l = arrange(&found(), &how, &[], &[]);
         assert_eq!(names(&l), ["b2.JPG", "a.png", "b10.jpg", "c.gif"]);
         assert_eq!(l.formats.iter().map(|f| f.1).sum::<usize>(), 5, "but they are counted");
         assert_eq!(l.formats[0], ("jpg".to_owned(), 2));
         how.show("mp4", true);
         how.show("jpg", false);
-        assert_eq!(names(&arrange(&found(), &how, &[])), ["clip.mp4", "a.png", "c.gif"]);
+        assert_eq!(names(&arrange(&found(), &how, &[], &[])), ["clip.mp4", "a.png", "c.gif"]);
         how.show("mp4", false);
         how.show("jpg", true);
         assert_eq!(how, How::default(), "only differences are remembered");
@@ -464,13 +494,27 @@ mod tests {
     fn searches_names_only() {
         let found = Found { folders: folders(&["C:/b2", "C:/x"]), ..found() };
         let search = |s: &str| {
-            let l = arrange(&found, &How { search: s.to_owned(), ..How::default() }, &[]);
+            let l = arrange(&found, &How { search: s.to_owned(), ..How::default() }, &[], &[]);
             (l.folders.len(), names(&l))
         };
         assert_eq!(search(" JPG b "), (0, vec!["b2.JPG".to_owned(), "b10.jpg".to_owned()]));
         assert_eq!(search("B2"), (1, vec!["b2.JPG".to_owned()]));
         assert_eq!(search("  ").1.len(), 4);
         assert_eq!(search("c:"), (0, vec![]));
+    }
+
+    #[test]
+    fn what_can_be_seen_comes_after_names() {
+        let how = |s: &str| How { search: s.to_owned(), ..How::default() };
+        let hits = ["c.gif", "clip.mp4", "b2.JPG", "a.png"].map(PathBuf::from);
+        let l = arrange(&found(), &how("b"), &[], &hits);
+        assert_eq!(names(&l), ["b2.JPG", "b10.jpg", "c.gif", "a.png"], "the best one first");
+        assert_eq!(l.groups, [(Heading::Named, 2), (Heading::Seen, 2)]);
+        let l = arrange(&found(), &how("cat"), &[], &hits[..1]);
+        assert_eq!((names(&l), l.groups), (vec!["c.gif".into()], vec![(Heading::Seen, 1)]));
+        // As always if there is nothing.
+        let l = arrange(&found(), &how("b2"), &[], &hits[2..3]);
+        assert_eq!(l.groups, [(Heading::Month([1971, 2]), 1)]);
     }
 
     #[test]
@@ -487,7 +531,8 @@ mod tests {
         let list = |place| {
             let excluded = vec!["C:\\p\\own".into(), "D:\\other".into()];
             let how = How::default();
-            let l = Query { place, how, excluded, known: None }.arrange(&found);
+            let l =
+                Query { place, how, meaning: false, excluded, known: None }.arrange(&found, &[]);
             (l.folders.len(), l.files.len(), l.formats.len(), l.hidden)
         };
         assert_eq!(list(Place::Home), (1, 1, 1, 1));
@@ -499,20 +544,20 @@ mod tests {
     #[test]
     fn sorts_and_groups() {
         let how = |sort, descending, group| How { sort, descending, group, ..How::default() };
-        let l = arrange(&found(), &how(Sort::Name, false, Group::None), &[]);
+        let l = arrange(&found(), &how(Sort::Name, false, Group::None), &[], &[]);
         assert_eq!(names(&l), ["a.png", "b2.JPG", "b10.jpg", "c.gif"]);
         assert!(l.groups.is_empty() && l.marks.is_empty());
 
-        let l = arrange(&found(), &how(Sort::Size, true, Group::Year), &[]);
+        let l = arrange(&found(), &how(Sort::Size, true, Group::Year), &[], &[]);
         assert_eq!(names(&l), ["b2.JPG", "c.gif", "b10.jpg", "a.png"]);
         assert_eq!(l.groups, [(Heading::Year(1971), 1), (Heading::Year(1970), 3)]);
         assert_eq!(l.marks, [([1971, 0], 0), ([1970, 0], 1)]);
 
-        let l = arrange(&found(), &how(Sort::Modified, false, Group::Month), &[]);
+        let l = arrange(&found(), &how(Sort::Modified, false, Group::Month), &[], &[]);
         assert_eq!(l.groups.iter().map(|g| g.1).collect::<Vec<_>>(), [1, 2, 1]);
         assert_eq!(l.marks, [([1970, 1], 0), ([1970, 2], 1), ([1971, 2], 3)]);
 
-        let l = arrange(&found(), &how(Sort::Name, false, Group::Format), &[]);
+        let l = arrange(&found(), &how(Sort::Name, false, Group::Format), &[], &[]);
         assert_eq!(names(&l), ["c.gif", "b2.JPG", "b10.jpg", "a.png"]);
     }
 }

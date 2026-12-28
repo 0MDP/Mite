@@ -190,3 +190,15 @@
 - Settings: every model can be downloaded and deleted on its own.
 - Settings: several open windows do not undo each other's changes any more, which
   could make hidden folders appear again.
+- Gallery: the search also finds pictures by what they show, described in your own
+  words and in many languages, such as "dog on the beach". The first time, Mite
+  offers to download the model for it. It then looks at the pictures of the gallery
+  in the background, once, and only on this computer. Without the model, names are
+  searched as before.
+- Gallery: a button beside the search field switches AI search on and off.
+- AI search: before pictures are looked at for the first time, Mite asks which
+  folders to hide, whether to begin now or later, and how much of the processor to
+  use. A card shows how many files are done. The speed can be changed in the settings.
+- What lights up on buttons is smaller, as far from the corners of the plate as from
+  its sides, and a press spreads from the pointer.
+- Many texts are shorter and more to the point.

@@ -483,6 +483,9 @@ impl App {
     }
 
     pub(super) fn forget_model(&mut self, brain: Brain) {
+        if brain == Brain::Search {
+            return self.forget_looks();
+        }
         self.loader.studio().ask(Task::Forget(brain));
         if let Some(e) = self.editor.as_mut().filter(|_| brain == Brain::Eraser) {
             e.warm = false;

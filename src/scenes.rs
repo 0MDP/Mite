@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 
-use crate::app::{Action, App, Deed, Does, Effect, ICONS_BY, MenuItem, Panel, TextScan, Timer};
+use crate::app::{
+    About, Action, App, Deed, Does, Effect, ICONS_BY, MenuItem, Panel, TextScan, Timer,
+};
 use crate::cast::Device;
 use crate::catalog::{Group, Place, Sort};
 use crate::decode::{self, Pixels};
@@ -19,6 +21,7 @@ use crate::field::Edit;
 use crate::gfx::{self, Gfx, Kind};
 use crate::i18n::strings;
 use crate::loader::Loader;
+use crate::meaning::Pace;
 use crate::paint::Theme;
 use crate::search::Engine;
 use crate::settings::{Backdrop, Bars, Language, Repeat, Settings};
@@ -114,7 +117,13 @@ impl Scene {
     fn with(file: &Path, dark: bool, backdrop: Backdrop, files: usize) -> Self {
         // SAFETY: first COM call of this thread.
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        let settings = Settings { backdrop, asked_text: true, ..Settings::default() };
+        let settings = Settings {
+            backdrop,
+            asked_text: true,
+            asked_search: true,
+            scan: Some(Pace::Slow),
+            ..Settings::default()
+        };
         let accent = if dark { [0.38, 0.80, 1.0] } else { [0.0, 0.37, 0.72] };
         let theme = Theme { dark, accent, mica: backdrop != Backdrop::Plain };
         let mut app =
@@ -2937,13 +2946,213 @@ fn networks_are_offered_once() {
     }
 }
 
+/// Whether pictures are to be found by what they show is asked once, too.
+#[test]
+fn a_better_search_is_offered_once() {
+    let folder = Folder::new("offer search");
+    for dark in [true, false] {
+        let mut s = Scene::new(&folder.file(4), dark, Backdrop::Mica);
+        let settings = Settings { asked_search: false, ..s.app.settings() };
+        s.app = {
+            let theme = s.app.theme;
+            let mut app =
+                App::new(Loader::new((1920, 1080)), strings(settings.language), theme, settings);
+            app.size = (1560, 820);
+            app.set_renderer(s.app.gfx.take().unwrap());
+            app.open(folder.file(4));
+            app
+        };
+        s.wait(|a| a.files.len() == PICTURES);
+        s.click(Id::Gallery);
+        s.wait(|a| a.gallery.loaded);
+        s.app.act(Action::Search);
+        assert_eq!(s.app.question.as_ref().map(|q| &q.about), Some(&About::Finding));
+        s.settle();
+        s.draw(if dark { "offer search dark" } else { "offer search light" });
+        s.app.effects.clear();
+        s.click(Id::No);
+        assert!(s.app.effects.iter().any(|e| matches!(e, Effect::SaveSettings)));
+        assert!(s.app.question.is_none() && s.app.settings().asked_search);
+        // One can type at once.
+        s.app.type_text("picture 00");
+        s.wait(|a| a.gallery.files().len() == 1);
+    }
+}
+
+/// Nothing that explains something may be cut off.
+#[test]
+fn explanations_fit() {
+    let folder = Folder::new("texts");
+    let s = Scene::new(&folder.file(4), true, Backdrop::Mica);
+    let g = s.app.gfx.as_ref().unwrap();
+    let mut long = Vec::new();
+    for language in [Language::English, Language::Russian] {
+        let s = strings(language);
+        let questions = [
+            s.edits_lost,
+            s.edits_note,
+            s.apply_note,
+            s.ask_networks_note,
+            s.ask_search_note,
+            s.ask_hide_note,
+            s.ask_scan_note,
+            s.ask_scan_later_note,
+            s.without_text,
+            s.without_formulas,
+            s.without_eraser,
+            s.without_cutter,
+            s.without_search,
+            s.unsaved_note,
+            s.discard_note,
+            s.delete_note,
+        ];
+        let cards = [s.looking_for_server, s.checking_file, s.fetched_note, s.not_fetched_note];
+        let settings = [
+            s.wheel_zooms_note,
+            s.wheel_leafs_note,
+            s.shades_note,
+            s.rounded_note,
+            s.quick_draw_note,
+            s.autoplay_note,
+            s.even_note,
+            s.site_icons_note,
+            s.ask_delete_note,
+        ];
+        let options = [s.islands_note, s.floating_note, s.plain_note, s.mica_note, s.mica_alt_note];
+        let all = [
+            (&questions[..], 364.0),
+            (&cards[..], 270.0),
+            (&settings[..], 208.0),
+            (&options[..], 170.0),
+        ];
+        for (texts, room) in all {
+            let wide = |t: &&&str| g.text_width(t, gfx::Font::Caption) > room;
+            long.extend(texts.iter().filter(wide).copied());
+        }
+        let titles =
+            [s.wheel_leafs, s.shades, s.quick_draw, s.site_icons, s.even, s.autoplay, s.ask_delete];
+        let wide = |t: &&&str| g.text_width(t, gfx::Font::Strong) > 208.0;
+        long.extend(titles.iter().filter(wide).copied());
+    }
+    assert!(long.is_empty(), "{long:#?}");
+}
+
+/// Before pictures are looked at, one can hide folders and say when and how fast.
+#[test]
+fn looking_at_pictures_is_asked_for() {
+    use crate::fetch::{Brain, Progress};
+    let folder = Folder::new("ask scan");
+    let inner = folder.0.join("Screenshots");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::copy(folder.file(1), inner.join("inside.png")).unwrap();
+    for dark in [true, false] {
+        let mut s = Scene::new(&folder.file(4), dark, Backdrop::Mica);
+        let settings = Settings { scan: None, ..s.app.settings() };
+        s.app = {
+            let theme = s.app.theme;
+            let mut app =
+                App::new(Loader::new((1920, 1080)), strings(settings.language), theme, settings);
+            app.size = (1560, 820);
+            app.set_renderer(s.app.gfx.take().unwrap());
+            app.open(folder.file(4));
+            app
+        };
+        s.wait(|a| a.files.len() == PICTURES);
+        s.click(Id::Gallery);
+        s.wait(|a| a.gallery.loaded);
+        s.click(Id::Subfolders);
+        s.wait(|a| a.gallery.files().len() == PICTURES + 1);
+        // As if the network was about to arrive.
+        s.app.fetch_for_test(Brain::Search, Progress::Loading { done: 90_000_000, speed: 9e6 });
+        assert!(s.app.is_clever());
+        s.hover(Id::Sort);
+        s.draw(if dark { "ai search on dark" } else { "ai search on light" });
+
+        s.app.ask_about_scan_for_test();
+        s.settle();
+        let offered = |a: &App| match a.question.as_ref().map(|q| q.about.clone()) {
+            Some(About::Hiding(all)) => all,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((offered(&s.app)[0].dir.clone(), offered(&s.app)[0].count), (inner.clone(), 1));
+        s.click(Id::HideOther);
+        assert!(s.app.effects.iter().any(|e| matches!(e, Effect::AskFolder)));
+        s.app.exclude("D:\\Own".into());
+        assert!(offered(&s.app)[0].hide && s.app.excluded.is_empty(), "not answered yet");
+        s.click(Id::Want(1));
+        s.draw(if dark { "ask hide dark" } else { "ask hide light" });
+        s.click(Id::Yes);
+        assert_eq!(s.app.excluded.len(), 2);
+
+        assert_eq!(s.app.question.as_ref().unwrap().about, About::Scanning(Pace::Slow));
+        s.click(Id::Want(1));
+        s.draw(if dark { "ask scan dark" } else { "ask scan light" });
+        // Put off once, it is asked again; twice, the button goes off.
+        s.click(Id::No);
+        assert!(s.app.is_clever() && s.app.scan.is_none() && s.app.typing());
+        s.app.ask_about_scan_for_test();
+        assert_eq!(s.app.question.as_ref().unwrap().about, About::Scanning(Pace::Slow));
+        s.click(Id::No);
+        assert!(!s.app.is_clever() && !s.app.settings().clever);
+        s.settle();
+        s.draw(if dark { "ai search off dark" } else { "ai search off light" });
+
+        s.app.ask_about_scan_for_test();
+        s.click(Id::Want(1));
+        s.click(Id::Yes);
+        assert_eq!(s.app.scan, Some(Pace::Fast));
+        s.click(Id::Clever);
+        assert!(s.app.is_clever());
+        // The download is over; now the pictures are counted.
+        s.app.fetch_for_test(Brain::Search, Progress::Cancelled);
+        s.app.seen_for_test(1660, 2000);
+        assert!(s.app.notice().is_some_and(|n| n.goes_on && n.part == Some(0.17)));
+        s.hover(Id::Clever);
+        s.draw(if dark { "scanning dark" } else { "scanning light" });
+        s.click(Id::NoticeStop);
+        assert!(s.app.notice().is_none() && s.app.unseen.0 > 0, "goes on unseen");
+        s.app.seen_for_test(0, 2000);
+        assert!(s.app.notice().is_none());
+    }
+}
+
+/// Searches the pictures in `MITE_PICTURES` with the networks in `MITE_MODELS`.
+#[test]
+#[ignore]
+fn pictures_are_found() {
+    let dir = PathBuf::from(std::env::var_os("MITE_PICTURES").unwrap());
+    let file = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let mut s = Scene::new_with(&file, true, std::fs::read_dir(&dir).unwrap().count());
+    s.click(Id::Gallery);
+    s.wait(|a| a.gallery.loaded);
+    let begun = Instant::now();
+    if std::env::var_os("MITE_FAST").is_some() {
+        s.app.act(Action::Scan(Pace::Fast));
+    }
+    s.app.act(Action::Search);
+    s.app.type_text("закат на море");
+    s.wait(|a| a.unseen.0 > 0 && a.unseen.0 < a.unseen.1);
+    s.wait(|a| a.unseen.0 == 0);
+    println!("{} pictures in {:?}", s.app.unseen.1, begun.elapsed());
+    for words in std::env::var("MITE_WORDS").unwrap().split(';') {
+        s.app.edit_text(Edit::SelectAll);
+        s.app.type_text(words);
+        let begun = Instant::now();
+        s.wait(|a| !a.is_listing());
+        let names: Vec<_> = s.app.gallery.files().iter().map(|e| e.path.file_stem()).collect();
+        println!("{words} ({:?}): {:?}", begun.elapsed(), &names[..names.len().min(6)]);
+    }
+    s.settle();
+    s.draw("found by content");
+}
+
 #[test]
 fn networks_in_the_settings() {
     let folder = Folder::new("models");
     for dark in [true, false] {
         let mut s = Scene::new(&folder.file(4), dark, Backdrop::Mica);
         s.app.act(Action::Settings);
-        s.app.models_for_test([true, false, true, false], false);
+        s.app.models_for_test([true, false, true, false, true], false);
         s.settle();
         let panel = s.app.layout.panel.unwrap();
         s.app.on_wheel(panel.center().0, panel.center().1, -50.0, false, false);

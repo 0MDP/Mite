@@ -2,9 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{App, Effect};
+use super::{App, Effect, Offered};
 use crate::fetch::Brain;
 use crate::i18n::Strings;
+use crate::meaning::Pace;
 use crate::shell::Recycled;
 use crate::ui::Id;
 
@@ -27,6 +28,12 @@ pub enum About {
     Applying(Vec<PathBuf>),
     /// Which networks to download before text is read for the first time.
     Networks,
+    /// Whether to download what finds pictures by what they show.
+    Finding,
+    /// Which folders to hide before pictures are looked at.
+    Hiding(Vec<Offered>),
+    /// Whether to look at them now, and how fast.
+    Scanning(Pace),
     /// Whether to delete a network.
     Forgetting(Brain),
 }
@@ -46,9 +53,24 @@ impl Question {
             About::Leaving => [s.cancel, s.close],
             About::Applying(_) => [s.cancel, s.apply],
             About::Networks => [s.as_it_is, s.get],
+            About::Finding => [s.names_only, s.get],
+            About::Hiding(_) => [s.skip, s.go_on],
+            About::Scanning(_) => [s.later, s.scan_now],
             About::Forgetting(_) => [s.cancel, s.delete_all],
             // "Cancel" could mean either of the two here.
             About::Discarding => [s.go_back, s.discard],
+        }
+    }
+
+    /// The choice with this number was clicked.
+    pub fn want(&mut self, n: u8) {
+        let n = usize::from(n);
+        match &mut self.about {
+            About::Hiding(folders) => folders.iter_mut().skip(n).take(1).for_each(|f| {
+                f.hide = !f.hide;
+            }),
+            About::Scanning(pace) => *pace = *Pace::ALL.get(n).unwrap_or(pace),
+            _ => self.wants.iter_mut().skip(n).take(1).for_each(|w| *w = !*w),
         }
     }
 }
@@ -76,8 +98,15 @@ impl App {
     /// What can be ticked in a question.
     pub fn choices(&self, q: &Question) -> Vec<Id> {
         let missing = |n: &u8| !self.has(NETWORKS[usize::from(*n)]);
-        match q.about {
+        match &q.about {
             About::Deleting(_) => vec![Id::NotAgain],
+            About::Hiding(folders) => {
+                // As many as there is room for.
+                let most = ((self.height() - 220.0) / 38.0).max(1.0) as usize;
+                let some = folders.len().min(most) as u8;
+                (0..some).map(Id::Want).chain([Id::HideOther]).collect()
+            }
+            About::Scanning(_) => vec![Id::Want(0), Id::Want(1)],
             About::Networks => [0, 1].into_iter().filter(missing).map(Id::Want).collect(),
             _ => Vec::new(),
         }
@@ -100,6 +129,21 @@ impl App {
                 // For now with what there is.
                 self.read_again();
             }
+            About::Finding => {
+                self.asked_search = true;
+                self.effects.push(Effect::SaveSettings);
+                if yes {
+                    self.get(Brain::Search);
+                    // All at once, so that nobody is asked again when it is there.
+                    let next = self.first_about_scan();
+                    return self.ask(next);
+                }
+                // Names can still be searched.
+                self.end_questions();
+            }
+            About::Hiding(folders) if yes => self.answer_hiding(folders),
+            About::Hiding(_) => self.ask(About::Scanning(Pace::Slow)),
+            About::Scanning(pace) => self.answer_scanning(yes.then_some(pace)),
             _ if !yes => {}
             About::Forgetting(brain) => self.forget_model(brain),
             About::Leaving => self.give_up_drawing(),

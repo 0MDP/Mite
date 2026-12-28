@@ -13,6 +13,7 @@ use crate::edit::Recipe;
 use crate::export::{Format, Plan, Sample};
 use crate::fetch::{Brain, Progress};
 use crate::folder;
+use crate::gfx::Symbol;
 use crate::loader::Job;
 use crate::shell;
 
@@ -46,6 +47,9 @@ pub struct Notice {
     pub part: Option<f32>,
     /// None while it goes on, then whether it went well.
     pub ended: Option<bool>,
+    pub symbol: Symbol,
+    /// Closing the card only hides it.
+    pub goes_on: bool,
 }
 
 impl App {
@@ -59,6 +63,7 @@ impl App {
         if self.is_getting(brain) {
             return;
         }
+        self.clever |= brain == Brain::Search;
         if self.fetching.is_some() {
             self.fetch_next.push_back(brain);
             return self.relayout();
@@ -103,6 +108,10 @@ impl App {
         if progress == Progress::Finished && matches!(brain, Brain::Text | Brain::Formulas) {
             self.on_reader();
         }
+        if progress == Progress::Finished && brain == Brain::Search {
+            self.look_at_pictures();
+            self.search_anew();
+        }
         if let Some(next) = self.fetch_next.pop_front() {
             self.get(next);
         }
@@ -119,8 +128,10 @@ impl App {
 
     // ---- The card ----
 
-    fn tell(&mut self, title: String, detail: String, well: bool) {
-        self.news = Some(Notice { title, detail, part: None, ended: Some(well) });
+    pub(super) fn tell(&mut self, title: String, detail: String, well: bool) {
+        let symbol = if well { Symbol::Done } else { Symbol::Info };
+        let ended = Some(well);
+        self.news = Some(Notice { title, detail, part: None, ended, symbol, goes_on: false });
         self.effects.push(Effect::SetTimer(Timer::News, NEWS_TIME));
     }
 
@@ -133,18 +144,31 @@ impl App {
                 detail: format!("{at} {} {}", s.of, b.all),
                 part: Some(at as f32 / b.all.max(1) as f32),
                 ended: None,
+                symbol: Symbol::Edit,
+                goes_on: false,
             });
         }
         if let Some(n) = &self.news {
             let (title, detail) = (n.title.clone(), n.detail.clone());
             return Some(Notice { title, detail, ..*n });
         }
-        let f = self.fetching.as_ref()?;
+        let Some(f) = &self.fetching else {
+            let (done, all) = self.scan_progress()?;
+            return Some(Notice {
+                title: s.scanning.to_owned(),
+                detail: format!("{done} {} {}", s.of, s.count(all, s.files)),
+                part: Some(done as f32 / all as f32),
+                ended: None,
+                symbol: Symbol::Sparkles,
+                goes_on: true,
+            });
+        };
         let title = match f.brain {
             Brain::Text => s.getting_text,
             Brain::Formulas => s.getting_formulas,
             Brain::Eraser => s.getting_eraser,
             Brain::Cutter => s.getting_cutter,
+            Brain::Search => s.getting_search,
         };
         let all = f.brain.bytes();
         let mb = |bytes: f64| s.number(bytes / 1e6, if bytes < 10e6 { 1 } else { 0 });
@@ -161,17 +185,19 @@ impl App {
             Progress::Looking => (s.looking_for_server.to_owned(), Some(0.0)),
             _ => (s.checking_file.to_owned(), Some(1.0)),
         };
-        Some(Notice { title: title.to_owned(), detail, part, ended: None })
+        let (title, symbol) = (title.to_owned(), Symbol::FolderDownloads);
+        Some(Notice { title, detail, part, ended: None, symbol, goes_on: false })
     }
 
     pub(super) fn stop_waiting(&mut self) {
         if self.batch.is_some() {
             return self.end_batch();
         }
-        if self.news.take().is_none()
-            && let Some(f) = &self.fetching
-        {
-            f.stop.store(true, Ordering::Relaxed);
+        if self.news.take().is_none() {
+            match &self.fetching {
+                Some(f) => f.stop.store(true, Ordering::Relaxed),
+                None => self.scan_card = false,
+            }
         }
         self.relayout();
     }

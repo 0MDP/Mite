@@ -79,6 +79,8 @@ The better text recognition is [PP-OCRv5](https://github.com/PaddlePaddle/Paddle
 (built with Ultralytics YOLO, AGPL-3.0) and written down by
 [Pix2Text MFR](https://huggingface.co/breezedeus/pix2text-mfr) (MIT). These are
 downloaded when you agree to it, too; only their lists of letters are part of Mite.
+Pictures are found by what they show with [SigLIP 2](https://huggingface.co/onnx-community/siglip2-base-patch32-256-ONNX)
+(Apache 2.0), again only after you agree to download it.
 QR codes are read by [rqrr](https://github.com/WanzenBug/rqrr) (MIT or Apache 2.0, and ISC).
 
 Mite is an independent project, not affiliated with or endorsed

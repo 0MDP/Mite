@@ -70,7 +70,7 @@ fn file(name: &str) -> Option<PathBuf> {
 }
 
 /// Changes whenever the file does (FNV-1a).
-fn key(e: &Entry) -> u64 {
+pub fn key(e: &Entry) -> u64 {
     let time = e.modified.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
     let time = time.map_or(0, |d| d.as_nanos() as u64);
     let path = e.path.as_os_str().as_encoded_bytes().iter().copied();

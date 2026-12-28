@@ -26,6 +26,7 @@ mod gfx;
 mod i18n;
 mod loader;
 mod loudness;
+mod meaning;
 mod model;
 mod ocr;
 mod originals;
@@ -94,7 +95,7 @@ fn run(path: Option<PathBuf>) -> Result<()> {
     let settings = settings::Settings::load();
     let gallery = |place| {
         let how = settings.how_at(&place);
-        Query { place, how, excluded: settings.excluded.clone(), known: None }
+        Query { place, how, meaning: false, excluded: settings.excluded.clone(), known: None }
     };
     let first = match &path {
         Some(p) if p.is_dir() => Job::Gallery(gallery(Place::Folder(p.clone()))),

@@ -144,6 +144,7 @@ pub enum Symbol {
     Blocks,
     Blur,
     Black,
+    Sparkles,
 }
 
 impl Symbol {
@@ -242,6 +243,7 @@ impl Symbol {
             Self::Blocks => '\u{E80A}',
             Self::Blur => '\u{EB42}',
             Self::Black => '\u{E73B}',
+            Self::Sparkles => '\u{E945}',
         }
     }
 }

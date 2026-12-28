@@ -469,7 +469,7 @@ impl App {
         if let Control::Look(look) = c {
             return self.look_tile(g, e, id, r, look, &name, chosen);
         }
-        let ink = self.button_in(g, id, r.inset(3.0), chosen, 5.0);
+        let ink = self.button_in(g, id, r.inset(3.0), chosen, inner(CARD_RADIUS, 3.0));
         let value = match c {
             Control::Dial(d) => Some(e.recipe.dial(d)),
             Control::Angle => Some(e.recipe.geometry.angle / 45.0),
@@ -670,7 +670,7 @@ impl App {
                 g.fill(Rect::new(r.x + 13.0, r.y, r.w - 26.0, 1.0), 0.0, t.faint());
             }
             let now = n == e.step;
-            let c = self.button_in(g, id, r.inset(3.0), now, 5.0);
+            let c = self.button_in(g, id, r.inset(3.0), now, inner(CARD_RADIUS, 3.0));
             // What was taken back can still be had again.
             let (c, dim) = match n > e.step {
                 true => (t.ink(0.36), t.ink(0.30)),
@@ -718,16 +718,13 @@ impl App {
     /// Tells how far a download is, or how it ended.
     pub(super) fn notice_card(&self, g: &Gfx) {
         let (Some(r), Some(n)) = (self.layout.rect(Id::Notice), self.notice()) else { return };
-        let Notice { title, detail, part, ended } = n;
+        let Notice { title, detail, part, ended, symbol, .. } = n;
         let t = &self.theme;
         g.halo(r, BAR_RADIUS, 22.0, if t.dark { 0.16 } else { 0.05 });
         self.flyout(g, r, BAR_RADIUS);
         let icon = Rect::new(r.x + 10.0, r.y, 26.0, r.h);
-        let (symbol, c) = match ended {
-            None => (Symbol::FolderDownloads, t.accent(1.0)),
-            Some(true) => (Symbol::Done, t.accent(1.0)),
-            Some(false) => (Symbol::Info, rgba(0.90, 0.36, 0.32, 1.0)),
-        };
+        let failed = ended == Some(false);
+        let c = if failed { rgba(0.90, 0.36, 0.32, 1.0) } else { t.accent(1.0) };
         g.symbol(symbol, 20.0, icon, c);
         let right = if ended.is_none() { 48.0 } else { 14.0 };
         let line = |y: f32, h: f32| Rect::new(r.x + 46.0, r.y + y, r.w - 46.0 - right, h);

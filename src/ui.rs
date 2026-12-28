@@ -5,6 +5,7 @@ mod editor;
 use crate::drawing::Tool;
 use crate::export::Format;
 use crate::gallery::PAD;
+use crate::meaning::Pace;
 use crate::settings::{Backdrop, Bars, Language, SCALES, TEXT_SCALES};
 
 pub use editor::*;
@@ -106,6 +107,8 @@ pub enum Id {
     Subfolders,
     Search,
     SearchClear,
+    /// Whether pictures are also found by what they show.
+    Clever,
     Formats,
     Sort,
     Group,
@@ -217,6 +220,10 @@ pub enum Id {
     Stored,
     /// One of the networks.
     Model(u8),
+    /// How fast pictures are looked at.
+    Scan(Pace),
+    /// In a question: one more folder to be hidden.
+    HideOther,
 }
 
 /// Settings with more than two values.
@@ -225,9 +232,11 @@ pub enum Choice {
     Language,
     UiScale,
     TextScale,
+    Scan,
 }
 
 impl Choice {
+    /// What the window looks like.
     const ALL: [Self; 3] = [Self::Language, Self::UiScale, Self::TextScale];
 
     fn values(self) -> Vec<Id> {
@@ -235,6 +244,7 @@ impl Choice {
             Self::Language => Language::ALL.map(Id::Language).to_vec(),
             Self::UiScale => SCALES.map(Id::UiScale).to_vec(),
             Self::TextScale => TEXT_SCALES.map(Id::TextScale).to_vec(),
+            Self::Scan => Pace::ALL.map(Id::Scan).to_vec(),
         }
     }
 }
@@ -316,6 +326,8 @@ pub struct Input {
     pub excluded: usize,
     /// There are originals that can be deleted from the disk.
     pub stored: bool,
+    /// Pictures may be looked at to find them by what they show.
+    pub scan: bool,
     /// One can draw on the picture without opening the editor.
     pub quick_draw: bool,
     pub fullscreen: bool,
@@ -397,6 +409,8 @@ pub struct Layout {
     /// The same for the buttons above a gallery, and for its search field.
     pub header_compact: bool,
     pub search_compact: bool,
+    /// Holds the search field and the button beside it.
+    pub search_plate: Rect,
     pub dialog: Option<Dialog>,
     /// The card with a question on it.
     pub question: Option<Rect>,
@@ -494,6 +508,7 @@ fn in_dialog(id: Id) -> bool {
             id,
             Id::Preview | Id::PreviewFit | Id::Yes | Id::No | Id::NotAgain | Id::Want(_)
         )
+        || id == Id::HideOther
 }
 
 /// Puts a question in the middle of everything else, with what can be ticked below it.
@@ -596,7 +611,7 @@ fn is_setting(id: Id) -> bool {
         || matches!(id, Id::Autoplay | Id::DefaultVolume | Id::Include(_) | Id::Exclude)
         || matches!(id, Id::AskDelete | Id::Credit | Id::Choice(_) | Id::Language(_))
         || matches!(id, Id::UiScale(_) | Id::TextScale(_) | Id::QuickDraw | Id::Stored)
-        || matches!(id, Id::Even | Id::SiteIcons | Id::Model(_))
+        || matches!(id, Id::Even | Id::SiteIcons | Id::Model(_) | Id::Scan(_))
 }
 
 pub fn layout(i: &Input) -> Layout {
@@ -994,6 +1009,10 @@ fn settings(l: &mut Layout, panel: Rect, i: &Input) {
         (0..i.excluded.min(255)).map(|n| (Id::Include(n as u8), LOW)).collect();
     hidden.push((Id::Exclude, 38.0));
     let models = 0..crate::fetch::Brain::ALL.len();
+    let mut models: Vec<_> = models.map(|n| (Id::Model(n as u8), LOW)).collect();
+    if i.scan {
+        models.push((Id::Choice(Choice::Scan), 68.0));
+    }
     let mut sections = vec![
         (Section::Interface, Choice::ALL.map(|c| (Id::Choice(c), 68.0)).to_vec()),
         (Section::Backdrop, Backdrop::ALL.map(|b| (Id::Backdrop(b), TALL)).to_vec()),
@@ -1007,7 +1026,7 @@ fn settings(l: &mut Layout, panel: Rect, i: &Input) {
         (Section::Video, vec![(Id::Autoplay, LOW), (Id::DefaultVolume, 62.0), (Id::Even, LOW)]),
         (Section::Deleting, vec![(Id::AskDelete, LOW)]),
         (Section::Hidden, hidden),
-        (Section::Models, models.map(|n| (Id::Model(n as u8), LOW)).collect()),
+        (Section::Models, models),
     ];
     if i.stored {
         sections.push((Section::Stored, vec![(Id::Stored, LOW)]));
@@ -1120,8 +1139,10 @@ fn header(l: &mut Layout, i: &Input, head: Rect) {
     let menus = [Id::Formats, Id::Sort, Id::Group, Id::Look].map(|id| Part::Button(id, button));
     let menus_w = width_of(&menus) + APART;
     let small = if i.subfolders_w.is_some() { H + APART } else { 0.0 };
+    // At its end is a square button, behind a line.
+    let clever = LINE_W + BTN_H;
     // The heading keeps some room, unless something is being searched for.
-    let rest = head.w - menus_w - small;
+    let rest = head.w - menus_w - small - clever;
     let search = if rest - SEARCH_W > 170.0 {
         SEARCH_W
     } else if i.searching {
@@ -1131,11 +1152,15 @@ fn header(l: &mut Layout, i: &Input, head: Rect) {
     };
     l.search_compact = search < 60.0;
     let y = head.y + (HEADER_H - H) / 2.0;
-    let mut x = head.right() - search;
+    let mut x = head.right() - search - clever;
+    l.search_plate = Rect::new(x, y, search + clever, H);
     l.items.push((Id::Search, Rect::new(x, y, search, H)));
     if i.search_text && !l.search_compact {
-        l.items.push((Id::SearchClear, Rect::new(head.right() - 31.0, y + 5.0, 26.0, 26.0)));
+        l.items.push((Id::SearchClear, Rect::new(x + search - 29.0, y + 5.0, 26.0, 26.0)));
     }
+    l.lines.push(Rect::new(x + search + LINE_W / 2.0 - PLATE, y + 10.0, 1.0, H - 20.0));
+    let button = Rect::new(head.right() - PLATE - BTN_H, y + PLATE, BTN_H, BTN_H);
+    l.items.push((Id::Clever, button));
     x -= menus_w;
     l.island(x, y, &menus);
     l.header_compact = tight;
@@ -1269,6 +1294,7 @@ mod tests {
             settings_scroll: 0.0,
             excluded: 2,
             stored: true,
+            scan: true,
             panel_text: false,
             quick_draw: true,
             fullscreen: false,

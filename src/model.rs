@@ -10,6 +10,7 @@ use windows::Storage::Streams::{
     DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference,
 };
 use windows::Win32::Foundation::E_FAIL;
+use windows::Win32::System::WinRT::ML::ILearningModelSessionOptionsNative;
 use windows::core::{HSTRING, Interface, Result};
 
 use crate::decode::{self, Pixels};
@@ -26,7 +27,14 @@ pub struct Network {
 
 impl Network {
     pub fn open(path: &Path, kind: LearningModelDeviceKind) -> Result<Self> {
-        Self::new(&LearningModel::LoadFromFilePath(&HSTRING::from(path))?, kind)
+        Self::new(&LearningModel::LoadFromFilePath(&HSTRING::from(path))?, kind, None)
+    }
+
+    /// For work in the background, on this many threads of the processor. With one,
+    /// everything is done by the thread that asks; there can be many of those.
+    pub fn gentle(path: &Path, threads: usize) -> Result<Self> {
+        let model = LearningModel::LoadFromFilePath(&HSTRING::from(path))?;
+        Self::new(&model, LearningModelDeviceKind::Cpu, Some(threads as u32))
     }
 
     /// One that is part of the program.
@@ -37,10 +45,14 @@ impl Network {
         writer.StoreAsync()?.join()?;
         writer.DetachStream()?;
         let file = RandomAccessStreamReference::CreateFromStream(&stream)?;
-        Self::new(&LearningModel::LoadFromStream(&file)?, LearningModelDeviceKind::Cpu)
+        Self::new(&LearningModel::LoadFromStream(&file)?, LearningModelDeviceKind::Cpu, None)
     }
 
-    fn new(model: &LearningModel, kind: LearningModelDeviceKind) -> Result<Self> {
+    fn new(
+        model: &LearningModel,
+        kind: LearningModelDeviceKind,
+        threads: Option<u32>,
+    ) -> Result<Self> {
         let mut inputs = Vec::new();
         for f in model.InputFeatures()? {
             let kind = f.cast::<TensorFeatureDescriptor>()?.TensorKind()?;
@@ -49,7 +61,18 @@ impl Network {
         let outputs = model.OutputFeatures()?.into_iter().map(|f| f.Name());
         let outputs = outputs.collect::<Result<_>>()?;
         let device = LearningModelDevice::Create(kind)?;
-        let session = LearningModelSession::CreateFromModelOnDevice(model, &device)?;
+        let options = LearningModelSessionOptions::new()?;
+        if let Some(n) = threads {
+            // SAFETY: plain COM call on a live object.
+            unsafe {
+                options
+                    .cast::<ILearningModelSessionOptionsNative>()?
+                    .SetIntraOpNumThreadsOverride(n)?
+            };
+        }
+        let session = LearningModelSession::CreateFromModelOnDeviceWithSessionOptions(
+            model, &device, &options,
+        )?;
         // Everything needed is in the session by now.
         let _ = model.Close();
         Ok(Self { session, inputs, outputs })
@@ -62,7 +85,7 @@ impl Network {
 
     /// Goes through the network once. The numbers are for its inputs, in the
     /// order it has them; returned are the outputs with these names.
-    fn some(&self, inputs: &[(&[i64], &[f32])], names: &[HSTRING]) -> Result<Vec<Vec<f32>>> {
+    pub fn some(&self, inputs: &[(&[i64], &[f32])], names: &[HSTRING]) -> Result<Vec<Vec<f32>>> {
         let binding = LearningModelBinding::CreateFromSession(&self.session)?;
         for ((name, kind), (shape, data)) in self.inputs.iter().zip(inputs) {
             if *kind == TensorKind::Float16 {
@@ -85,6 +108,15 @@ impl Network {
         binding.Bind(first, &TensorInt64Bit::CreateFromShapeArrayAndDataArray(&count, parts)?)?;
         binding.Bind(second, &TensorFloat::CreateFromShapeArrayAndDataArray(shape, about)?)?;
         self.go(&binding, &self.outputs[..1])?.pop().ok_or(E_FAIL.into())
+    }
+
+    /// What it makes of one row of numbers that stand for words.
+    pub fn told(&self, words: &[i64], name: &str) -> Result<Vec<f32>> {
+        let (first, _) = self.inputs.first().ok_or(E_FAIL)?;
+        let binding = LearningModelBinding::CreateFromSession(&self.session)?;
+        let shape = [1, words.len() as i64];
+        binding.Bind(first, &TensorInt64Bit::CreateFromShapeArrayAndDataArray(&shape, words)?)?;
+        self.go(&binding, &[name.into()])?.pop().ok_or(E_FAIL.into())
     }
 
     fn go(&self, binding: &LearningModelBinding, names: &[HSTRING]) -> Result<Vec<Vec<f32>>> {

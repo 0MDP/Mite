@@ -22,6 +22,7 @@ use crate::field::Field;
 use crate::folder::{self, Kind};
 use crate::gallery::{PAD, TickKind};
 use crate::gfx::{Align, Color, Font, Gfx, Icon, SOFT_REACH, Shade, Symbol, rect_f, rgba};
+use crate::meaning::Pace;
 use crate::ocr::Slab;
 use crate::settings::{Backdrop, Bars, Language, Repeat, SCALES, TEXT_SCALES};
 use crate::sound::{self, BANDS};
@@ -39,6 +40,16 @@ const BAR_RADIUS: f32 = 11.0;
 const PHOTO_RADIUS: f32 = 6.0;
 /// Corners of the plates below groups of buttons.
 const PLATE_RADIUS: f32 = 8.0;
+/// Of what lights up on a plate, 4 pixels from its edge.
+const STATE_RADIUS: f32 = inner(PLATE_RADIUS, 4.0);
+
+/// Corners of what lies in something round, this far from its edge. With the same
+/// middle for both, the gap looks tighter in the corners than along the sides,
+/// so these are a little rounder.
+const fn inner(radius: f32, gap: f32) -> f32 {
+    radius - gap / 2.0
+}
+
 /// Our own icons, in the title bar and on the round buttons.
 const SYMBOL: f32 = 18.0;
 /// How far the shadow behind the picture reaches.
@@ -193,26 +204,30 @@ impl App {
 
     /// Background of a button; returns the colour for what goes on it.
     fn button(&self, g: &Gfx, id: Id, r: Rect, on: bool) -> Color {
-        self.button_in(g, id, r, on, 6.0)
+        self.button_in(g, id, r.inset(2.0), on, STATE_RADIUS)
     }
 
+    /// What tells the state of a button lies in this place, with room around it.
     fn button_in(&self, g: &Gfx, id: Id, r: Rect, on: bool, radius: f32) -> Color {
         let t = &self.theme;
         if on {
-            g.fill(r, radius, t.accent(0.17));
+            g.fill(r, radius, t.accent(0.20));
         }
-        let glow = self.glow_of(id);
+        let ink = |a: f32| if on { t.accent(a) } else { t.ink(a) };
         let open = self.menu.as_ref().is_some_and(|m| m.owner == id);
         let pressed = self.pressed == Some(id) && self.hover == Some(id);
-        let a = if pressed { 0.045 } else { 0.075 * glow.max(if open { 1.0 } else { 0.0 }) };
+        let glow = self.glow_of(id).max(if open { 1.0 } else { 0.0 });
+        let a = 0.08 * glow + if pressed { 0.03 } else { 0.0 };
         if a > 0.0 {
-            g.fill(r, radius, t.ink(a));
+            g.fill(r, radius, ink(a));
         }
-        match (on, pressed) {
-            (true, _) => t.accent(1.0),
-            (false, true) => t.dim(),
-            (false, false) => t.text(),
+        // A press spreads from the pointer.
+        if let Some((_, (x, y), spread)) = self.ripple.filter(|(of, ..)| *of == id) {
+            let far = (r.w + (x - r.center().0).abs()).hypot(r.h);
+            let wide = far * (1.0 - (1.0 - spread).powi(3));
+            g.clipped(r, radius, || g.circle((x, y), wide, ink(0.12 * (1.0 - spread))));
         }
+        if on { t.accent(1.0) } else { t.text() }
     }
 
     fn icon_button(&self, g: &Gfx, id: Id, icon: impl Into<Icon>, on: bool) {
@@ -287,7 +302,8 @@ impl App {
             let Some(r) = self.layout.rect(id) else { continue };
             let open = self.menu.as_ref().is_some_and(|m| m.owner == id);
             let glow = self.glow_of(id).max(if open { 1.0 } else { 0.0 });
-            g.fill(r, 6.0, rgba(0.0, 0.0, 0.0, 0.09 * glow));
+            let radius = inner(PLATE_RADIUS, ui::PLATE);
+            g.fill(r, radius, rgba(0.0, 0.0, 0.0, 0.09 * glow));
             match id {
                 Id::Keep if self.layout.keep_label => {
                     g.symbol(Symbol::Save, SYMBOL, Rect::new(r.x + 8.0, r.y, 24.0, r.h), ink);
@@ -537,7 +553,7 @@ impl App {
                 g.icon('\u{E76C}', Font::IconCaption, gap, t.ink(0.4));
             }
             let last = n + 1 == self.crumbs.len();
-            let c = self.button_in(g, id, r.inset_xy(0.0, 4.0), false, 5.0);
+            let c = self.button_in(g, id, r.inset_xy(0.0, 4.0), false, STATE_RADIUS);
             let font = if last { Font::Strong } else { Font::Body };
             let c = if last { c } else { t.dim() };
             // Stands for all parts there is no room for.
@@ -572,6 +588,11 @@ impl App {
             if !left_out.is_empty() {
                 line +=
                     &format!(", {}: {}", s.count_hidden, left_out.join(&format!(" {} ", s.and)));
+            }
+            let (left, all) = self.unseen;
+            let told = self.notice().is_some_and(|n| n.goes_on);
+            if left > 0 && !told && (searching || self.search.active) {
+                line += &format!(", {}: {} {} {all}", s.looked_at, all - left, s.of);
             }
             if self.chosen_count() > 0 {
                 line += &format!(", {}: {}", s.chosen, self.chosen_count());
@@ -613,7 +634,7 @@ impl App {
             _ => (Symbol::SubfoldersOff, false),
         };
         self.plate(g, r, 0.0);
-        let c = self.button_in(g, Id::Subfolders, r, false, PLATE_RADIUS);
+        let c = self.button_in(g, Id::Subfolders, r.inset(4.0), false, STATE_RADIUS);
         if on {
             g.stroke(r, PLATE_RADIUS, 1.0, t.accent(0.7));
         }
@@ -628,11 +649,12 @@ impl App {
 
     fn search_field(&self, g: &Gfx) {
         let (Some(r), t) = (self.layout.rect(Id::Search), &self.theme) else { return };
-        let active = self.search.active;
-        self.plate(g, r, self.glow_of(Id::Search));
+        let (plate, active) = (self.layout.search_plate, self.search.active);
+        self.plate(g, plate, self.glow_of(Id::Search));
         if active {
-            g.stroke(r, PLATE_RADIUS, 1.5, t.accent(0.9));
+            g.stroke(plate, PLATE_RADIUS, 1.5, t.accent(0.9));
         }
+        self.icon_button(g, Id::Clever, Symbol::Sparkles, self.is_clever());
         let Some((area, moved)) = self.search_area() else {
             return g.symbol(Symbol::Search, SYMBOL, r, t.text());
         };
@@ -664,7 +686,7 @@ impl App {
 
     fn icon_small(&self, g: &Gfx, id: Id, icon: Symbol) {
         if let Some(r) = self.layout.rect(id) {
-            let c = self.button_in(g, id, r, false, 5.0);
+            let c = self.button_in(g, id, r.inset(1.0), false, STATE_RADIUS);
             g.symbol(icon, 14.0, r, c);
         }
     }
@@ -1085,7 +1107,9 @@ impl App {
             return g.text(self.s.searching, Font::Body, line, Align::Center, t.dim());
         }
         if !self.how.search.is_empty() {
-            return g.text(self.s.nothing_found, Font::Strong, line, Align::Center, t.text());
+            // More may turn up as long as not every picture has been looked at.
+            let text = if self.unseen.0 > 0 { self.s.searching } else { self.s.nothing_found };
+            return g.text(text, Font::Strong, line, Align::Center, t.text());
         }
         let note = Rect { y: line.y - 20.0, ..line };
         g.text(self.s.no_pictures, Font::Strong, note, Align::Center, t.text());
@@ -1293,6 +1317,8 @@ impl App {
                     Heading::Year(y) => y.to_string(),
                     Heading::Format(ext) => ext.to_uppercase(),
                     Heading::NoDate => self.s.no_date.to_owned(),
+                    Heading::Named => self.s.found_by_name.to_owned(),
+                    Heading::Seen => self.s.found_by_content.to_owned(),
                 };
                 self.section(g, &name, count, r);
             }
@@ -1602,12 +1628,13 @@ impl App {
         self.dividers(g, lines);
         for (id, symbol) in [(Id::PanelCopy, Symbol::Copy), (Id::PanelClose, Symbol::Close)] {
             if let Some(r) = self.layout.rect(id) {
-                let c = self.button_in(g, id, r, false, 5.0);
+                let c = self.button_in(g, id, r, false, inner(7.0, ui::PLATE));
                 g.symbol(symbol, 15.0, r, c);
             }
         }
         if let Some(r) = self.layout.rect(Id::PanelMarkdown) {
-            let c = self.button_in(g, Id::PanelMarkdown, r, false, 5.0);
+            let radius = inner(7.0, ui::PLATE);
+            let c = self.button_in(g, Id::PanelMarkdown, r, false, radius);
             g.text("MD", Font::Digits, r, Align::Center, c);
         }
         let held = self.pressed == Some(Id::PanelEdge);
@@ -1685,6 +1712,7 @@ impl App {
             (Choice::Language, s.language),
             (Choice::UiScale, s.ui_scale),
             (Choice::TextScale, s.text_scale),
+            (Choice::Scan, s.scan_pace),
         ] {
             let Some(r) = self.layout.rect(Id::Choice(choice)) else { continue };
             g.fill(r, 7.0, t.ink(0.035));
@@ -1703,6 +1731,10 @@ impl App {
         }
         for p in SCALES {
             self.chip(g, Id::UiScale(p), &p.to_string(), self.ui_scale == p);
+        }
+        for p in Pace::ALL {
+            let name = format!("{}, {} %", self.pace_name(p), p.percent());
+            self.chip(g, Id::Scan(p), &name, self.scan == Some(p));
         }
         for p in TEXT_SCALES {
             self.chip(g, Id::TextScale(p), &p.to_string(), self.text_scale == p);
@@ -1816,16 +1848,24 @@ impl App {
         }
     }
 
-    /// Something in the settings that is either on or off.
+    fn pace_name(&self, pace: Pace) -> &'static str {
+        match pace {
+            Pace::Slow => self.s.scan_slow,
+            Pace::Fast => self.s.scan_fast,
+        }
+    }
+
     fn model_name(&self, brain: Brain) -> &'static str {
         match brain {
             Brain::Text => self.s.model_text,
             Brain::Formulas => self.s.model_formulas,
             Brain::Eraser => self.s.model_eraser,
             Brain::Cutter => self.s.model_cutter,
+            Brain::Search => self.s.model_search,
         }
     }
 
+    /// Something in the settings that is either on or off.
     fn switch(&self, g: &Gfx, id: Id, on: bool, name: &str, note: &str) {
         let (Some(r), t) = (self.layout.rect(id), &self.theme) else { return };
         g.fill(r, 7.0, t.ink(0.035 + 0.04 * self.glow_of(id)));
@@ -2120,7 +2160,7 @@ impl App {
         }
         if let Some(r) = self.layout.rect(Id::PreviewFit).filter(|_| !e.view.fit) {
             self.flyout(g, r, PLATE_RADIUS);
-            let c = self.button_in(g, Id::PreviewFit, r, false, PLATE_RADIUS);
+            let c = self.button_in(g, Id::PreviewFit, r.inset(4.0), false, STATE_RADIUS);
             self.one_to_one(g, r, c);
         }
 
@@ -2222,6 +2262,12 @@ impl App {
                 (title, s.apply_note)
             }
             About::Networks => (s.ask_networks.to_owned(), s.ask_networks_note),
+            About::Finding => (s.ask_search.to_owned(), s.ask_search_note),
+            About::Hiding(_) => (s.ask_hide.to_owned(), s.ask_hide_note),
+            About::Scanning(_) if self.is_getting(Brain::Search) => {
+                (s.ask_scan.to_owned(), s.ask_scan_later_note)
+            }
+            About::Scanning(_) => (s.ask_scan.to_owned(), s.ask_scan_note),
             About::Forgetting(brain) => {
                 let title = format!("{} «{}»?", s.delete_model, self.model_name(*brain));
                 let note = match brain {
@@ -2229,6 +2275,7 @@ impl App {
                     Brain::Formulas => s.without_formulas,
                     Brain::Eraser => s.without_eraser,
                     Brain::Cutter => s.without_cutter,
+                    Brain::Search => s.without_search,
                 };
                 (title, note)
             }
@@ -2243,8 +2290,20 @@ impl App {
         g.text(note, Font::Caption, line(44.0, 20.0), Align::Left, t.dim());
         for id in self.choices(q) {
             let Some(r) = self.layout.rect(id) else { continue };
-            let (on, label) = match id {
-                Id::Want(n) => {
+            let mut aside = String::new();
+            let (on, label) = match (id, &q.about) {
+                (Id::HideOther, _) => (false, s.add_folder.to_owned()),
+                (Id::Want(n), About::Hiding(folders)) => {
+                    let f = &folders[usize::from(n)];
+                    aside = s.count(f.count, s.files);
+                    (f.hide, f.label.clone())
+                }
+                (Id::Want(n), About::Scanning(chosen)) => {
+                    let pace = Pace::ALL[usize::from(n)];
+                    aside = format!("{} {} {}", s.up_to, pace.percent(), s.of_processor);
+                    (pace == *chosen, self.pace_name(pace).to_owned())
+                }
+                (Id::Want(n), _) => {
                     let brain = NETWORKS[usize::from(n)];
                     let mb = (brain.bytes() as f64 / 1e6).round();
                     let label = format!("{}, {mb} {}", self.model_name(brain), s.mb);
@@ -2254,12 +2313,25 @@ impl App {
             };
             g.fill(r, 6.0, t.ink(0.06 * self.glow_of(id)));
             let mark = Rect::new(r.x + 8.0, r.center().1 - 9.0, 18.0, 18.0);
-            if on {
+            if id == Id::HideOther {
+                g.symbol(Symbol::Plus, 18.0, mark, t.text());
+            } else if matches!(q.about, About::Scanning(_)) {
+                // Only one of them can be chosen.
+                g.ring(mark.center(), 8.2, 1.5, if on { t.accent(1.0) } else { t.ink(0.45) });
+                if on {
+                    g.circle(mark.center(), 4.4, t.accent(1.0));
+                }
+            } else if on {
                 self.tick(g, mark);
             } else {
                 g.stroke(mark.inset(0.5), 5.0, 1.2, t.ink(0.45));
             }
             let at = Rect::new(mark.right() + 10.0, r.y, r.right() - mark.right() - 14.0, r.h);
+            let at = Rect { w: at.w - 8.0, ..at };
+            g.text(&aside, Font::Caption, at, Align::Right, t.dim());
+            let beside =
+                if aside.is_empty() { 0.0 } else { g.text_width(&aside, Font::Caption) + 10.0 };
+            let at = Rect { w: at.w - beside, ..at };
             g.text(&label, Font::Body, at, Align::Left, t.text());
         }
         if let Some(r) = self.layout.rect(Id::No) {
@@ -2278,7 +2350,7 @@ impl App {
     /// A small button that is one of several choices.
     fn chip(&self, g: &Gfx, id: Id, name: &str, chosen: bool) {
         let (Some(r), t) = (self.layout.rect(id), &self.theme) else { return };
-        let c = self.button(g, id, r, chosen);
+        let c = self.button_in(g, id, r, chosen, 6.0);
         g.stroke(r, 6.0, 1.0, if chosen { t.accent(0.6) } else { t.ink(0.10) });
         g.text(name, Font::Caption, r, Align::Center, c);
     }
