@@ -32,6 +32,44 @@ fn russian(n: usize) -> usize {
 }
 
 strings! {
+    hello: "Welcome to", "Добро пожаловать в";
+    hello_note: "A few steps: text, look and icons. The result is visible at once, and everything can be changed later in the settings.", "Несколько шагов: текст, вид и иконки. Результат видно сразу, а поменять всё можно и потом, в настройках.";
+    set_up: "Set it up my way", "Настроить под себя";
+    just_usual: "Just the usual, please, I need nothing special", "Я хочу всё как обычно, мне ничего не надо";
+    page_text: "Language and text", "Язык и текст";
+    page_text_note: "Every choice shows right away, in this window too.", "Любой выбор сразу виден, и в этом окне тоже.";
+    page_theme: "Theme and background", "Тема и фон";
+    page_theme_note: "Light, dark or like Windows, with a plain or a tinted background.", "Светлая, тёмная или как в Windows, а фон ровный или с оттенком обоев.";
+    page_bars: "Buttons and photos", "Кнопки и фото";
+    page_bars_note: "Where the buttons are, and how a photo looks when it is open.", "Где лежат кнопки и как выглядит открытое фото.";
+    page_ahead: "Download in advance", "Скачать заранее";
+    page_ahead_note: "These work offline, on this computer. Nothing has to be chosen: Mite asks when one is needed.", "Работают без интернета, на этом компьютере. Можно ничего не выбирать: Mite спросит, когда понадобится.";
+    page_icons: "Icons", "Иконки";
+    page_icons_note: "The last question: with which icons.", "Последний вопрос: с какими иконками.";
+    icons_about: "These icons were drawn by Icons8, and the rights to them belong to Icons8. They come with Mite only as a part of its interface: they must not be passed on separately or used in other projects without a licence from Icons8.", "Эти иконки нарисовали в Icons8, и права на них принадлежат Icons8. С Mite они идут только как часть его интерфейса: распространять их отдельно или брать в другие проекты без лицензии Icons8 нельзя.";
+    icon_terms: "Licence terms", "Условия лицензии";
+    consent: "I have read this and accept it", "Условия прочитаны и приняты";
+    consent_note: "Without it, the usual Windows icons are shown", "Без галочки будут обычные иконки Windows";
+    ready: "Done", "Готово";
+    backward: "Back", "Назад";
+    icons_section: "Icons", "Иконки";
+    icons_consent: "Icons8 terms accepted", "Условия Icons8 приняты";
+    icons_shown: "The icons by Icons8 are shown", "Показаны иконки Icons8";
+    icons_usual: "The usual Windows icons are shown", "Показаны иконки Windows";
+    icons_missing: "The file is missing, click to download", "Файла нет, нажатие скачает его";
+    icons_stay: "The file with the icons could not be deleted", "Не удалось удалить файл с иконками";
+    getting_icons: "Downloading the icons", "Загрузка иконок";
+    ask_no_icons: "Go on without the Icons8 icons?", "Точно без иконок Icons8?";
+    ask_no_icons_note: "Their file will be deleted from this computer", "Их файл удалится с этого компьютера";
+    without_them: "Without them", "Без них";
+    font: "Font", "Шрифт";
+    letters: "Aa", "Аа";
+    welcome_again: "Open the welcome window", "Открыть приветственное окно";
+    sample_name: "Sunset.jpg", "Закат.jpg";
+    icons_gone: "Will be downloaded again", "Скачаются заново";
+    plain_short: "Even grey", "Ровный серый";
+    mica_short: "From wallpaper", "Цвет от обоев";
+    mica_alt_short: "Darker", "Темнее";
     original: "Original", "Оригинал";
     cannot_edit: "This file can’t be edited", "Этот файл нельзя изменить";
     room_crop: "Crop", "Кадр";
@@ -102,15 +140,15 @@ strings! {
     redo: "Redo", "Вернуть действие";
     hint_erase: "Paint over what should go", "Закрасьте то, что нужно убрать";
     hint_hide: "Drag a frame over what should be hidden. Click a frame to remove it", "Обведите рамкой то, что нужно скрыть. Клик по рамке её убирает";
-    offer_eraser: "Erase objects and people", "Стереть предметы и людей";
+    offer_eraser: "Generative object removal", "Генеративное удаление объектов";
     offer_eraser_note: "This needs a model. It is downloaded once and works on this computer: your photos are not sent anywhere.", "Для этого нужна модель. Она скачивается один раз и работает на этом компьютере: фото никуда не отправляются.";
-    offer_cutter: "Change the background", "Изменить фон";
+    offer_cutter: "Automatic background removal", "Автоматическое вырезание фона";
     offer_cutter_note: "To find the background, a model is needed. It is downloaded once and works on this computer: your photos are not sent anywhere.", "Чтобы найти фон, нужна модель. Она скачивается один раз и работает на этом компьютере: фото никуда не отправляются.";
     get: "Download", "Скачать";
     getting: "Downloading…", "Загрузка…";
     without_network: "Continue without the model", "Продолжить без модели";
-    getting_eraser: "Downloading the erasing model", "Загрузка модели стирания";
-    getting_cutter: "Downloading the background model", "Загрузка модели фона";
+    getting_eraser: "Downloading object removal", "Загрузка удаления объектов";
+    getting_cutter: "Downloading background removal", "Загрузка вырезания фона";
     looking_for_server: "Choosing a server…", "Выбор сервера…";
     checking_file: "Checking the file…", "Проверка файла…";
     fetched: "The model is installed", "Модель установлена";
@@ -137,22 +175,22 @@ strings! {
     quick_draw_note: "In the corner of the photo", "В углу фото при просмотре";
     stored: "Disk space", "Место на диске";
     models: "Models on this computer", "Модели на этом компьютере";
-    model_text: "Better text recognition", "Улучшенное распознавание";
-    model_formulas: "Formulas", "Формулы";
-    model_eraser: "Erasing objects", "Стирание объектов";
-    model_cutter: "Background", "Замена фона";
-    model_search: "AI search", "ИИ-поиск";
+    model_text: "Better text recognition", "Улучшенное распознавание текста";
+    model_formulas: "Formula recognition", "Распознавание формул";
+    model_eraser: "Generative object removal", "Генеративное удаление объектов";
+    model_cutter: "Automatic background removal", "Автоматическое вырезание фона";
+    model_search: "AI search by photo content", "ИИ-поиск по содержимому фото";
     model_here: "Downloaded", "Скачано";
     model_missing: "Not downloaded", "Не скачано";
-    delete_model: "Delete the model", "Удалить модель";
+    delete_model: "Delete", "Удалить";
     without_text: "Text will be read by Windows. The model can be downloaded again", "Текст будет распознавать Windows. Модель можно скачать снова";
     without_formulas: "Formulas will be read as text. The model can be downloaded again", "Формулы станут текстом. Модель можно скачать снова";
-    without_eraser: "Erasing will be less precise. The model can be downloaded again", "Качество стирания снизится. Модель можно скачать снова";
-    without_cutter: "Backgrounds can’t be changed. It can be downloaded again", "Замена фона отключится. Модель можно скачать снова";
+    without_eraser: "Erasing will be less precise. The model can be downloaded again", "Удаление станет менее точным. Модель можно скачать снова";
+    without_cutter: "Backgrounds can’t be removed. It can be downloaded again", "Вырезание фона отключится. Модель можно скачать снова";
     without_search: "Only names will be searched. The model can be downloaded again", "Поиск только по именам. Модель можно скачать снова";
-    getting_text: "Downloading text recognition", "Загрузка модели распознавания";
-    getting_formulas: "Downloading the formula model", "Загрузка модели формул";
-    getting_search: "Downloading the AI search model", "Загрузка модели ИИ-поиска";
+    getting_text: "Downloading text recognition", "Загрузка распознавания текста";
+    getting_formulas: "Downloading formula recognition", "Загрузка распознавания формул";
+    getting_search: "Downloading AI search", "Загрузка ИИ-поиска по фото";
     ask_search: "Turn on AI search?", "Включить ИИ-поиск?";
     ask_search_note: "Works offline: photos stay on this computer", "Работает без интернета: фото не покидают компьютер";
     ask_hide: "Hide folders from the gallery?", "Скрыть папки из галереи?";
@@ -201,14 +239,34 @@ strings! {
     meeting_all: "Finding people on photos", "Поиск людей на фото";
     ask_people: "Group photos by people?", "Группировать фото по людям?";
     ask_people_note: "Model: 39 MB, offline. Faces stay on this computer", "Модель 39 МБ, без интернета. Лица остаются на компьютере";
-    getting_people: "Downloading the model for people", "Загрузка модели для поиска людей";
-    model_people: "People on photos", "Люди на фото";
+    getting_people: "Downloading recognition of people", "Загрузка определения людей";
+    model_people: "Recognition of people", "Определение людей на фото";
+    about_text: "More languages, rotated text, exact symbols", "Больше языков, наклонный текст, точные символы";
+    about_formulas: "Turns formulas on photos into LaTeX", "Переводит формулы с фото в LaTeX";
+    about_eraser: "Fills in what was behind the object", "Дорисовывает фон на месте убранного объекта";
+    about_cutter: "To remove, blur or replace the background", "Чтобы убрать, размыть или заменить фон";
+    about_search: "Finds photos by description, and similar ones", "Находит фото по описанию и похожие кадры";
+    about_people: "Groups photos by faces", "Группирует фото по лицам";
     without_people: "The faces found and the names will be deleted", "Найденные лица и имена будут удалены";
     to_bin: "To the Recycle Bin", "В корзину";
     ask_likeness: "Find similar photos?", "Искать похожие фото?";
     ask_likeness_note: "This needs the AI search model: 384 MB, offline", "Нужна модель ИИ-поиска: 384 МБ, без интернета";
     reading_all: "Recognizing text on photos", "Распознавание текста на фото";
     tab_photos: "Photos", "Фото";
+    tab_map: "Map", "Карта";
+    ask_map: "Get the map from the internet?", "Загружать карту из интернета?";
+    ask_map_note: "openfreemap.org sees which places are viewed, not the photos", "openfreemap.org увидит открытые места карты, но не фото";
+    show_map: "Show the map", "Показать карту";
+    map_on: "Map from the internet", "Карта из интернета";
+    map_on_note: "From openfreemap.org", "С сайта openfreemap.org";
+    map_failed: "The map does not load. Trying again soon", "Карта не загружается. Скоро будет новая попытка";
+    whole_map: "Whole map", "Вся карта";
+    show_all_pins: "Show all photos", "Показать все фото";
+    from_here: "Photos from here", "Фото отсюда";
+    looking_places: "Looking for places in the photos…", "Ищу места в данных фото…";
+    no_places: "No photo here tells where it was taken", "Ни в одном фото здесь не записано место";
+    count_on_map: "On the map", "На карте";
+    count_placeless: "without a place", "без места";
     tab_alike: "Similar", "Похожие";
     find_alike: "Find similar photos", "Найти похожие";
     alike_to: "Similar to", "Похожие на";
@@ -462,7 +520,15 @@ strings! {
     ui_scale: "Interface scale, %", "Масштаб интерфейса, %";
     text_scale: "Text size, %", "Размер текста, %";
     byte_units: "bytes|KB|MB|GB|TB", "байт|КБ|МБ|ГБ|ТБ";
-    backdrop: "Window background", "Фон окна";
+    backdrop: "Theme and background", "Тема и фон окна";
+    scheme: "Theme", "Тема";
+    window_back: "Window background", "Фон окна";
+    scheme_system: "System", "Системная";
+    scheme_light: "Light", "Светлая";
+    scheme_dark: "Dark", "Тёмная";
+    scheme_system_note: "Like Windows", "Как в Windows";
+    scheme_light_note: "Always light", "Всегда светлая";
+    scheme_dark_note: "Always dark", "Всегда тёмная";
     wheel_leafs: "Browse with the wheel", "Перелистывание колесом";
     wheel_zooms_note: "Now: zoom; with Ctrl: browse", "Сейчас масштаб, с Ctrl листание";
     wheel_leafs_note: "With Ctrl: zoom", "С Ctrl масштаб";
@@ -484,6 +550,12 @@ strings! {
     mica_note: "Tinted by the wallpaper", "Оттенок от обоев";
     mica_alt: "Mica Alt", "Mica Alt";
     mica_alt_note: "Deeper and darker", "Глубже и темнее";
+}
+
+impl Strings {
+    pub fn is_russian(&self) -> bool {
+        std::ptr::eq(self, &RU)
+    }
 }
 
 pub fn strings(language: Language) -> &'static Strings {

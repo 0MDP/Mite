@@ -166,6 +166,15 @@ impl Gallery {
 
         self.area = area;
         self.gap = GAP * look.spread();
+        if !self.list.spots.is_empty() {
+            // They are on a map instead.
+            (self.scroll, self.target, self.height) = (0.0, 0.0, 0.0);
+            self.cells.clear();
+            self.heads.clear();
+            self.folder_cells.clear();
+            self.folder_heads.clear();
+            return self.marks.clear();
+        }
         let width = (area.w - 2.0 * PAD).max(1.0);
         let grouped = !self.list.groups.is_empty();
         let mut y = self.place_folders(width);

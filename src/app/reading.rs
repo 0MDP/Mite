@@ -42,7 +42,7 @@ pub struct Passage {
 }
 
 /// Breaks a text into lines of at most this width.
-fn wrap(text: &str, width: f32, measure: impl Fn(&str) -> f32) -> Vec<String> {
+pub(super) fn wrap(text: &str, width: f32, measure: impl Fn(&str) -> f32) -> Vec<String> {
     let space = measure("a a") - measure("aa");
     let mut lines = Vec::new();
     for part in text.split("\r\n") {

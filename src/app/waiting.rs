@@ -116,6 +116,9 @@ impl App {
             brain.tidy(&dir);
         }
         self.count_stored();
+        if brain == Brain::Icons {
+            self.take_icons();
+        }
         self.warm_up_eraser();
         if progress == Progress::Finished && matches!(brain, Brain::Text | Brain::Formulas) {
             self.on_reader();
@@ -189,6 +192,7 @@ impl App {
             Brain::Cutter => s.getting_cutter,
             Brain::Search => s.getting_search,
             Brain::People => s.getting_people,
+            Brain::Icons => s.getting_icons,
         };
         let all = f.brain.bytes();
         let mb = |bytes: f64| s.number(bytes / 1e6, if bytes < 10e6 { 1 } else { 0 });

@@ -31,7 +31,7 @@ use crate::loader::WM_LOADED;
 use crate::settings::{Backdrop, Settings};
 use crate::ui::{self, Id};
 use crate::video::{Player, WM_PREPARED, WM_VIDEO};
-use crate::{shell, trace};
+use crate::{icons, shell, trace};
 
 /// How long the window waits for its first picture before it appears without.
 const FIRST_PICTURE: Duration = Duration::from_millis(60);
@@ -136,6 +136,11 @@ fn run(hwnd: HWND, effect: Effect) {
                     with(hwnd, |a| a.exclude(dir));
                 }
             }
+            Effect::DropIcons { tell } => {
+                if !icons::delete() && tell {
+                    with(hwnd, |a| a.notify(a.s.icons_stay));
+                }
+            }
             Effect::SaveSettings => save_settings(hwnd),
             Effect::Save(s) => {
                 let saved = shell::save(hwnd, &s);
@@ -187,6 +192,7 @@ fn run(hwnd: HWND, effect: Effect) {
                     save_settings(hwnd);
                 }
             }
+            Effect::Frame { dark } => set_dark_frame(hwnd, dark),
             Effect::CopyText(t, message) => {
                 ok = shell::copy_text(hwnd, &t);
                 if ok {
@@ -860,11 +866,20 @@ fn on_key(hwnd: HWND, key: VIRTUAL_KEY) -> bool {
     let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0.into()) } < 0;
     let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
     with(hwnd, |a| {
-        if a.question.is_some() && !alt {
+        if let Some(q) = a.question.as_ref().filter(|_| !alt) {
+            let usual = !q.prefers_no();
             match key {
                 VK_ESCAPE => a.act(Action::Escape),
-                VK_RETURN => a.act(Action::Answer(true)),
+                VK_RETURN => a.act(Action::Answer(usual)),
                 VK_SPACE => a.act(Action::NotAgain),
+                _ => {}
+            }
+            return true;
+        }
+        if a.welcome.is_some() && !alt {
+            match key {
+                VK_ESCAPE => a.act(Action::Escape),
+                VK_RETURN => a.act(Action::Onward),
                 _ => {}
             }
             return true;
@@ -1147,7 +1162,9 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
             let (hide, shape) = with(hwnd, |a| {
                 let shape = match a.hover {
                     Some(Id::Search | Id::Path | Id::PersonName | Id::Side(_)) => Some(IDC_IBEAM),
-                    Some(Id::Credit | Id::CodeCard | Id::FaceCard) => Some(IDC_HAND),
+                    Some(Id::Credit | Id::Terms | Id::CodeCard | Id::FaceCard) => Some(IDC_HAND),
+                    Some(Id::MapCredit) => Some(IDC_HAND),
+                    Some(Id::Canvas) if a.is_mapped() => a.lit_at().map(|_| IDC_HAND),
                     Some(Id::Canvas) if a.on_letters() => Some(IDC_IBEAM),
                     // The size of the pen is drawn instead.
                     Some(Id::Canvas) if a.pen_shown() => return (true, None),

@@ -35,6 +35,8 @@ pub enum Brain {
     Search,
     /// Tells the faces of people apart.
     People,
+    /// Not a network at all, but the icons, for whoever wants them back.
+    Icons,
 }
 
 /// Their files are only on one server, and on those that pass on what it has.
@@ -55,6 +57,7 @@ pub struct Source {
 }
 
 impl Brain {
+    /// All networks.
     pub const ALL: [Self; 6] =
         [Self::Text, Self::Formulas, Self::Eraser, Self::Cutter, Self::Search, Self::People];
 
@@ -153,6 +156,7 @@ impl Brain {
                 38_696_353,
                 "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
             )],
+            Self::Icons => vec![crate::icons::source()],
             Self::Search => vec![
                 one(
                     meaning::FILES[0],
@@ -422,7 +426,7 @@ fn load(
     Ok(done == s.bytes)
 }
 
-fn sum(file: &Path) -> Result<String> {
+pub fn sum(file: &Path) -> Result<String> {
     let mut file = File::open(file)?;
     let mut buffer = vec![0u8; 1 << 20];
     let mut out = [0u8; 32];
@@ -462,11 +466,117 @@ impl Drop for Handle {
     }
 }
 
+/// The parts of an address: host, port, whether it is secure, and the rest.
+fn parts(url: &str) -> Result<([u16; 256], u16, bool, [u16; 2048])> {
+    let url: Vec<u16> = url.encode_utf16().collect();
+    let (mut host, mut path) = ([0u16; 256], [0u16; 2048]);
+    let mut parts = URL_COMPONENTS {
+        dwStructSize: size_of::<URL_COMPONENTS>() as u32,
+        lpszHostName: PWSTR(host.as_mut_ptr()),
+        dwHostNameLength: host.len() as u32,
+        lpszUrlPath: PWSTR(path.as_mut_ptr()),
+        dwUrlPathLength: path.len() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the buffers are as long as they are said to be, and outlive the call.
+    unsafe { WinHttpCrackUrl(&url, 0, &mut parts)? };
+    Ok((host, parts.nPort, parts.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS, path))
+}
+
+/// A server that is asked for many small things: the connection is kept.
+pub struct Site {
+    // It has to go before the session.
+    connection: Handle,
+    _session: Handle,
+    host: [u16; 256],
+    secure: bool,
+}
+
+impl Site {
+    pub fn open(url: &str) -> Result<Self> {
+        let (host, port, secure, _) = parts(url)?;
+        let agent = HSTRING::from(concat!("Mite/", env!("CARGO_PKG_VERSION")));
+        let how = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+        // SAFETY: all strings outlive the calls.
+        unsafe {
+            let session = Handle::new(WinHttpOpen(&agent, how, None, None, 0))?;
+            WinHttpSetTimeouts(session.0, PATIENCE, PATIENCE, PATIENCE, PATIENCE)?;
+            let connection =
+                Handle::new(WinHttpConnect(session.0, PCWSTR(host.as_ptr()), port, 0))?;
+            Ok(Self { connection, _session: session, host, secure })
+        }
+    }
+
+    /// Whether this is the server for an address.
+    pub fn has(&self, url: &str) -> bool {
+        parts(url).is_ok_and(|(host, _, secure, _)| host == self.host && secure == self.secure)
+    }
+
+    fn ask(&self, url: &str) -> Result<Handle> {
+        let (.., path) = parts(url)?;
+        let flags = if self.secure { WINHTTP_FLAG_SECURE } else { Default::default() };
+        let (path, none) = (PCWSTR(path.as_ptr()), std::ptr::null());
+        // SAFETY: all strings outlive the call.
+        unsafe {
+            let request =
+                WinHttpOpenRequest(self.connection.0, w!("GET"), path, None, None, none, flags);
+            Handle::new(request)
+        }
+    }
+
+    /// Something of at most this many bytes, which may come packed.
+    pub fn get(&self, url: &str, most: usize) -> Result<Vec<u8>> {
+        let request = self.ask(url)?;
+        let unpack = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
+        let unpack = unpack.to_ne_bytes();
+        // SAFETY: the request is alive.
+        unsafe {
+            WinHttpSetOption(Some(request.0), WINHTTP_OPTION_DECOMPRESSION, Some(&unpack))?;
+            WinHttpSendRequest(request.0, None, None, 0, 0, 0)?;
+            WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;
+        }
+        if header(&request, WINHTTP_QUERY_STATUS_CODE).as_deref() != Some("200") {
+            return Err(WININET_E_INVALID_SERVER_RESPONSE.into());
+        }
+        let (mut out, mut buffer) = (Vec::new(), vec![0u8; 64 << 10]);
+        loop {
+            match read(&request, &mut buffer)? {
+                0 => return Ok(out),
+                n => out.extend(&buffer[..n]),
+            }
+            if out.len() > most {
+                return Err(WININET_E_INVALID_SERVER_RESPONSE.into());
+            }
+        }
+    }
+}
+
+fn header(request: &Handle, what: u32) -> Option<String> {
+    let mut value = [0u16; 128];
+    let mut size = size_of_val(&value) as u32;
+    let to = Some(value.as_mut_ptr().cast());
+    // SAFETY: the buffer is as long as the call is told.
+    unsafe {
+        WinHttpQueryHeaders(request.0, what, None, to, &mut size, std::ptr::null_mut()).ok()?;
+    }
+    Some(String::from_utf16_lossy(&value[..(size as usize / 2).min(value.len())]))
+}
+
+/// Returns 0 at the end.
+fn read(request: &Handle, buffer: &mut [u8]) -> Result<usize> {
+    let mut read = 0;
+    // SAFETY: the buffer is as long as the call is told.
+    unsafe {
+        let to = buffer.as_mut_ptr().cast();
+        WinHttpReadData(request.0, to, buffer.len() as u32, &mut read)?;
+    }
+    Ok(read as usize)
+}
+
 struct Response {
     request: Handle,
-    // They have to go after the request.
-    _connection: Handle,
-    _session: Handle,
+    // It has to go after the request.
+    _site: Site,
     /// The first byte that will be read, and how many the whole file has.
     from: u64,
     total: Option<u64>,
@@ -474,75 +584,36 @@ struct Response {
 
 impl Response {
     fn get(url: &str, from: u64, to: Option<u64>) -> Result<Self> {
-        let url: Vec<u16> = url.encode_utf16().collect();
-        let (mut host, mut path) = ([0u16; 256], [0u16; 2048]);
-        // SAFETY: the buffers are as long as they are said to be, and all strings
-        // outlive the calls.
+        let site = Site::open(url)?;
+        let request = site.ask(url)?;
+        let end = to.map(|v| v.to_string()).unwrap_or_default();
+        let range: Vec<u16> = format!("Range: bytes={from}-{end}").encode_utf16().collect();
+        // SAFETY: the request is alive.
         unsafe {
-            let mut parts = URL_COMPONENTS {
-                dwStructSize: size_of::<URL_COMPONENTS>() as u32,
-                lpszHostName: PWSTR(host.as_mut_ptr()),
-                dwHostNameLength: host.len() as u32,
-                lpszUrlPath: PWSTR(path.as_mut_ptr()),
-                dwUrlPathLength: path.len() as u32,
-                ..Default::default()
-            };
-            WinHttpCrackUrl(&url, 0, &mut parts)?;
-            let agent = HSTRING::from(concat!("Mite/", env!("CARGO_PKG_VERSION")));
-            let how = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
-            let session = Handle::new(WinHttpOpen(&agent, how, None, None, 0))?;
-            WinHttpSetTimeouts(session.0, PATIENCE, PATIENCE, PATIENCE, PATIENCE)?;
-            let connection =
-                Handle::new(WinHttpConnect(session.0, PCWSTR(host.as_ptr()), parts.nPort, 0))?;
-            let flags = if parts.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS {
-                WINHTTP_FLAG_SECURE
-            } else {
-                Default::default()
-            };
-            let path = PCWSTR(path.as_ptr());
-            let none = std::ptr::null();
-            let request =
-                WinHttpOpenRequest(connection.0, w!("GET"), path, None, None, none, flags);
-            let request = Handle::new(request)?;
-            let end = to.map(|v| v.to_string()).unwrap_or_default();
-            let range: Vec<u16> = format!("Range: bytes={from}-{end}").encode_utf16().collect();
             WinHttpSendRequest(request.0, Some(&range), None, 0, 0, 0)?;
             WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;
-            let text = |what: u32| {
-                let mut value = [0u16; 128];
-                let mut size = size_of_val(&value) as u32;
-                let to = Some(value.as_mut_ptr().cast());
-                WinHttpQueryHeaders(request.0, what, None, to, &mut size, std::ptr::null_mut())
-                    .ok()?;
-                Some(String::from_utf16_lossy(&value[..(size as usize / 2).min(value.len())]))
-            };
-            let number = |s: &str| s.trim().parse::<u64>().ok();
-            let (from, total) = match text(WINHTTP_QUERY_STATUS_CODE).as_deref() {
-                Some("200") => (0, text(WINHTTP_QUERY_CONTENT_LENGTH).and_then(|t| number(&t))),
-                Some("206") => {
-                    // "bytes 0-99/1234"
-                    let range = text(WINHTTP_QUERY_CONTENT_RANGE).unwrap_or_default();
-                    let start = range.trim_start_matches("bytes ").split('-').next();
-                    if start.and_then(number) != Some(from) {
-                        return Err(WININET_E_INVALID_SERVER_RESPONSE.into());
-                    }
-                    (from, range.rsplit('/').next().and_then(number))
-                }
-                _ => return Err(WININET_E_INVALID_SERVER_RESPONSE.into()),
-            };
-            Ok(Self { request, _connection: connection, _session: session, from, total })
         }
+        let text = |what: u32| header(&request, what);
+        let number = |s: &str| s.trim().parse::<u64>().ok();
+        let (from, total) = match text(WINHTTP_QUERY_STATUS_CODE).as_deref() {
+            Some("200") => (0, text(WINHTTP_QUERY_CONTENT_LENGTH).and_then(|t| number(&t))),
+            Some("206") => {
+                // "bytes 0-99/1234"
+                let range = text(WINHTTP_QUERY_CONTENT_RANGE).unwrap_or_default();
+                let start = range.trim_start_matches("bytes ").split('-').next();
+                if start.and_then(number) != Some(from) {
+                    return Err(WININET_E_INVALID_SERVER_RESPONSE.into());
+                }
+                (from, range.rsplit('/').next().and_then(number))
+            }
+            _ => return Err(WININET_E_INVALID_SERVER_RESPONSE.into()),
+        };
+        Ok(Self { request, _site: site, from, total })
     }
 
     /// Returns 0 at the end.
     fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
-        let mut read = 0;
-        // SAFETY: the buffer is as long as the call is told.
-        unsafe {
-            let to = buffer.as_mut_ptr().cast();
-            WinHttpReadData(self.request.0, to, buffer.len() as u32, &mut read)?;
-        }
-        Ok(read as usize)
+        read(&self.request, buffer)
     }
 }
 

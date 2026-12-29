@@ -72,6 +72,11 @@ fn columns_for(g: Option<&Gfx>, all: &[(String, &'static str)], w: f32) -> usize
     if w / all.len() as f32 >= widest + 26.0 { all.len() } else { 2.min(all.len()) }
 }
 
+/// The landscape in the window that welcomes people, if somebody had taken it.
+const SAMPLE_TAKEN: [u16; 5] = [2026, 8, 14, 20, 47];
+pub const SAMPLE_SIZE: (u32, u32) = (6000, 4000);
+pub const SAMPLE_BYTES: u64 = 9_830_000;
+
 /// How often a video is looked at for its colours, and the longer side of what
 /// is looked at.
 const LOOK: Duration = Duration::from_millis(90);
@@ -105,6 +110,39 @@ fn proportions(w: u32, h: u32) -> Option<String> {
 }
 
 impl App {
+    /// What could be said about the landscape in the window that welcomes people.
+    pub fn sample_info(&self) -> Vec<Vec<Block>> {
+        let s = self.s;
+        let fact = |icon: Symbol, label, value: String, aside: String| {
+            let does = Does::Copy(String::new());
+            Block::Fact(Fact { icon: icon.into(), label, value, aside, below: String::new(), does })
+        };
+        let (day, time) = shell::format_date(SAMPLE_TAKEN, &self.locale);
+        let (w, h) = SAMPLE_SIZE;
+        let exif = Exif {
+            aperture: Some(8.0),
+            exposure: Some(1.0 / 250.0),
+            iso: Some(100),
+            focal: Some(35.0),
+            ..Exif::default()
+        };
+        let mp = s.number(f64::from(w) * f64::from(h) / 1e6, 0);
+        let first = vec![
+            Block::Name(s.sample_name.to_owned(), format!("JPEG · {}", s.size(SAMPLE_BYTES))),
+            Block::Tones,
+        ];
+        let about = vec![
+            fact(Symbol::Taken, s.taken, day, time),
+            fact(
+                Symbol::Dimensions,
+                s.dimensions,
+                format!("{w} × {h}"),
+                format!("{mp} {} · 3:2", s.megapixels),
+            ),
+        ];
+        vec![first, about, self.camera_blocks(&exif)]
+    }
+
     /// Everything there is to say about the current file, in groups.
     fn info_groups(&self) -> Vec<Vec<Block>> {
         let s = self.s;
@@ -172,7 +210,7 @@ impl App {
                 format!("{}° {}", s.number(v.abs(), 5), if v < 0.0 { minus } else { plus })
             };
             let value = format!("{}, {}", side(lat, s.north_south), side(lon, s.east_west));
-            let place = fact('\u{E707}'.into(), s.place, value, String::new());
+            let place = fact(Symbol::Map.into(), s.place, value, String::new());
             let below = s.show_on_map.to_owned();
             groups.push(vec![Block::Fact(Fact { does: Does::Map(lat, lon), below, ..place })]);
         }
@@ -279,12 +317,20 @@ impl App {
     /// The same with the place of everything in the panel.
     /// While painting, the renderer is not in its place, so it has to be given.
     pub fn info(&self, g: Option<&Gfx>) -> Info {
+        let panel = self.layout.panel.filter(|_| self.panel == Some(Panel::Info));
+        let arrange = |p| Self::arrange_info(g, self.info_groups(), p, self.text_scroll);
+        panel.map(arrange).unwrap_or_default()
+    }
+
+    /// Puts the groups below each other into the panel `p`.
+    pub fn arrange_info(
+        g: Option<&Gfx>,
+        mut groups: Vec<Vec<Block>>,
+        p: Rect,
+        scroll: f32,
+    ) -> Info {
         let mut out = Info::default();
-        let Some(p) = self.layout.panel.filter(|_| self.panel == Some(Panel::Info)) else {
-            return out;
-        };
         let w = p.w - 28.0;
-        let mut groups = self.info_groups();
         for block in groups.iter_mut().flatten() {
             if let Block::Settings(all, columns) = block {
                 *columns = columns_for(g, all, w);
@@ -292,7 +338,7 @@ impl App {
         }
         let all = |g: &Vec<Block>| g.iter().map(Block::height).sum::<f32>() + APART;
         out.height = INFO_TOP + groups.iter().map(all).sum::<f32>() + 6.0;
-        let scroll = self.text_scroll.clamp(0.0, (out.height - p.h).max(0.0));
+        let scroll = scroll.clamp(0.0, (out.height - p.h).max(0.0));
         let mut y = p.y + INFO_TOP - scroll;
         for group in groups {
             let from = y;
@@ -325,9 +371,7 @@ impl App {
         self.effects.push(match does {
             Does::Copy(text) => Effect::CopyText(text, self.s.copied),
             Does::Reveal(path) => Effect::Reveal(path),
-            Does::Map(lat, lon) => Effect::OpenLink(format!(
-                "https://www.openstreetmap.org/?mlat={lat:.6}&mlon={lon:.6}#map=15/{lat:.6}/{lon:.6}"
-            )),
+            Does::Map(lat, lon) => return self.show_on_map(lat, lon),
         });
     }
 

@@ -40,6 +40,8 @@ pub enum About {
     Likeness,
     /// The one that tells people apart.
     People,
+    /// Whether a map may come from the internet.
+    Map,
     /// Whether pictures are to be read for that.
     Texts,
     /// Whether to forget what was read on them.
@@ -48,6 +50,8 @@ pub enum About {
     Hiding(Vec<Offered>),
     /// Whether to look at them now, and how fast.
     Scanning(Pace),
+    /// Whether to do without the icons by Icons8, and to delete them.
+    NoIcons,
     /// Whether to delete a network.
     Forgetting(Brain),
 }
@@ -70,14 +74,21 @@ impl Question {
             About::Networks => [s.as_it_is, s.get],
             About::Finding => [s.names_only, s.get],
             About::Likeness | About::People => [s.cancel, s.get],
+            About::Map => [s.cancel, s.show_map],
             About::Texts => [s.not_needed, s.turn_on],
             About::ForgettingTexts => [s.cancel, s.turn_off],
             About::Hiding(_) => [s.skip, s.go_on],
             About::Scanning(_) => [s.later, s.scan_now],
+            About::NoIcons => [s.go_back, s.without_them],
             About::Forgetting(_) => [s.cancel, s.delete_all],
             // "Cancel" could mean either of the two here.
             About::Discarding => [s.go_back, s.discard],
         }
+    }
+
+    /// Whether "no" is what most people should answer.
+    pub fn prefers_no(&self) -> bool {
+        self.about == About::NoIcons
     }
 
     /// The choice with this number was clicked.
@@ -161,11 +172,13 @@ impl App {
             About::Finding => self.answer_finding(q.wants.map(|w| w && yes)),
             About::Likeness => self.answer_likeness(yes),
             About::People => self.answer_people(yes),
+            About::Map => self.answer_map(yes),
             About::Texts => self.answer_texts(yes),
             About::Hiding(folders) if yes => self.answer_hiding(folders),
             About::Hiding(_) => self.ask(About::Scanning(Pace::Slow)),
             About::Scanning(pace) => self.answer_scanning(yes.then_some(pace)),
             _ if !yes => {}
+            About::NoIcons => self.answer_no_icons(),
             About::Forgetting(brain) => self.forget_model(brain),
             About::ForgettingTexts => self.forget_texts(false),
             About::Leaving => self.give_up_drawing(),

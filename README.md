@@ -12,12 +12,16 @@
   shape of every picture or in squares; sorting, grouping and filters. Search by what
   pictures show, by the text on them and by the people who are on them, and find
   similar ones, all offline.
+- **Map.** Pictures where they were taken, on a map that is drawn in the colours of
+  the theme.
 - **Editor.** Crop, light, colour, looks and drawing; hide faces and texts, erase
   objects and change the background, all on your computer. Every step can be taken
   back, and so can a saved picture.
 - **GIFs and videos** play in place, all about equally loud.
 - **On a TV.** Google Cast and DLNA, straight from your computer.
 - **Visual search** with Google, Yandex or Bing, in your browser.
+- **Yours or as usual.** A welcome window with a live example for language, font,
+  background and buttons, or one click for the defaults.
 - English and Russian, and everything or only the texts as large as you like.
 
 Mite is young. Expect rough edges.
@@ -32,7 +36,9 @@ cargo build --release
 .\target\release\mite.exe "C:\path\to\picture.jpg"
 ```
 
-Without a path Mite opens the gallery. Pictures are decoded by Windows, so HEIC,
+Without a path Mite opens the gallery, and with `--welcome` the welcome window.
+The build puts a second file next to the program, `mite.icons`, which belongs to it.
+Pictures are decoded by Windows, so HEIC,
 AVIF, RAW and some videos may need an extension from the Microsoft Store.
 
 ## Keys
@@ -69,6 +75,11 @@ Icons by [Icons8](https://icons8.com). The pictures in [assets/icons](assets/ico
 are not covered by the AGPL: they belong to Icons8, are used under the
 [Icons8 licence](https://icons8.com/license) and are here only as part of the
 interface of Mite. To use them elsewhere, get them from Icons8 under its terms.
+Mite asks everybody to accept that, and deletes the icons if somebody does not.
+
+The map comes from [OpenFreeMap](https://openfreemap.org), © [OpenMapTiles](https://openmaptiles.org),
+data from [OpenStreetMap](https://www.openstreetmap.org/copyright). It is downloaded
+only when you agree to it.
 
 Erasing and backgrounds use [LaMa](https://huggingface.co/Carve/LaMa-ONNX)
 (Apache 2.0) and [BiRefNet lite](https://huggingface.co/onnx-community/BiRefNet_lite-ONNX)

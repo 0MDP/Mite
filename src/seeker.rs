@@ -378,6 +378,8 @@ impl Seeker {
                 }
                 Hits { people, ..Hits::default() }
             }
+            // These have nothing to do with what can be seen on them.
+            Only::Map | Only::Around(_) => Hits::default(),
             Only::Alike => {
                 self.asked = Some(Instant::now());
                 self.shelf();

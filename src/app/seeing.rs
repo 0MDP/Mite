@@ -372,7 +372,7 @@ impl App {
         self.browsing
             && (self.search.active
                 || !self.how.search.trim().is_empty()
-                || self.only != Only::Everything)
+                || !matches!(self.only, Only::Everything | Only::Map | Only::Around(_)))
     }
 
     /// Whether everything here may be looked at, however much it is.
@@ -403,6 +403,7 @@ impl App {
             Only::Everything => by.met &= self.clever,
             Only::Alike | Only::Like(_) => by.seen = self.has(Brain::Search),
             Only::People(_) | Only::Person(_) => by = Senses { met: by.met, ..Senses::default() },
+            Only::Map | Only::Around(_) => return,
         }
         let Some(known) = self.gallery.known.clone().filter(|_| by.any()) else { return };
         let these = (known.clone(), self.excluded.clone(), by, begin);
@@ -547,6 +548,7 @@ impl App {
             // What these take may be gone by now.
             Some(Only::People(false)) => self.show_people(),
             Some(only @ (Only::Alike | Only::Like(_))) => self.show_alike(only),
+            Some(Only::Map) => self.show_map(),
             Some(only) => self.set_only(only),
         }
         true
@@ -568,11 +570,17 @@ impl App {
     /// Like the picture on screen: among all of them, or at least those beside it.
     pub(super) fn show_like(&mut self) {
         let Some(path) = self.current.clone() else { return };
-        let home = shell::picture_roots().iter().any(|root| within(&path, root))
-            && !self.excluded.iter().any(|dir| within(&path, dir));
-        let place = if home { Place::Home } else { self.its_gallery() };
+        let place = self.widest_gallery();
         self.open_gallery(place);
         self.show_alike(Only::Like(path));
+    }
+
+    /// All pictures if the current one is among them, or at least those beside it.
+    pub(super) fn widest_gallery(&self) -> Place {
+        let Some(path) = &self.current else { return Place::Home };
+        let home = shell::picture_roots().iter().any(|root| within(path, root))
+            && !self.excluded.iter().any(|dir| within(path, dir));
+        if home { Place::Home } else { self.its_gallery() }
     }
 
     /// Of the pictures that are nearly the same, those from this one on.

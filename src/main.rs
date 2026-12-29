@@ -25,16 +25,20 @@ mod folder;
 mod gallery;
 mod gfx;
 mod i18n;
+mod icons;
 mod loader;
 mod loudness;
+mod map;
 mod meaning;
 mod model;
 mod ocr;
 mod originals;
 mod paint;
 mod people;
+mod places;
 mod remembered;
 mod rescue;
+mod scenery;
 #[cfg(test)]
 mod scenes;
 mod search;
@@ -71,21 +75,24 @@ pub const APP_NAME: &str = "Mite";
 pub const APP_ID: &str = "mite";
 
 fn main() {
-    let mut path = None;
+    let (mut path, mut welcome) = (None, false);
     for arg in std::env::args_os().skip(1) {
         // Prints how long starting took, then exits.
         if arg == "--bench" {
             trace::enable();
+        // Shows the window that is there the first time, whatever has been chosen.
+        } else if arg == "--welcome" {
+            welcome = true;
         } else {
             path = Some(PathBuf::from(arg));
         }
     }
-    if let Err(e) = run(path) {
+    if let Err(e) = run(path, welcome) {
         fatal(&e);
     }
 }
 
-fn run(path: Option<PathBuf>) -> Result<()> {
+fn run(path: Option<PathBuf>, welcome: bool) -> Result<()> {
     trace::mark("main");
     // SAFETY: first COM call of this thread; plain queries.
     let screen = unsafe {
@@ -120,7 +127,7 @@ fn run(path: Option<PathBuf>) -> Result<()> {
         loader.urgent(Job::Remembered(gallery(Place::Home)));
         loader.warm_up();
     }
-    let dark = shell::dark_mode();
+    let dark = settings.scheme.dark().unwrap_or_else(shell::dark_mode);
     let hwnd = window::create(&settings, dark)?;
     let painted = window::set_backdrop(hwnd, settings.backdrop);
     let mica = painted && settings.backdrop != settings::Backdrop::Plain;
@@ -128,8 +135,13 @@ fn run(path: Option<PathBuf>) -> Result<()> {
 
     let theme = paint::Theme { dark, accent: shell::accent(dark), mica };
     let maximized = settings.maximized;
+    // Until somebody has answered.
+    let welcome = welcome || settings.icons.is_none() && !trace::enabled();
     let mut app = app::App::new(loader, i18n::strings(settings.language), theme, settings);
     app.expect(first);
+    if welcome {
+        app.start_welcome();
+    }
     match path {
         Some(p) => app.open(p),
         None => app.open_gallery(Place::Home),

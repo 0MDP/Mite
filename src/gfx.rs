@@ -18,11 +18,13 @@ use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::core::{IUnknown, Interface, PCWSTR, Result, w};
+use windows::core::{BOOL, HSTRING, IUnknown, Interface, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::decode::Pixels;
 use crate::drawing::{self, Stroke};
+use crate::icons::Pack;
+use crate::settings::FACES;
 use crate::ui::Rect;
 
 pub type Color = D2D1_COLOR_F;
@@ -39,14 +41,8 @@ fn rounded(r: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
     D2D1_ROUNDED_RECT { rect: rect_f(r), radiusX: radius, radiusY: radius }
 }
 
-/// Width, height and how opaque each pixel is.
-type Mask = (u32, u32, &'static [u8]);
-
-// Made by build.rs from the pictures in `assets/icons`.
-include!(concat!(env!("OUT_DIR"), "/masks.rs"));
-
-/// Icons that a build may replace with pictures in two shades. Without one, and
-/// for all others, the font of Windows has the icon.
+/// Icons there are pictures for, see [`Pack`]. Without them, and for all others,
+/// the font of Windows has the icon. In the order of build.rs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Symbol {
     Edit,
@@ -150,9 +146,12 @@ pub enum Symbol {
     Letters,
     Checked,
     People,
+    Map,
 }
 
 impl Symbol {
+    pub const COUNT: usize = Self::Map as usize + 1;
+
     fn in_font(self) -> char {
         match self {
             Self::Edit => '\u{E70F}',
@@ -253,6 +252,7 @@ impl Symbol {
             Self::Similar => '\u{E8C8}',
             Self::Letters => '\u{E8D2}',
             Self::People => '\u{E716}',
+            Self::Map => '\u{E707}',
             Self::Checked => '\u{E73A}',
         }
     }
@@ -387,6 +387,8 @@ pub enum Font {
     /// The same above what was found.
     Found,
     Headline,
+    /// The name of the program, whatever font everything else is in.
+    Logo,
     Icon,
     IconCaption,
     IconHuge,
@@ -404,7 +406,11 @@ pub struct Fonts {
     windows_11: bool,
     /// How large texts are, and what that comes to.
     scale: Cell<f32>,
+    /// Which of `FACES` they are written in.
+    face: Cell<u8>,
     formats: RefCell<Formats>,
+    /// To show what others look like: which one, how large, and whether strong.
+    samples: RefCell<HashMap<(u8, u8, bool), IDWriteTextFormat>>,
 }
 
 type Formats = Vec<(Font, IDWriteTextFormat)>;
@@ -413,26 +419,70 @@ impl Fonts {
     pub fn new(windows_11: bool) -> Result<Self> {
         // SAFETY: plain COM call.
         let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
-        let formats = RefCell::new(Self::formats(&factory, windows_11, 1.0)?);
-        Ok(Self { factory, windows_11, scale: Cell::new(1.0), formats })
+        let formats = RefCell::new(Self::formats(&factory, windows_11, 1.0, 0)?);
+        let (scale, face, samples) = (Cell::new(1.0), Cell::new(0), RefCell::default());
+        Ok(Self { factory, windows_11, scale, face, formats, samples })
+    }
+
+    /// Whether Windows has this one of `FACES`.
+    fn has(&self, face: u8) -> bool {
+        let name = HSTRING::from(FACES[usize::from(face)]);
+        let (mut all, mut index, mut there) = (None, 0, BOOL(0));
+        // SAFETY: plain COM calls; everything that is written to outlives them.
+        unsafe {
+            let _ = self.factory.GetSystemFontCollection(&mut all, false);
+            let Some(all) = all else { return face == 0 };
+            let found = all.FindFamilyName(&name, &mut index, &mut there);
+            found.is_ok() && there.as_bool()
+        }
+    }
+
+    fn set_face(&self, face: u8) {
+        if self.face.get() != face
+            && let Ok(formats) =
+                Self::formats(&self.factory, self.windows_11, self.scale.get(), face)
+        {
+            *self.formats.borrow_mut() = formats;
+            self.face.set(face);
+        }
+    }
+
+    fn sample(&self, face: u8, size: u8, strong: bool) -> Option<IDWriteTextFormat> {
+        let key = (face, size, strong);
+        if let Some(f) = self.samples.borrow().get(&key) {
+            return Some(f.clone());
+        }
+        let made = Self::formats(&self.factory, self.windows_11, f32::from(size) / 14.0, face);
+        let wanted = if strong { Font::Strong } else { Font::Body };
+        let (_, f) = made.ok()?.into_iter().find(|(font, _)| *font == wanted)?;
+        self.samples.borrow_mut().insert(key, f.clone());
+        Some(f)
     }
 
     /// Makes texts larger or smaller, but not the icons.
     fn set_scale(&self, scale: f32) {
         if self.scale.get() != scale
-            && let Ok(formats) = Self::formats(&self.factory, self.windows_11, scale)
+            && let Ok(formats) =
+                Self::formats(&self.factory, self.windows_11, scale, self.face.get())
         {
             *self.formats.borrow_mut() = formats;
             self.scale.set(scale);
         }
     }
 
-    fn formats(factory: &IDWriteFactory, windows_11: bool, scale: f32) -> Result<Formats> {
+    fn formats(
+        factory: &IDWriteFactory,
+        windows_11: bool,
+        scale: f32,
+        face: u8,
+    ) -> Result<Formats> {
         let (text, icons) = if windows_11 {
             (w!("Segoe UI Variable Text"), w!("Segoe Fluent Icons"))
         } else {
             (w!("Segoe UI"), w!("Segoe MDL2 Assets"))
         };
+        let name = HSTRING::from(FACES[usize::from(face)]);
+        let text = if face == 0 { text } else { PCWSTR(name.as_ptr()) };
         let normal = DWRITE_FONT_WEIGHT_NORMAL;
         let strong = DWRITE_FONT_WEIGHT_SEMI_BOLD;
         // SAFETY: plain COM calls on live objects.
@@ -469,6 +519,9 @@ impl Fonts {
                 Ok::<_, windows::core::Error>(f)
             };
             let (small, capital) = (0.25, 0.35);
+            let display = if windows_11 { w!("Segoe UI Variable Display") } else { text };
+            let logo = make(display, DWRITE_FONT_WEIGHT_BOLD, 74.0)?;
+            logo.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 100.0, 50.0 + 74.0 * capital)?;
             Ok(vec![
                 (Font::Body, label(normal, 14.0, small)?),
                 (Font::Strong, label(strong, 14.0, small)?),
@@ -479,6 +532,7 @@ impl Fonts {
                 (Font::Section, label(strong, 15.5, small)?),
                 (Font::Found, label(strong, 19.0, small)?),
                 (Font::Headline, label(strong, 30.0, small)?),
+                (Font::Logo, logo),
                 (Font::Icon, make(icons, normal, 16.0)?),
                 (Font::IconCaption, make(icons, normal, 10.0)?),
                 (Font::IconHuge, make(icons, normal, 44.0)?),
@@ -506,6 +560,8 @@ pub struct Gfx {
     text: RefCell<Vec<u16>>,
     /// The lines of a drawing, which only change when somebody draws.
     traces: RefCell<HashMap<usize, (Arc<Stroke>, ID2D1PathGeometry)>>,
+    /// The icons, unless those of the font are to be used.
+    pack: RefCell<Option<Rc<Pack>>>,
     /// Those used so far, in white or black.
     symbols: RefCell<HashMap<(Symbol, [u8; 3]), ID2D1Bitmap1>>,
     size: (u32, u32),
@@ -559,6 +615,7 @@ impl Gfx {
                 device: d3d.clone(),
                 text: RefCell::default(),
                 traces: RefCell::default(),
+                pack: RefCell::default(),
                 symbols: RefCell::default(),
                 size: (0, 0),
             })
@@ -893,6 +950,17 @@ impl Gfx {
         }
     }
 
+    /// Draws a bitmap into exactly this place, whatever that does to its proportions.
+    pub fn stretched(&self, bitmap: &ID2D1Bitmap1, r: Rect, opacity: f32) {
+        // SAFETY: plain COM calls on live objects.
+        unsafe {
+            if let Ok(bitmap) = bitmap.cast::<ID2D1Bitmap>() {
+                let (to, mode) = (rect_f(r), D2D1_INTERPOLATION_MODE_LINEAR);
+                self.ctx.DrawBitmap(&bitmap, Some(&to), opacity, mode, None, None);
+            }
+        }
+    }
+
     /// Draws into `r` with an opacity that changes from `from` to `to`, by
     /// `stops`: how far along (0 to 1), and how opaque it is there.
     pub fn faded(
@@ -1063,12 +1131,41 @@ impl Gfx {
 
     /// One line of text, centred vertically and shortened with "…" if needed.
     pub fn text(&self, s: &str, font: Font, r: Rect, align: Align, c: Color) {
+        self.write(s, &self.fonts.get(font), r, align, c);
+    }
+
+    /// The same on the left, with colours that change from its start to its end.
+    pub fn text_colored(&self, s: &str, font: Font, r: Rect, stops: &[(f32, Color)]) {
+        let end = r.x + self.text_width(s, font);
+        let Ok(brush) = self.gradient((r.x, r.y), (end, r.y), stops) else { return };
+        let (buf, format) = (s.encode_utf16().collect::<Vec<_>>(), self.fonts.get(font));
+        // SAFETY: plain COM calls on live objects.
+        unsafe {
+            let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            self.ctx.DrawText(
+                &buf,
+                &format,
+                &rect_f(Rect { w: 10_000.0, ..r }),
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    /// The same in another one of `FACES`, to show what it looks like.
+    pub fn sample(&self, s: &str, (face, size, strong): (u8, u8, bool), r: Rect, c: Color) {
+        if let Some(format) = self.fonts.sample(face, size, strong) {
+            self.write(s, &format, r, Align::Center, c);
+        }
+    }
+
+    fn write(&self, s: &str, format: &IDWriteTextFormat, r: Rect, align: Align, c: Color) {
         if r.w <= 0.0 {
             return;
         }
         // Clipped at the sides only: a line may be a little lower than its letters.
         let r = r.inset_xy(0.0, -6.0);
-        let format = self.fonts.get(font);
         let align = match align {
             Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
             Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -1082,7 +1179,7 @@ impl Gfx {
             let _ = format.SetTextAlignment(align);
             self.ctx.DrawText(
                 &buf,
-                &format,
+                format,
                 &rect_f(r),
                 self.paint(c),
                 D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
@@ -1095,11 +1192,18 @@ impl Gfx {
         self.text(c.encode_utf8(&mut [0; 4]), font, r, Align::Center, color);
     }
 
+    /// From now on with these icons, or with those of the font.
+    pub fn use_icons(&self, pack: Option<Rc<Pack>>) {
+        *self.pack.borrow_mut() = pack;
+        self.symbols.borrow_mut().clear();
+    }
+
     /// `side` is the height; most are as wide as high. Every colour is kept as a
     /// picture of its own, so only `a` may change smoothly.
     pub fn symbol(&self, symbol: Symbol, side: f32, r: Rect, c: Color) {
-        let Some((w, h, alpha)) = MASKS[symbol as usize] else {
-            return self.icon(symbol.in_font(), Font::Icon, r, c);
+        let pack = self.pack.borrow();
+        let Some((w, h, alpha)) = pack.as_ref().and_then(|p| p.mask(symbol as usize)) else {
+            return self.usual_symbol(symbol, side, r, c);
         };
         let tint = [c.b, c.g, c.r].map(|v| (v * 255.0).round() as u8);
         let mut made = self.symbols.borrow_mut();
@@ -1120,9 +1224,27 @@ impl Gfx {
         }
     }
 
+    /// The one of the font, whatever icons are used otherwise.
+    pub fn usual_symbol(&self, symbol: Symbol, side: f32, r: Rect, c: Color) {
+        let at = r.center();
+        let draw = || self.icon(symbol.in_font(), Font::Icon, r, c);
+        // They are made for this size, and a little smaller than the pictures.
+        if (side - 18.0).abs() < 4.0 { draw() } else { self.scaled(side / 18.0, at, draw) }
+    }
+
     /// Makes texts larger or smaller, here and wherever else these fonts are used.
     pub fn scale_text(&self, scale: f32) {
         self.fonts.set_scale(scale);
+    }
+
+    /// Which font texts are in, one of `FACES`.
+    pub fn use_face(&self, face: u8) {
+        self.fonts.set_face(face);
+    }
+
+    /// Those of `FACES` that Windows has, a bit for each. The first always works.
+    pub fn faces(&self) -> u8 {
+        (1..FACES.len() as u8).filter(|f| self.fonts.has(*f)).fold(1, |all, f| all | 1 << f)
     }
 
     pub fn text_width(&self, s: &str, font: Font) -> f32 {
@@ -1169,21 +1291,43 @@ impl Gfx {
         unsafe { self.ctx.SetTransform(m) }
     }
 
+    /// The nearest point where four pixels of the screen meet.
+    pub fn snapped(&self, (x, y): (f32, f32)) -> (f32, f32) {
+        let mut m = Matrix3x2::identity();
+        let (mut dpi, mut same) = (96.0, 96.0);
+        // SAFETY: plain COM calls; everything that is written to outlives them.
+        unsafe {
+            self.ctx.GetTransform(&mut m);
+            self.ctx.GetDpi(&mut dpi, &mut same);
+        }
+        let one = |v: f32, k: f32, off: f32| {
+            let all = k * dpi / 96.0;
+            ((v * all + off * dpi / 96.0).round() - off * dpi / 96.0) / all
+        };
+        (one(x, m.m11, m.m31), one(y, m.m22, m.m32))
+    }
+
     /// Draws something smaller or larger; the point `at` stays where it is.
     pub fn scaled(&self, k: f32, at: (f32, f32), draw: impl FnOnce()) {
         let (x, y) = (at.0 * (1.0 - k), at.1 * (1.0 - k));
-        self.transform(&Matrix3x2 { m11: k, m12: 0.0, m21: 0.0, m22: k, m31: x, m32: y });
+        self.within(&Matrix3x2 { m11: k, m12: 0.0, m21: 0.0, m22: k, m31: x, m32: y }, draw);
+    }
+
+    /// Everything that is drawn is moved, on top of what it is moved by already.
+    pub fn within(&self, m: &Matrix3x2, draw: impl FnOnce()) {
+        let mut before = Matrix3x2::identity();
+        // SAFETY: plain COM call; the matrix outlives it.
+        unsafe { self.ctx.GetTransform(&mut before) };
+        self.transform(&(*m * before));
         draw();
-        self.transform(&Matrix3x2::identity());
+        self.transform(&before);
     }
 
     /// Draws something turned by an angle around a point.
     pub fn turned(&self, angle: f32, (x, y): (f32, f32), draw: impl FnOnce()) {
         let (s, c) = angle.sin_cos();
         let (m31, m32) = (x - x * c + y * s, y - x * s - y * c);
-        self.transform(&Matrix3x2 { m11: c, m12: s, m21: -s, m22: c, m31, m32 });
-        draw();
-        self.transform(&Matrix3x2::identity());
+        self.within(&Matrix3x2 { m11: c, m12: s, m21: -s, m22: c, m31, m32 }, draw);
     }
 
     /// Covers a part of the picture, except for rounded rectangles that are turned

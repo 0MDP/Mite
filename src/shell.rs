@@ -870,7 +870,20 @@ pub fn accent(dark: bool) -> [f32; 3] {
         return if dark { [0.38, 0.80, 1.0] } else { [0.0, 0.40, 0.75] };
     }
     let at = if dark { 4 } else { 16 };
-    [v[at], v[at + 1], v[at + 2]].map(|c| f32::from(c) / 255.0)
+    legible([v[at], v[at + 1], v[at + 2]].map(|c| f32::from(c) / 255.0), dark)
+}
+
+/// Text is written in this colour, too. Some shades, above all the greys, would hardly
+/// be seen on a light window, or on a dark one: these become darker or lighter.
+fn legible(c: [f32; 3], dark: bool) -> [f32; 3] {
+    let linear = c.map(|v| v.powf(2.2));
+    let light = 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+    let wanted = if dark { light.max(0.28) } else { light.min(0.20) };
+    if wanted <= light {
+        return linear.map(|v| (v * wanted / light.max(1e-4)).powf(1.0 / 2.2));
+    }
+    let k = (wanted - light) / (1.0 - light);
+    linear.map(|v| (v + (1.0 - v) * k).powf(1.0 / 2.2))
 }
 
 /// How dates are written.
@@ -944,6 +957,17 @@ pub fn local_time(t: SystemTime) -> Option<[u16; 5]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accents_can_be_read() {
+        let sum = |c: [f32; 3]| c.iter().sum::<f32>();
+        let grey = [0.69; 3];
+        assert!(sum(legible(grey, false)) < 1.6, "darker on a light window");
+        assert!((sum(legible(grey, true)) - sum(grey)).abs() < 0.01, "fine on a dark one");
+        assert!(sum(legible([0.1, 0.1, 0.3], true)) > 1.5);
+        let blue = [0.0, 0.37, 0.72];
+        assert!((sum(legible(blue, false)) - sum(blue)).abs() < 0.01);
+    }
 
     #[test]
     fn programs_have_icons() {

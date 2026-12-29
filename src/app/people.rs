@@ -81,9 +81,14 @@ impl App {
         self.ahead.clear();
     }
 
-    /// The way back from the pictures of somebody, or from those who are hidden.
+    /// The way back from the pictures of somebody, from those who are hidden, or from a
+    /// place on the map.
     pub fn back_label(&self) -> Option<&'static str> {
-        matches!(self.only, Only::Person(_) | Only::People(true)).then_some(self.s.all_people)
+        match self.only {
+            Only::Person(_) | Only::People(true) => Some(self.s.all_people),
+            Only::Around(_) => Some(self.s.whole_map),
+            _ => None,
+        }
     }
 
     // ---- Hiding ----

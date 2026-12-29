@@ -263,3 +263,24 @@
 - Buttons on a common plate are as far from each other as from its edge.
 - People: only the round picture itself reacts to the pointer, and names are larger
   and bolder.
+- A tab "Map" in the gallery shows pictures where they were taken. Those close to each
+  other lie on one pile, which parts when coming closer; a click on a pile shows its
+  pictures as a gallery. The information about a picture opens this map, too. The map
+  comes from openfreemap.org, only after you agree, and can be switched off again,
+  which also deletes what was downloaded.
+- A welcome window sets up language, font, sizes, background, buttons, downloads and
+  icons step by step, with everything to be seen at once. "I want everything as usual"
+  skips all of it except the question about the icons. It opens at the first start, from
+  the settings, and with `mite.exe --welcome`.
+- The icons by Icons8 are in a file of their own next to the program, `mite.icons`, and
+  are used once their terms are accepted. Without that Mite deletes the file and shows
+  the icons of Windows. This can be changed in the settings at any time.
+- The font of the interface can be chosen.
+- The window can be light, dark or like Windows, whatever Windows itself is. This is
+  chosen in the welcome window or in the settings.
+- Welcome window: everything is larger, the first page has a logo, and the window in
+  miniature has every button of a real one. Beside the fonts and sizes it shows the
+  information about a photo in its real size, beside the downloads a gallery.
+- The button for quick drawing is off unless one switches it on.
+- The models have names that say what they are for.
+- Accent colours that could hardly be read on a light or a dark window are adjusted.

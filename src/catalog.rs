@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::folder::{self, Entry, Folder, Kind};
+use crate::map::Spot;
 use crate::people::{self, Person};
 use crate::seeker::Senses;
 use crate::shell;
@@ -161,6 +162,28 @@ impl std::fmt::Debug for Known {
     }
 }
 
+/// Pictures that lie together on the map, and what that place is called, if it has
+/// a name. Compared by identity.
+#[derive(Clone)]
+pub struct These(pub Arc<(String, Vec<PathBuf>)>);
+
+impl PartialEq for These {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for These {}
+impl Hash for These {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.0) as usize).hash(state);
+    }
+}
+impl std::fmt::Debug for These {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "These({}, {})", self.0.0, self.0.1.len())
+    }
+}
+
 /// Which of the pictures at a place are wanted.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Only {
@@ -174,6 +197,10 @@ pub enum Only {
     People(bool),
     /// Those with the person this face belongs to.
     Person(people::Id),
+    /// Those that tell where they were taken, on a map.
+    Map,
+    /// Those from one place on it.
+    Around(These),
 }
 
 impl Only {
@@ -182,7 +209,8 @@ impl Only {
         match self {
             Self::Everything => None,
             Self::Person(_) | Self::People(true) => Some(Self::People(false)),
-            Self::People(false) | Self::Alike | Self::Like(_) => Some(Self::Everything),
+            Self::Around(_) => Some(Self::Map),
+            Self::People(false) | Self::Alike | Self::Like(_) | Self::Map => Some(Self::Everything),
         }
     }
 
@@ -208,6 +236,10 @@ pub struct Hits {
     pub people: Vec<Person>,
     /// So many more are hidden.
     pub unseen: usize,
+    /// Where they were taken.
+    pub spots: HashMap<PathBuf, Spot>,
+    /// How many do not tell.
+    pub placeless: usize,
     /// Pictures to leave out because they are too small.
     pub small: HashSet<PathBuf>,
 }
@@ -251,12 +283,26 @@ impl Query {
                 let person = hits.people.first().cloned().map(Box::new);
                 let on: HashSet<&Path> =
                     person.iter().flat_map(|p| &p.files).map(PathBuf::as_path).collect();
-                let files = found.files.iter().filter(|e| on.contains(&*e.path)).cloned();
-                let theirs = Found { folders: Vec::new(), files: files.collect() };
-                let hits = Hits { small: hits.small.clone(), ..Hits::default() };
-                Listing { person, ..arrange(&theirs, &self.how, &self.hides(), &hits) }
+                let theirs = self.some(found, hits, |path| on.contains(path));
+                Listing { person, ..theirs }
+            }
+            Only::Map => {
+                let list = self.some(found, hits, |path| hits.spots.contains_key(path));
+                let spots = list.files.iter().map(|e| hits.spots[&*e.path]).collect();
+                Listing { spots, placeless: hits.placeless, ..list }
+            }
+            Only::Around(These(these)) => {
+                let there: HashSet<&Path> = these.1.iter().map(PathBuf::as_path).collect();
+                self.some(found, hits, |path| there.contains(path))
             }
         }
+    }
+
+    /// Only some of the files, ordered like all of them.
+    fn some(&self, found: &Found, hits: &Hits, wanted: impl Fn(&Path) -> bool) -> Listing {
+        let files = found.files.iter().filter(|e| wanted(&e.path)).cloned().collect();
+        let hits = Hits { small: hits.small.clone(), ..Hits::default() };
+        arrange(&Found { folders: Vec::new(), files }, &self.how, &self.hides(), &hits)
     }
 
     /// Only these files, below these headings.
@@ -334,6 +380,10 @@ pub struct Listing {
     pub people: Vec<Person>,
     /// So many more people are hidden.
     pub unseen: usize,
+    /// Where each of the files was taken, if they are to be put on a map.
+    pub spots: Vec<Spot>,
+    /// How many could not be put there.
+    pub placeless: usize,
     /// Who is on all of the files.
     pub person: Option<Box<Person>>,
 }

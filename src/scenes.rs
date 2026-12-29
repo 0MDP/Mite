@@ -26,7 +26,7 @@ use crate::paint::Theme;
 use crate::people::Person;
 use crate::search::Engine;
 use crate::seeker::{Scan, Sight, Task};
-use crate::settings::{Backdrop, Bars, Language, Repeat, Settings};
+use crate::settings::{Backdrop, Bars, Language, Repeat, Scheme, Settings};
 use crate::ui::{Extra, Id, Rect, Room, Tab};
 
 const PICTURES: usize = 50;
@@ -125,6 +125,7 @@ impl Scene {
             asked_search: true,
             find_text: Some(false),
             scan: Some(Pace::Slow),
+            quick_draw: true,
             ..Settings::default()
         };
         let accent = if dark { [0.38, 0.80, 1.0] } else { [0.0, 0.37, 0.72] };
@@ -178,6 +179,23 @@ impl Scene {
         self.app.on_mouse_down(x, y);
         self.app.on_mouse_up(x, y);
         self.settle();
+    }
+
+    /// Clicks a row of the settings after scrolling to it.
+    fn click_row(&mut self, id: Id) {
+        let area = self.app.layout.settings.expect("the settings are open");
+        let (x, y) = area.center();
+        for _ in 0..200 {
+            let r = self.app.layout.rect(id).unwrap_or_else(|| panic!("no {id:?}"));
+            let ticks = match r {
+                r if r.y < area.y => 1.0,
+                r if r.bottom() > area.bottom() => -1.0,
+                _ => return self.click(id),
+            };
+            self.app.on_wheel(x, y, ticks, false, false);
+            self.settle();
+        }
+        panic!("{id:?} is never reached");
     }
 
     fn draw(&mut self, name: &str) -> Pixels {
@@ -755,7 +773,7 @@ fn window_background_can_be_chosen() {
 
     for b in [Backdrop::MicaAlt, Backdrop::Plain] {
         s.app.effects.clear();
-        s.click(Id::Backdrop(b));
+        s.click_row(Id::Backdrop(b));
         let asked = s.app.effects.iter().any(|e| matches!(e, Effect::Backdrop(x) if *x == b));
         assert!(asked, "{b:?} was not asked for");
         // What the window does with it.
@@ -816,7 +834,7 @@ fn buttons_float_on_the_picture() {
         let before = s.app.layout.canvas.h;
         s.app.act(Action::Settings);
         s.settle();
-        s.click(Id::Bars(Bars::Floating));
+        s.click_row(Id::Bars(Bars::Floating));
         assert_eq!(s.app.settings().bars, Bars::Floating);
         assert!(s.app.layout.canvas.h > before && s.app.tray_visible());
         s.draw(&name("settings"));
@@ -2291,10 +2309,6 @@ fn information_about_a_photo() {
         s.app.on_mouse_up(x, y);
         s.app.on_wheel(panel.x + 60.0, panel.center().1, -50.0, false, false);
         s.draw(if dark { "info dark end" } else { "info light end" });
-        let map = find(&s, &|d| matches!(d, Does::Map(..))).unwrap();
-        let done = click(&mut s, map);
-        let link = |e: &Effect| matches!(e, Effect::OpenLink(u) if u.contains("mlat=55.755000"));
-        assert!(done.iter().any(link));
         let folder = find(&s, &|d| matches!(d, Does::Reveal(_))).unwrap();
         let done = click(&mut s, folder);
         assert!(done.iter().any(|e| matches!(e, Effect::Reveal(p) if *p == photo)));
@@ -2302,6 +2316,16 @@ fn information_about_a_photo() {
         s.click(Id::PanelCopy);
         let all = |e: &Effect| matches!(e, Effect::CopyText(t, _) if t.contains("EOS R5") && t.contains("f/2"));
         assert!(s.app.effects.iter().any(all));
+        // The map opens where it was taken.
+        let map = find(&s, &|d| matches!(d, Does::Map(..))).unwrap();
+        click(&mut s, map);
+        assert!(s.app.is_mapped());
+        s.click(Id::Yes);
+        s.wait(|a| !a.is_listing() && !a.atlas.clusters.is_empty());
+        s.settle();
+        let (x, y) = s.app.pin(0).center();
+        let (cx, cy) = s.app.layout.canvas.center();
+        assert!((x - cx).hypot(y - cy) < 2.0 && s.app.atlas.view.zoom > 14.0);
     }
 }
 
@@ -3014,6 +3038,7 @@ fn explanations_fit() {
             s.without_eraser,
             s.without_cutter,
             s.without_search,
+            s.ask_no_icons_note,
             s.unsaved_note,
             s.discard_note,
             s.delete_note,
@@ -3028,16 +3053,49 @@ fn explanations_fit() {
             s.autoplay_note,
             s.even_note,
             s.site_icons_note,
+            s.icons_shown,
+            s.icons_usual,
+            s.icons_missing,
             s.ask_delete_note,
             s.find_text_note,
         ];
         let options = [s.islands_note, s.floating_note, s.plain_note, s.mica_note, s.mica_alt_note];
+        let abouts = [
+            s.about_text,
+            s.about_formulas,
+            s.about_eraser,
+            s.about_cutter,
+            s.about_search,
+            s.about_people,
+        ];
+        let models = [
+            s.model_text,
+            s.model_formulas,
+            s.model_eraser,
+            s.model_cutter,
+            s.model_search,
+            s.model_people,
+        ];
+        let downloads = [
+            s.getting_text,
+            s.getting_formulas,
+            s.getting_eraser,
+            s.getting_cutter,
+            s.getting_search,
+            s.getting_people,
+        ];
         let all = [
             (&questions[..], 364.0),
             (&cards[..], 270.0),
             (&settings[..], 208.0),
             (&options[..], 170.0),
+            (&abouts[..], 300.0),
         ];
+        // A row in the settings, and the notice about a download.
+        for (texts, room) in [(&models[..], 254.0), (&downloads[..], 236.0)] {
+            let wide = |t: &&&str| g.text_width(t, gfx::Font::Strong) > room;
+            long.extend(texts.iter().filter(wide).copied());
+        }
         for (texts, room) in all {
             let wide = |t: &&&str| g.text_width(t, gfx::Font::Caption) > room;
             long.extend(texts.iter().filter(wide).copied());
@@ -3770,4 +3828,269 @@ fn pages_are_read() {
             println!("{:.0} {:.0}, {:.0} x {:.0}: {}", l.at.x, l.at.y, l.at.w, l.at.h, l.text);
         }
     }
+}
+
+#[test]
+fn welcoming_step_by_step() {
+    let folder = Folder::new("welcome");
+    let mut s = Scene::new(&folder.file(4), true, Backdrop::Mica);
+    s.app.start_welcome();
+    s.settle();
+    s.draw("welcome 1 dark");
+    s.click(Id::SetUp);
+    s.click(Id::Face(3));
+    assert_eq!(s.app.settings().face, 3);
+    s.draw("welcome 2 dark");
+    s.click(Id::Face(0));
+    s.click(Id::Onward);
+    s.draw("welcome 3 dark");
+    // The window changes at once, with what Windows draws around it.
+    s.click(Id::Scheme(Scheme::Light));
+    assert!(!s.app.theme.dark && s.app.settings().scheme == Scheme::Light);
+    assert!(s.app.effects.iter().any(|e| matches!(e, Effect::Frame { dark: false })));
+    s.draw("welcome 3 changed");
+    s.click(Id::Scheme(Scheme::Dark));
+    assert!(s.app.theme.dark);
+    s.click(Id::Backdrop(Backdrop::MicaAlt));
+    assert!(s.app.effects.iter().any(|e| matches!(e, Effect::Backdrop(Backdrop::MicaAlt))));
+    s.click(Id::Onward);
+    s.click(Id::Bars(Bars::Floating));
+    s.draw("welcome 4 dark");
+    assert_eq!(s.app.bars, Bars::Floating);
+    s.click(Id::Onward);
+    s.app.models_for_test([true, false, false, false, false, false], false);
+    s.app.relayout();
+    s.click(Id::Ahead(2));
+    // This one is there already.
+    s.click(Id::Ahead(0));
+    assert_eq!(s.app.welcome.as_ref().unwrap().ahead, [false, false, true, false, false, false]);
+    s.draw("welcome 5 dark");
+    s.click(Id::Ahead(2));
+    s.click(Id::Onward);
+    s.draw("welcome 6 dark");
+
+    // Without the tick it is asked once more, and nothing happens until then.
+    s.click(Id::Onward);
+    assert!(s.app.question.is_some() && s.app.pack.is_some() && s.app.icons.is_none());
+    s.draw("welcome question");
+    s.click(Id::No);
+    s.click(Id::Consent);
+    s.draw("welcome 6 accepted");
+    s.click(Id::Onward);
+    assert!(s.app.welcome.is_none() && s.app.icons == Some(true) && s.app.pack.is_some());
+    assert!(!s.app.effects.iter().any(|e| matches!(e, Effect::DropIcons { .. })));
+
+    // Later in the settings it is the same.
+    s.app.act(Action::Settings);
+    s.settle();
+    s.click(Id::Consent);
+    s.click(Id::Yes);
+    assert!(s.app.icons == Some(false) && s.app.pack.is_none());
+    assert!(s.app.effects.iter().any(|e| matches!(e, Effect::DropIcons { tell: true })));
+    s.app.on_wheel(s.app.layout.settings.unwrap().center().0, 300.0, 99.0, false, false);
+    s.settle();
+    s.draw("usual icons");
+    s.click_row(Id::Scheme(Scheme::Light));
+    s.draw("settings theme");
+    s.click_row(Id::Model(5));
+    s.app.question = None;
+    s.draw("settings models");
+    s.click_row(Id::Consent);
+    assert!(s.app.icons == Some(true) && s.app.pack.is_some());
+}
+
+#[test]
+fn everything_as_usual() {
+    let folder = Folder::new("usual");
+    let mut s = Scene::new(&folder.file(1), false, Backdrop::Mica);
+    s.app.act(Action::Bars(Bars::Floating));
+    s.app.act(Action::TextScale(110));
+    s.app.start_welcome();
+    s.settle();
+    s.draw("welcome 1 light");
+    s.click(Id::Usual);
+    let now = s.app.settings();
+    assert_eq!(
+        (now.bars, now.text_scale, now.glow, now.rounded),
+        (Bars::Islands, 100, false, false)
+    );
+    s.draw("welcome 6 light");
+    // Only this is asked, and one can go back.
+    s.click(Id::Backward);
+    assert_eq!(s.app.welcome.as_ref().unwrap().page, crate::ui::Page::Hello);
+    // Whoever has never answered cannot leave.
+    s.app.act(Action::Escape);
+    assert!(s.app.welcome.is_some());
+    s.click(Id::SetUp);
+    s.draw("welcome 2 light");
+    s.click(Id::Onward);
+    s.draw("welcome 3 light");
+    s.click(Id::Onward);
+    s.draw("welcome 4 light");
+
+    // In a small window it is all there, too.
+    s.app.resize((600, 440), 1.0);
+    s.settle();
+    s.draw("welcome small");
+    s.app.resize((1560, 820), 1.0);
+    s.click(Id::Onward);
+    s.click(Id::Onward);
+    s.click(Id::Onward);
+    s.click(Id::Yes);
+    assert!(s.app.welcome.is_none() && s.app.icons == Some(false) && s.app.pack.is_none());
+}
+
+/// Pictures of a few journeys, and how many of them there are.
+fn journeys(folder: &Folder) -> usize {
+    const PLACES: [(f64, f64, usize); 9] = [
+        (55.7539, 37.6208, 5),
+        (55.7298, 37.6010, 3),
+        (55.8263, 37.6377, 2),
+        (59.9398, 30.3146, 4),
+        (56.3287, 44.0020, 1),
+        (43.5855, 39.7231, 3),
+        (41.0082, 28.9784, 2),
+        (48.8584, 2.2945, 3),
+        (40.6892, -74.0445, 1),
+    ];
+    // SAFETY: first COM call of this thread.
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let f = decode::factory().unwrap();
+    let mut n = 0;
+    for (lat, lon, count) in PLACES {
+        for i in 0..count {
+            let jpeg = crate::export::jpeg(&f, painting(n, 300, 220), None, 80).unwrap();
+            let off = i as f64 * 0.0007;
+            let mut data = jpeg[..2].to_vec();
+            data.extend(crate::places::tests::segment(lat + off, lon - off));
+            data.extend(&jpeg[2..]);
+            std::fs::write(folder.0.join(format!("journey {n:02}.jpg")), data).unwrap();
+            n += 1;
+        }
+    }
+    n
+}
+
+#[test]
+fn pictures_are_on_a_map() {
+    let folder = Folder::new("map");
+    let there = journeys(&folder);
+    for dark in [true, false] {
+        let name = |what: &str| format!("map {what} {}", if dark { "dark" } else { "light" });
+        let mut s = Scene::new_with(&folder.file(4), dark, PICTURES + there);
+        s.click(Id::Gallery);
+        s.wait(|a| a.gallery.loaded);
+        // Nothing comes from the internet before that was allowed.
+        s.click(Id::Tab(Tab::Map));
+        assert_eq!(s.app.question.as_ref().map(|q| &q.about), Some(&About::Map));
+        s.draw(&name("question"));
+        s.click(Id::No);
+        assert!(s.app.only == Only::Everything && s.app.settings().map.is_none());
+        s.click(Id::Tab(Tab::Map));
+        s.click(Id::Yes);
+        assert_eq!(s.app.settings().map, Some(true));
+        s.wait(|a| !a.atlas.clusters.is_empty());
+        s.settle();
+        assert_eq!(s.app.gallery.list.spots.len(), there);
+        assert_eq!(s.app.gallery.list.placeless, PICTURES);
+        assert!(s.app.layout.rect(Id::Look).is_none() && s.app.layout.timeline.is_none());
+        let piles = s.app.atlas.clusters.len();
+        assert!((3..9).contains(&piles), "{piles}");
+        let area = s.app.layout.canvas;
+        for n in 0..piles {
+            let (x, y) = s.app.pin(n).center();
+            assert!(area.contains(x, y), "{n} is not to be seen");
+        }
+        look(&mut s, &name("everything"));
+
+        // The pile under the pointer stays there when coming closer.
+        let most = |s: &Scene| {
+            let c = &s.app.atlas.clusters;
+            (0..c.len()).max_by_key(|n| c[*n].files.len()).unwrap()
+        };
+        let (x, y) = s.app.pin(most(&s)).center();
+        s.app.on_mouse_move(x, y);
+        s.settle();
+        assert!(s.app.lit_at().is_some());
+        s.draw(&name("pointed at"));
+        for _ in 0..12 {
+            s.app.on_wheel(x, y, 1.0, false, false);
+        }
+        s.settle();
+        assert!(s.app.atlas.clusters.len() > piles);
+        look(&mut s, &name("city"));
+        for _ in 0..11 {
+            s.app.on_wheel(x, y, 1.0, false, false);
+        }
+        s.settle();
+        look(&mut s, &name("streets"));
+
+        // It follows the pointer.
+        let before = s.app.atlas.view;
+        let (cx, cy) = (area.x + 30.0, area.y + 40.0);
+        drag(&mut s, &[(cx, cy), (cx + 40.0, cy), (cx + 120.0, cy + 10.0)]);
+        assert!(s.app.atlas.view.x < before.x && s.app.browsing);
+
+        s.click(Id::MapAll);
+        assert_eq!(s.app.atlas.clusters.len(), piles);
+        s.app.act(Action::ZoomStep(2.0));
+        s.settle();
+        s.app.act(Action::Go(1));
+        s.settle();
+        s.app.act(Action::Fit);
+        s.settle();
+
+        // A pile opens as a gallery of its own, a side button leads back.
+        let n = most(&s);
+        let many = s.app.atlas.clusters[n].files.len();
+        let (x, y) = s.app.pin(n).center();
+        s.app.on_mouse_move(x, y);
+        s.app.on_mouse_down(x, y);
+        s.app.on_mouse_up(x, y);
+        s.wait(|a| a.gallery.loaded && a.gallery.files().len() == many);
+        s.settle();
+        assert!(s.app.layout.rect(Id::Sort).is_some());
+        look(&mut s, &name("pile"));
+        s.app.on_side_button(true);
+        s.wait(|a| !a.is_listing() && a.gallery.files().len() == there);
+        s.settle();
+        assert!(s.app.is_mapped());
+        s.app.on_side_button(false);
+        s.wait(|a| !a.is_listing() && a.gallery.files().len() == many);
+        s.app.act(Action::AllPeople);
+        s.wait(|a| !a.is_listing() && a.gallery.files().len() == there);
+        s.settle();
+
+        // One picture alone opens at once, and the panel leads back to its place.
+        let one = s.app.atlas.clusters.iter().position(|c| c.files.len() == 1).unwrap();
+        let (x, y) = s.app.pin(one).center();
+        s.app.on_mouse_move(x, y);
+        s.app.on_mouse_down(x, y);
+        s.app.on_mouse_up(x, y);
+        s.wait(|a| !a.browsing && a.picture().is_some());
+        s.app.on_side_button(true);
+        s.wait(|a| !a.is_listing());
+        s.settle();
+        assert!(s.app.is_mapped());
+
+        s.app.act(Action::MapOn);
+        s.wait(|a| !a.is_listing());
+        assert!(s.app.only == Only::Everything && s.app.settings().map == Some(false));
+    }
+}
+
+/// Lets the map arrive if there is one, see `MITE_MAP`.
+fn look(s: &mut Scene, name: &str) {
+    if std::env::var_os("MITE_MAP").is_some() {
+        let (mut last, mut had) = (Instant::now(), 0);
+        while last.elapsed() < Duration::from_millis(900) {
+            s.app.on_loaded();
+            s.app.step();
+            if s.app.atlas.pieces.len() != had {
+                (last, had) = (Instant::now(), s.app.atlas.pieces.len());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    s.draw(name);
 }

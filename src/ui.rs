@@ -1,14 +1,16 @@
 //! Window layout and hit testing. Pure code: no Win32, no drawing.
 
 mod editor;
+mod welcome;
 
 use crate::drawing::Tool;
 use crate::export::Format;
 use crate::gallery::PAD;
 use crate::meaning::Pace;
-use crate::settings::{Backdrop, Bars, Language, SCALES, TEXT_SCALES};
+use crate::settings::{Backdrop, Bars, FACES, Language, SCALES, Scheme, TEXT_SCALES};
 
 pub use editor::*;
+pub use welcome::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -149,6 +151,7 @@ pub enum Id {
     /// Makes the panel wider or narrower.
     PanelEdge,
     Backdrop(Backdrop),
+    Scheme(Scheme),
     /// A row with several small buttons to choose from, and these.
     Choice(Choice),
     Language(Language),
@@ -171,6 +174,12 @@ pub enum Id {
     Even,
     /// Whether to ask sites that codes lead to for their icon.
     SiteIcons,
+    MapOn,
+    /// Closer, farther, everything, and who has made the map.
+    MapIn,
+    MapOut,
+    MapAll,
+    MapCredit,
     /// Whether people on pictures are pointed out.
     FaceNames,
     /// Whether deleted files are gone for good.
@@ -243,6 +252,19 @@ pub enum Id {
     Scan(Pace),
     /// In a question: one more folder to be hidden.
     HideOther,
+    /// Which font texts are in.
+    Face(u8),
+    /// Whether the terms for the icons are accepted, and what these are.
+    Consent,
+    Terms,
+    /// Shows the window that welcomes people, and what is only in there: choosing
+    /// everything, or nothing at all; going back and on; one of the networks.
+    Welcome,
+    SetUp,
+    Usual,
+    Backward,
+    Onward,
+    Ahead(u8),
 }
 
 /// What a gallery shows of the files at a place.
@@ -250,31 +272,39 @@ pub enum Id {
 pub enum Tab {
     Photos,
     People,
+    Map,
     Alike,
 }
 
 impl Tab {
-    pub const ALL: [Self; 3] = [Self::Photos, Self::People, Self::Alike];
+    pub const ALL: [Self; 4] = [Self::Photos, Self::People, Self::Map, Self::Alike];
 }
 
 /// Settings with more than two values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Choice {
     Language,
+    Face,
     UiScale,
     TextScale,
+    Scheme,
     Scan,
 }
 
 impl Choice {
-    /// What the window looks like.
-    const ALL: [Self; 3] = [Self::Language, Self::UiScale, Self::TextScale];
+    /// Language and size of everything.
+    const ALL: [Self; 4] = [Self::Language, Self::Face, Self::UiScale, Self::TextScale];
 
-    fn values(self) -> Vec<Id> {
+    /// `faces` tells which fonts there are, a bit for each.
+    fn values(self, faces: u8) -> Vec<Id> {
         match self {
+            Self::Face => {
+                (0..FACES.len() as u8).filter(|f| faces & (1 << f) != 0).map(Id::Face).collect()
+            }
             Self::Language => Language::ALL.map(Id::Language).to_vec(),
             Self::UiScale => SCALES.map(Id::UiScale).to_vec(),
             Self::TextScale => TEXT_SCALES.map(Id::TextScale).to_vec(),
+            Self::Scheme => Scheme::ALL.map(Id::Scheme).to_vec(),
             Self::Scan => Pace::ALL.map(Id::Scan).to_vec(),
         }
     }
@@ -310,7 +340,8 @@ const BTN_W: f32 = 36.0;
 const BTN_H: f32 = 32.0;
 /// Buttons that belong together lie on a common plate, this far from its edge.
 pub const PLATE: f32 = 2.0;
-const PLATE_H: f32 = BTN_H + 2.0 * PLATE;
+/// Height of such a plate, and of the bars of a window in miniature.
+pub const PLATE_H: f32 = BTN_H + 2.0 * PLATE;
 /// Between two plates.
 const APART: f32 = 8.0;
 const ZOOM_W: f32 = 66.0;
@@ -382,7 +413,9 @@ pub struct Input {
     /// The pictures of one of them, who may be given a name.
     pub person: bool,
     /// Widths of the tabs above a gallery, and of the button beside them.
-    pub tabs_w: [f32; 3],
+    pub tabs_w: [f32; 4],
+    /// Pictures are on a map, with a note this wide on who has made it.
+    pub map: Option<f32>,
     pub spare_w: Option<f32>,
     /// Of the button that leads back to everybody.
     pub back_w: Option<f32>,
@@ -411,10 +444,14 @@ pub struct Input {
     /// The same for the one that saves a drawing.
     pub keep_w: f32,
     pub open_file_w: f32,
+    /// Which fonts there are, a bit for each.
+    pub faces: u8,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Layout {
+    /// Holds the buttons on the map.
+    pub map_plate: Option<Rect>,
     pub items: Vec<(Id, Rect)>,
     pub canvas: Rect,
     pub film: Option<Rect>,
@@ -465,6 +502,7 @@ pub struct Layout {
     /// The card with a question on it.
     pub question: Option<Rect>,
     pub edit: Option<EditLayout>,
+    pub welcome: Option<WelcomeLayout>,
 }
 
 /// The window for saving a picture in another format or size.
@@ -688,7 +726,12 @@ fn is_setting(id: Id) -> bool {
                 | Id::Language(_)
         )
         || matches!(id, Id::UiScale(_) | Id::TextScale(_) | Id::QuickDraw | Id::Stored)
-        || matches!(id, Id::Even | Id::SiteIcons | Id::Model(_) | Id::Scan(_) | Id::FindText)
+        || matches!(
+            id,
+            Id::Even | Id::SiteIcons | Id::MapOn | Id::Model(_) | Id::Scan(_) | Id::FindText
+        )
+        || matches!(id, Id::Face(_) | Id::Consent | Id::Terms | Id::Welcome | Id::Ahead(_))
+        || matches!(id, Id::Scheme(_))
 }
 
 pub fn layout(i: &Input) -> Layout {
@@ -890,8 +933,25 @@ pub fn layout(i: &Input) -> Layout {
         content.y += HEADER_H + TABS_H;
         content.h -= HEADER_H + TABS_H;
     }
+    if i.map.is_some() {
+        content = Rect::new(content.x + 7.0, content.y + 6.0, content.w - 14.0, content.h - 18.0);
+    }
     l.canvas = content;
     l.items.push((Id::Canvas, content));
+    if let Some(w) = i.map {
+        const AWAY: f32 = 14.0;
+        let ids = [Id::MapIn, Id::MapOut, Id::MapAll];
+        let h = 2.0 * PLATE + BTN_H * ids.len() as f32;
+        let (x, y) = (content.right() - AWAY - PLATE_H, content.bottom() - AWAY - h);
+        l.map_plate = Some(Rect::new(x, y, PLATE_H, h));
+        for (n, id) in ids.into_iter().enumerate() {
+            let y = y + PLATE + n as f32 * BTN_H;
+            l.items.push((id, Rect::new(x + PLATE, y, PLATE_H - 2.0 * PLATE, BTN_H)));
+        }
+        let w = w.min(content.w - PLATE_H - 3.0 * AWAY);
+        let y = content.bottom() - AWAY - 24.0;
+        l.items.push((Id::MapCredit, Rect::new(content.x + AWAY, y, w, 24.0)));
+    }
     if let Some(f) = l.film {
         // On the upper edge, in the free space below the picture and a little beyond.
         let grip = Rect::new(f.right() - GRIP_EDGE - GRIP.0, f.y - GRIP.1, GRIP.0, GRIP.1);
@@ -1072,6 +1132,7 @@ fn panel_buttons(l: &mut Layout, panel: Rect, copies: &[Id]) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     Interface,
+    Icons,
     Backdrop,
     Bars,
     Viewing,
@@ -1091,14 +1152,20 @@ fn settings(l: &mut Layout, panel: Rect, i: &Input) {
         (0..i.excluded.min(255)).map(|n| (Id::Include(n as u8), LOW)).collect();
     hidden.push((Id::Exclude, 38.0));
     let models = 0..crate::fetch::Brain::ALL.len();
-    let mut models: Vec<_> = models.map(|n| (Id::Model(n as u8), LOW)).collect();
+    let mut models: Vec<_> = models.map(|n| (Id::Model(n as u8), MODEL_H)).collect();
     models.push((Id::FindText, LOW));
     if i.scan {
         models.push((Id::Choice(Choice::Scan), 68.0));
     }
+    let mut looks: Vec<_> =
+        Choice::ALL.iter().map(|c| (Id::Choice(*c), choice_h(*c, i.faces, 26.0))).collect();
+    looks.push((Id::Welcome, 38.0));
+    let mut backdrops = vec![(Id::Choice(Choice::Scheme), choice_h(Choice::Scheme, i.faces, 26.0))];
+    backdrops.extend(Backdrop::ALL.map(|b| (Id::Backdrop(b), TALL)));
     let mut sections = vec![
-        (Section::Interface, Choice::ALL.map(|c| (Id::Choice(c), 68.0)).to_vec()),
-        (Section::Backdrop, Backdrop::ALL.map(|b| (Id::Backdrop(b), TALL)).to_vec()),
+        (Section::Interface, looks),
+        (Section::Icons, vec![(Id::Consent, LOW)]),
+        (Section::Backdrop, backdrops),
         (Section::Bars, Bars::ALL.map(|b| (Id::Bars(b), TALL)).to_vec()),
         (
             Section::Viewing,
@@ -1108,6 +1175,7 @@ fn settings(l: &mut Layout, panel: Rect, i: &Input) {
                 (Id::Rounded, LOW),
                 (Id::QuickDraw, LOW),
                 (Id::SiteIcons, LOW),
+                (Id::MapOn, LOW),
                 (Id::FaceNames, LOW),
                 (Id::IconSide, 62.0),
             ],
@@ -1142,12 +1210,7 @@ fn settings(l: &mut Layout, panel: Rect, i: &Input) {
                 _ => (id, row),
             });
             if let Id::Choice(choice) = id {
-                let values = choice.values();
-                let one = (row.w - 2.0 * 10.0 + 4.0) / values.len() as f32;
-                for (n, value) in values.into_iter().enumerate() {
-                    let x = row.x + 10.0 + n as f32 * one;
-                    l.items.push((value, Rect::new(x, y + 33.0, one - 4.0, 26.0)));
-                }
+                choices(l, choice, row, i.faces, 26.0);
             }
             y += h + SPACE;
         }
@@ -1155,6 +1218,30 @@ fn settings(l: &mut Layout, panel: Rect, i: &Input) {
     let y = top + all.max(area.h) - 30.0;
     l.items.push((Id::Credit, Rect::new(panel.right() - 144.0, y, 130.0, 24.0)));
     l.settings = Some(area);
+}
+
+/// Height of a row about a network. Its name needs the whole width.
+const MODEL_H: f32 = 58.0;
+
+/// How many values of a choice are next to each other.
+const FACES_BESIDE: usize = 3;
+
+/// Height of a row with these choices, each as high as `h`.
+fn choice_h(choice: Choice, faces: u8, h: f32) -> f32 {
+    let beside = if choice == Choice::Face { FACES_BESIDE } else { usize::MAX };
+    let lines = choice.values(faces).len().div_ceil(beside).max(1) as f32;
+    42.0 + lines * h + (lines - 1.0) * 4.0
+}
+
+/// The buttons in such a row.
+fn choices(l: &mut Layout, choice: Choice, row: Rect, faces: u8, h: f32) {
+    let values = choice.values(faces);
+    let beside = if choice == Choice::Face { FACES_BESIDE } else { values.len() };
+    let one = (row.w - 2.0 * 10.0 + 4.0) / beside as f32;
+    for (n, value) in values.into_iter().enumerate() {
+        let (x, y) = ((n % beside) as f32 * one, (n / beside) as f32 * (h + 4.0));
+        l.items.push((value, Rect::new(row.x + 10.0 + x, row.y + 33.0 + y, one - 4.0, h)));
+    }
 }
 
 /// The line in the row of the default volume, and of the size of icons.
@@ -1417,7 +1504,8 @@ mod tests {
             alike: false,
             people: false,
             person: false,
-            tabs_w: [90.0, 100.0, 120.0],
+            tabs_w: [90.0, 100.0, 95.0, 120.0],
+            map: None,
             spare_w: None,
             back_w: None,
             subfolders_w: None,
@@ -1434,6 +1522,7 @@ mod tests {
             edit_w: 110.0,
             keep_w: 124.0,
             open_file_w: 160.0,
+            faces: 0b111111,
         }
     }
 
@@ -1519,11 +1608,11 @@ mod tests {
 
     #[test]
     fn settings_can_all_be_reached() {
-        for h in [MIN_H, 600.0, 2400.0] {
+        for h in [MIN_H, 600.0, 2900.0] {
             let i = Input { settings: true, ..input(1000.0, h) };
             let l = layout(&i);
             let area = l.settings.unwrap();
-            assert_eq!(l.settings_room == 0.0, h == 2400.0);
+            assert_eq!(l.settings_room == 0.0, h == 2900.0);
             // What is scrolled away does not take clicks.
             let single = |id| is_setting(id) && !matches!(id, Id::Choice(_));
             for (id, r) in l.items.iter().filter(|(id, _)| single(*id)) {
@@ -1769,7 +1858,7 @@ mod tests {
             let l = layout(&Input { settings: true, text, ..input(MIN_W, 1500.0) });
             for choice in Choice::ALL {
                 let row = l.rect(Id::Choice(choice)).unwrap();
-                for id in choice.values() {
+                for id in choice.values(0b111111) {
                     let r = l.rect(id).unwrap();
                     assert!(r.x > row.x && r.right() < row.right() && r.bottom() < row.bottom());
                     assert_eq!(l.hit(r.center().0, r.center().1), Some(id));

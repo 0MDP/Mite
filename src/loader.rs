@@ -21,8 +21,10 @@ use crate::export::{self, Plan, Ready, Sample};
 use crate::fetch::{self, Brain, Progress};
 use crate::folder::{self, Entry};
 use crate::loudness;
+use crate::map::source::{Got, Tiles};
 use crate::meaning::Pace;
 use crate::people;
+use crate::places::Places;
 use crate::remembered;
 use crate::rescue::{self, Rescued};
 use crate::search::{self, Engine};
@@ -173,7 +175,7 @@ pub enum Done {
     Gallery {
         query: Query,
         known: Known,
-        list: Listing,
+        list: Box<Listing>,
         aspects: Vec<f32>,
         /// This is what was found the last time.
         old: bool,
@@ -194,6 +196,8 @@ pub enum Done {
     Moving(PathBuf, i32, Vec<Frame>),
     /// For the editor.
     Studio(Made),
+    /// A piece of the map.
+    Tile(Got),
     Fetch(Brain, Progress),
 }
 
@@ -239,6 +243,7 @@ struct Shared {
     sizes: Mutex<Option<Sizes>>,
     /// The longer sides of pictures, in pixels.
     sides: Mutex<Option<Sizes>>,
+    places: Mutex<Option<Places>>,
     /// Started when a picture is edited for the first time.
     studio: OnceLock<Studio>,
     done: Mutex<Vec<Done>>,
@@ -255,7 +260,11 @@ impl Shared {
             Job::Moving(..) => &self.moving,
             Job::Sizes(..) | Job::Remember(_) => &self.slow,
             Job::Loudness(_) => &self.sound,
-            Job::Gallery(query) if query.by.any() || query.only != Only::Everything => &self.looks,
+            Job::Gallery(query) => match query.only {
+                Only::Everything if !query.by.any() => &self.work,
+                Only::Map | Only::Around(_) => &self.work,
+                _ => &self.looks,
+            },
             Job::Look(..)
             | Job::StopLooking
             | Job::Name(..)
@@ -314,6 +323,7 @@ impl Loader {
             looks: Queue::default(),
             sizes: Mutex::default(),
             sides: Mutex::default(),
+            places: Mutex::default(),
             studio: OnceLock::new(),
             done: Mutex::default(),
             hwnd: AtomicIsize::new(0),
@@ -507,6 +517,16 @@ impl Loader {
             })
         };
         self.0.studio.get_or_init(start).clone()
+    }
+
+    /// Where the map comes from.
+    pub fn tiles(&self) -> Tiles {
+        let s = Arc::downgrade(&self.0);
+        Tiles::new(move |got| {
+            if let Some(s) = s.upgrade() {
+                s.finish(Done::Tile(got));
+            }
+        })
     }
 
     /// Only what was read with this number is still of interest.
@@ -716,9 +736,21 @@ fn gallery(shared: &Shared, query: Query, known: Known, mut hits: Hits, old: boo
     if !query.how.shows(SMALL) {
         hits.small = small(shared, &query, &known.0);
     }
+    if query.only == Only::Map {
+        let shown = |e: &&Entry| {
+            query.how.shows(&e.extension()) && !hits.small.contains(e.path.as_ref() as &Path)
+        };
+        let files: Vec<&Entry> = query.files(&known.0).filter(shown).collect();
+        let count = files.len();
+        let mut places = shared.places.lock().unwrap();
+        let spots = places.get_or_insert_with(Places::open).of(&files);
+        let all = files.into_iter().zip(spots);
+        hits.spots = all.filter_map(|(e, spot)| Some((e.path.to_path_buf(), spot?))).collect();
+        hits.placeless = count - hits.spots.len();
+    }
     let list = query.arrange(&known.0, &hits);
     let aspects = proportions(shared, &list.files, 0..MEASURED_FIRST);
-    Done::Gallery { query, known, list, aspects, old }
+    Done::Gallery { query, known, list: Box::new(list), aspects, old }
 }
 
 /// Those of the pictures that are only icons.

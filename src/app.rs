@@ -6,6 +6,7 @@
 //! back to our own window while they run.
 
 mod address;
+mod atlas;
 mod board;
 mod deletion;
 mod editor;
@@ -16,11 +17,13 @@ mod people;
 mod reading;
 mod seeing;
 mod waiting;
+mod welcome;
 
 use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
@@ -40,6 +43,7 @@ use crate::folder::{self, Entry};
 use crate::gallery::{Gallery, Look, SIZE, SIZES};
 use crate::gfx::{Font, Gfx, Icon, Symbol, Texture};
 use crate::i18n::{Strings, strings};
+use crate::icons::{self, Pack};
 use crate::loader::{Done, Job, Loader, MOVING_THREADS, THUMBS, TINY};
 use crate::meaning::Pace;
 use crate::ocr::Spot;
@@ -48,7 +52,7 @@ use crate::people::Person;
 use crate::search::Engine;
 use crate::seeker::Sight;
 use crate::seeker::{Scan, Senses};
-use crate::settings::{Backdrop, Bars, Language, Repeat, Settings};
+use crate::settings::{Backdrop, Bars, Language, Repeat, Scheme, Settings};
 use crate::shell::Locale;
 use crate::sound::{BANDS, Bands};
 use crate::strip::Strip;
@@ -57,13 +61,14 @@ use crate::video::Player;
 use crate::view::{self, Stage, View};
 use crate::{shell, sizes};
 pub use address::{MAX_RECENT, shortened};
+use atlas::Atlas;
 pub use board::{Board, INKS, TRAIL, Trail, rainbow};
 pub use deletion::{About, FINDERS, NETWORKS, Question};
 pub use editor::{Aspect, Control, EditCursor, Editor, Hold};
 pub use export::{Export, PERCENTS, Step};
 #[cfg(test)]
 pub use info::Does;
-pub use info::{Block, INFO_TOP};
+pub use info::{Block, INFO_TOP, Info, SAMPLE_BYTES, SAMPLE_SIZE};
 use outside::Tv;
 use waiting::{Batch, Fetching};
 
@@ -71,6 +76,7 @@ pub use reading::{TextScan, model_rows};
 pub use seeing::Offered;
 
 pub use waiting::Notice;
+pub use welcome::{ICONS8, Welcome};
 
 /// Pictures decoded ahead on either side of the current one.
 const PREFETCH: usize = 2;
@@ -141,10 +147,12 @@ pub enum Timer {
     News,
     /// The sign for work in the background turns.
     Spin,
+    /// Ask for the map again.
+    Map,
 }
 
 impl Timer {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Animation,
         Self::Slide,
         Self::Tip,
@@ -159,6 +167,7 @@ impl Timer {
         Self::Name,
         Self::News,
         Self::Spin,
+        Self::Map,
     ];
 }
 
@@ -188,6 +197,10 @@ pub enum Effect {
     /// Write a file, and tell `on_saved`.
     Save(shell::Save),
     SaveSettings,
+    /// Deletes the icons, and says so if that does not work.
+    DropIcons {
+        tell: bool,
+    },
     Edit(PathBuf),
     Print(PathBuf),
     Share(PathBuf),
@@ -198,6 +211,10 @@ pub enum Effect {
     OpenWith(IAssocHandler, PathBuf),
     OpenWithDialog(PathBuf),
     Backdrop(Backdrop),
+    /// What Windows draws around the window, and Mica.
+    Frame {
+        dark: bool,
+    },
     CopyText(String, &'static str),
     /// Give the text on the clipboard to `type_text`.
     Paste,
@@ -353,6 +370,12 @@ pub enum Action {
     Even,
     /// Icons of the sites that codes lead to.
     SiteIcons,
+    MapOn,
+    /// Opens the page of those who have made the map.
+    MapCredit,
+    /// Opens the pictures at one place of the map, or brings them closer.
+    OpenPin(usize),
+    NearPin(usize),
     /// Goes where the code under the pointer leads.
     OpenCode,
     /// Shows all pictures of the person the pointer is at.
@@ -375,6 +398,18 @@ pub enum Action {
     Include(u8),
     /// Opens the page of those who drew the icons.
     Credit,
+    Terms,
+    /// Which font texts are in.
+    Face(u8),
+    /// The terms for the icons are accepted, or not any more.
+    Consent,
+    /// Shows the window that welcomes people; what follows is only in there.
+    Welcome,
+    SetUp,
+    Usual,
+    Backward,
+    Onward,
+    Ahead(u8),
     SortBy(Sort),
     Descending(bool),
     GroupBy(Group),
@@ -399,6 +434,7 @@ pub enum Action {
     Info,
     Ocr,
     Settings,
+    Scheme(Scheme),
     Backdrop(Backdrop),
     Language(Language),
     /// In percent.
@@ -512,6 +548,10 @@ pub struct Menu {
 
 /// Their licence asks for a link in the application.
 pub const ICONS_BY: &str = "https://icons8.com";
+/// Who has made the map, as they want it to be said.
+pub const MAP_CREDIT: &str = "OpenFreeMap © OpenMapTiles, OpenStreetMap";
+const MAP_TERMS: &str = "https://www.openstreetmap.org/copyright";
+pub const ICON_TERMS: &str = "https://icons8.com/license";
 pub const ISSUES: &str = "https://github.com/0MDP/Mite/issues";
 
 pub const MENU_ROW: f32 = 36.0;
@@ -593,6 +633,13 @@ enum Drag {
     },
     Picture {
         from: (f32, f32),
+    },
+    /// The map: where the pointer was and when, and how fast it goes.
+    Map {
+        last: (f32, f32),
+        when: Instant,
+        pace: (f32, f32),
+        moved: bool,
     },
     Slider,
     /// Holds the scroll bar's thumb this far from its left end.
@@ -693,6 +740,7 @@ pub struct App {
     pub loader: Loader,
     pub s: &'static Strings,
     pub theme: Theme,
+    pub scheme: Scheme,
     pub backdrop: Backdrop,
     /// Client size in pixels, and pixels per layout unit.
     pub size: (u32, u32),
@@ -902,6 +950,17 @@ pub struct App {
     fetch_next: VecDeque<Brain>,
     news: Option<Notice>,
     pub quick_draw: bool,
+    /// What is asked the first time.
+    pub welcome: Option<Welcome>,
+    /// Which font texts are in, and which there are, a bit for each.
+    pub face: u8,
+    pub faces: u8,
+    /// Whether the terms for the icons are accepted, and the icons.
+    pub icons: Option<bool>,
+    /// Whether a map may be downloaded, and the map.
+    pub map: Option<bool>,
+    pub atlas: Atlas,
+    pub pack: Option<Rc<Pack>>,
     /// Bytes of the originals, and which networks there are.
     pub stored: u64,
     pub models: [bool; Brain::ALL.len()],
@@ -942,12 +1001,20 @@ impl App {
             loader,
             s,
             theme,
+            scheme: settings.scheme,
             backdrop: settings.backdrop,
             size: (0, 0),
             scale: 1.0,
             dpi: 1.0,
             ui_scale: settings.ui_scale,
             text_scale: settings.text_scale,
+            welcome: None,
+            face: settings.face,
+            faces: 1,
+            icons: settings.icons,
+            map: settings.map,
+            atlas: Atlas::default(),
+            pack: (settings.icons != Some(false)).then(|| icons::load(Symbol::COUNT)).flatten(),
             language: settings.language,
             locale: Locale::new(settings.language.locale()),
             layout: Layout::default(),
@@ -1099,7 +1166,10 @@ impl App {
             slideshow: false,
             last_frame: None,
             dirty: true,
-            effects: Vec::new(),
+            // An update has brought them along again.
+            effects: Vec::from_iter(
+                (settings.icons == Some(false)).then_some(Effect::DropIcons { tell: false }),
+            ),
         }
     }
 
@@ -1109,10 +1179,14 @@ impl App {
             window: None,
             maximized: false,
             filmstrip: self.filmstrip,
+            scheme: self.scheme,
             backdrop: self.backdrop,
             language: self.language,
             ui_scale: self.ui_scale,
             text_scale: self.text_scale,
+            face: self.face,
+            icons: self.icons,
+            map: self.map,
             how: self.how.clone(),
             look: self.look,
             film_h: self.film_h,
@@ -1165,11 +1239,16 @@ impl App {
 
     /// Everything can be larger or smaller than Windows asks for, but never so
     /// large that the buttons had no room any more.
-    fn rescale(&mut self) {
+    pub(super) fn rescale(&mut self) {
         let wanted = self.dpi * f32::from(self.ui_scale) / 100.0;
         let (w, h) = self.size;
         let room = (w as f32 / ui::MIN_W).min(h as f32 / ui::MIN_H);
         self.scale = wanted.min(room.max(self.dpi));
+        let zoom = ui::welcome_zoom(self.width(), self.height());
+        if let Some(w) = &mut self.welcome {
+            w.zoom = zoom;
+            self.scale *= zoom;
+        }
     }
 
     fn set_ui_scale(&mut self, percent: u8) {
@@ -1222,7 +1301,7 @@ impl App {
     pub fn relayout(&mut self) {
         let film_before = self.layout.film;
         self.strip = self.fill_strip();
-        let editor = self.editor_layout();
+        let editor = self.welcome_layout().or_else(|| self.editor_layout());
         let label = |text: &str, extra: f32| {
             self.gfx.as_ref().map_or(80.0, |g| g.text_width(text, Font::Body)) + extra
         };
@@ -1260,7 +1339,12 @@ impl App {
                 floating: self.bars == Bars::Floating,
                 tray_hidden: self.tray_hidden,
                 gallery: self.browsing,
-                timeline: self.gallery.list.marks.len() > 1,
+                timeline: self.gallery.list.marks.len() > 1 && !self.is_mapped(),
+                map: (self.is_mapped() && !self.gallery.is_empty())
+                    .then(|| {
+                        self.gfx.as_ref().map_or(240.0, |g| g.text_width(MAP_CREDIT, Font::Caption))
+                    })
+                    .map(|w| w + 20.0),
                 video: self.is_video(),
                 player: self.video.is_some() && (self.picture().is_some() || self.only_sound),
                 only_sound: self.only_sound,
@@ -1275,11 +1359,11 @@ impl App {
                     && self.gallery.is_empty()
                     && self.how.search.is_empty()
                     && self.only == Only::Everything,
-                alike: !matches!(self.only, Only::Everything | Only::Person(_)),
-                people: matches!(self.only, Only::People(_)),
+                alike: !matches!(self.only, Only::Everything | Only::Person(_) | Only::Around(_)),
+                people: matches!(self.only, Only::People(_) | Only::Map),
                 back_w: self.back_label().map(|text| label(text, 48.0)),
                 person: self.person().is_some(),
-                tabs_w: [self.s.tab_photos, self.s.tab_people, self.s.tab_alike]
+                tabs_w: [self.s.tab_photos, self.s.tab_people, self.s.tab_map, self.s.tab_alike]
                     .map(|name| label(name, 50.0)),
                 spare_w: self.spare_label().map(|text| label(&text, 28.0)),
                 // As wide in every state, so that it stays under the pointer.
@@ -1293,6 +1377,7 @@ impl App {
                 edit_w: label(self.s.edit, 48.0),
                 keep_w: label(self.s.save, 48.0),
                 open_file_w: label(self.s.open_file, 56.0),
+                faces: self.faces,
             })
         };
         if let Some(n) = self.notice().filter(|_| !self.fullscreen) {
@@ -1315,7 +1400,7 @@ impl App {
         self.arrange_passages();
         self.settings_scroll = self.settings_scroll.min(self.layout.settings_room);
         self.dirty = true;
-        if self.editor.is_some() {
+        if self.editor.is_some() && self.welcome.is_none() {
             return self.fit_editor();
         }
         if self.browsing {
@@ -1419,6 +1504,7 @@ impl App {
 
     fn arrange_gallery(&mut self, hold: Option<usize>) {
         self.gallery.arrange(self.layout.canvas, self.look, hold);
+        self.fit_map();
         self.layout.items.retain(|(id, _)| !matches!(id, Id::GalleryBar | Id::Crumb(_)));
         if let Some((bar, _)) = self.gallery.bar() {
             self.layout.items.push((Id::GalleryBar, bar));
@@ -1606,6 +1692,9 @@ impl App {
     /// Selects the picture one came from. If the gallery was `kept`, it stays as it
     /// was left, as long as that picture can be seen.
     fn find_current(&mut self, kept: bool) {
+        if self.is_mapped() {
+            return self.on_spots();
+        }
         let current = self.current.as_ref();
         self.gallery.selected = current.and_then(|p| self.gallery.index_of(p));
         if let Some(i) = self.gallery.selected {
@@ -1737,7 +1826,7 @@ impl App {
         if self.browsing {
             self.adopt_aspects();
             self.relayout();
-            if first {
+            if first || self.is_mapped() {
                 self.find_current(false);
             }
             self.load();
@@ -2225,6 +2314,9 @@ impl App {
 
     /// Commands that mean something else while the gallery is shown.
     fn act_in_gallery(&mut self, action: Action) {
+        if self.is_mapped() && self.act_on_map(&action) {
+            return;
+        }
         if !matches!(action, Action::Search | Action::ClearSearch | Action::ZoomStep(_)) {
             self.stop_typing();
         }
@@ -2396,7 +2488,8 @@ impl App {
             self.prepared.push(old);
         }
         let failed = self.current.as_ref().is_some_and(|p| self.errors.contains_key(p));
-        let play = self.is_video() && self.can_play && !failed && !self.browsing;
+        let still = self.browsing || self.welcome.is_some();
+        let play = self.is_video() && self.can_play && !failed && !still;
         let ready = self.prepared.iter().position(|p| self.current.as_ref() == Some(&p.path));
         if let Some(i) = ready.filter(|_| play) {
             let mut player = self.prepared.swap_remove(i);
@@ -2760,6 +2853,9 @@ impl App {
             }
             self.cast_seek();
         }
+        if let Some(Drag::Map { when, pace, moved, .. }) = drag {
+            self.release_map(pace, when, moved);
+        }
         if let Some(Drag::FilmGrip { moved: false, .. }) = drag {
             // Only a click: up as far as possible, or back.
             let usual = self.film_height() > ui::FILM_H + 2.0;
@@ -2830,6 +2926,9 @@ impl App {
     /// What is visible comes first, then a screen of thumbnails around it.
     fn load_gallery(&mut self) {
         self.scrolled = false;
+        if self.is_mapped() {
+            return self.load_map();
+        }
         let g = &self.gallery;
         let seen = g.visible(g.target);
         // On the way to somewhere else, what lies around is not worth it.
@@ -3105,7 +3204,7 @@ impl App {
                     } else {
                         self.pending.remove(&Job::Gallery(query.clone()));
                     }
-                    self.on_gallery(query, known, list, aspects);
+                    self.on_gallery(query, known, *list, aspects);
                 }
                 Done::Inside(dir, folders) => {
                     self.pending.remove(&Job::Inside(dir.clone()));
@@ -3127,6 +3226,7 @@ impl App {
                 Done::Encode(plan, sample) => self.on_encoded(plan, sample),
                 Done::Rescue(path, found) => self.on_rescued(path, found),
                 Done::Studio(made) => self.on_studio(made),
+                Done::Tile(got) => self.on_tile(got),
                 Done::Fetch(brain, progress) => self.on_fetch(brain, progress),
                 Done::Copy(path, turns, pixels) => {
                     self.pending.remove(&Job::Copy(path.clone(), turns));
@@ -3347,6 +3447,9 @@ impl App {
     /// are still known and loading the others again.
     pub fn set_renderer(&mut self, g: Gfx) {
         g.scale_text(f32::from(self.text_scale) / 100.0);
+        g.use_face(self.face);
+        g.use_icons(self.pack.clone());
+        self.faces = g.faces();
         self.redo_export();
         for (path, mut p) in std::mem::take(&mut self.pictures) {
             if let Some(t) = g.adopt(p.texture) {
@@ -3381,6 +3484,8 @@ impl App {
         }
         self.gfx = Some(g);
         self.redo_rescued();
+        self.redo_welcome();
+        self.redo_map();
         self.redo_editor();
         // Its frames belong to the renderer that is gone.
         self.forget_prepared();
@@ -3472,6 +3577,7 @@ impl App {
             }
             Timer::Moving => self.move_on(),
             Timer::Spin => self.turn(),
+            Timer::Map => self.ask_for_tiles_again(),
             Timer::Caret if self.typing() => {
                 self.caret = !self.caret;
                 self.effects.push(Effect::SetTimer(Timer::Caret, BLINK));
@@ -3547,6 +3653,8 @@ impl App {
         moving |= self.step_live(dt);
         moving |= self.step_laser();
         moving |= self.step_editor(dt);
+        moving |= self.step_welcome(dt);
+        moving |= self.step_map(dt);
         if self.scrolled && self.browsing {
             self.load();
         }
@@ -3630,7 +3738,11 @@ impl App {
     }
 
     /// The picture or the person that lights up under the pointer.
-    fn lit_at(&self) -> Option<usize> {
+    pub fn lit_at(&self) -> Option<usize> {
+        if self.is_mapped() {
+            let (x, y) = self.mouse.filter(|_| self.hover == Some(Id::Canvas))?;
+            return self.pin_at(x, y);
+        }
         if !matches!(self.only, Only::People(_)) || !self.browsing {
             return self.pointed_at();
         }
@@ -3682,6 +3794,7 @@ impl App {
                 self.dirty = true;
                 return;
             }
+            Some(Drag::Map { .. }) => return self.drag_map((x, y)),
             Some(Drag::Draw { .. }) => return self.draw_to((x, y)),
             Some(Drag::Edit(_)) => return self.move_in_editor((x, y)),
             Some(Drag::Thickness) => return self.thickness_to(x),
@@ -3863,6 +3976,7 @@ impl App {
             return self.press_in_editor(hit, (x, y));
         }
         match hit {
+            Some(Id::Canvas) if self.is_mapped() => self.press_map((x, y)),
             Some(Id::Canvas) if self.browsing => {
                 self.pressed_item = self.item_at(x, y);
                 if let Some(Item::Picture(from)) = self.pressed_item.filter(|_| self.shift) {
@@ -4023,6 +4137,10 @@ impl App {
         if self.pick_typed_word(x, y) {
             return;
         }
+        let on_map = self.is_mapped() && self.hit(x, y) == Some(Id::Canvas);
+        if on_map && self.menu.is_none() && self.pin_at(x, y).is_none() {
+            return self.zoom_map(1.0, Some((x, y)));
+        }
         // The second press of a quick series on a button is an ordinary press.
         let on_canvas = self.layout.hit(x, y) == Some(Id::Canvas);
         if self.menu.is_some() || self.browsing || !on_canvas || self.board.open {
@@ -4101,6 +4219,10 @@ impl App {
                 self.text_scroll = (self.text_scroll - ticks * 60.0).clamp(0.0, self.text_room());
             }
             Some(Id::Volume | Id::Mute) => self.act(Action::Louder(ticks * 0.05)),
+            Some(Id::Canvas) if self.is_mapped() => {
+                self.zoom_map(f64::from(ticks) * 0.5, Some((x, y)));
+            }
+            _ if self.is_mapped() => {}
             _ if self.browsing && ctrl => {
                 self.zoom_gallery(self.look.size * GALLERY_ZOOM.powf(ticks), Some((x, y)));
             }
@@ -4295,6 +4417,11 @@ impl App {
             Id::Want(n) => Action::Want(n),
             Id::Even => Action::Even,
             Id::SiteIcons => Action::SiteIcons,
+            Id::MapOn => Action::MapOn,
+            Id::MapIn => Action::ZoomStep(2.0),
+            Id::MapOut => Action::ZoomStep(0.5),
+            Id::MapAll => Action::Fit,
+            Id::MapCredit => Action::MapCredit,
             Id::CodeCard => Action::OpenCode,
             Id::FaceCard => Action::OpenFace,
             Id::AllPeople => Action::AllPeople,
@@ -4335,6 +4462,15 @@ impl App {
             Id::Exclude => Action::Exclude,
             Id::Include(n) => Action::Include(n),
             Id::Credit => Action::Credit,
+            Id::Terms => Action::Terms,
+            Id::Face(n) => Action::Face(n),
+            Id::Consent => Action::Consent,
+            Id::Welcome => Action::Welcome,
+            Id::SetUp => Action::SetUp,
+            Id::Usual => Action::Usual,
+            Id::Backward => Action::Backward,
+            Id::Onward => Action::Onward,
+            Id::Ahead(n) => Action::Ahead(n),
             Id::Formats => Action::FormatMenu,
             Id::Sort => Action::SortMenu,
             Id::Group => Action::GroupMenu,
@@ -4367,6 +4503,7 @@ impl App {
             Id::OpenFile => Action::OpenFile,
             Id::PanelClose => Action::ClosePanel,
             Id::PanelCopy => Action::CopyAllText,
+            Id::Scheme(scheme) => Action::Scheme(scheme),
             Id::Backdrop(b) => Action::Backdrop(b),
             Id::Language(l) => Action::Language(l),
             Id::UiScale(p) => Action::UiScale(p),
@@ -4409,6 +4546,9 @@ impl App {
     /// the pictures of one of them, are steps on that way.
     pub fn on_side_button(&mut self, back: bool) {
         self.menu = None;
+        if self.welcome.is_some() {
+            return self.act(if back { Action::Backward } else { Action::Onward });
+        }
         if self.editor.is_some() {
             return self.act(if back { Action::Undo } else { Action::Redo });
         }
@@ -4444,7 +4584,10 @@ impl App {
                 _ => return,
             }
         }
-        if self.editor.is_some() {
+        if self.welcome.is_some() && self.act_in_welcome(action) {
+            return;
+        }
+        if self.editor.is_some() && self.welcome.is_none() {
             return self.act_in_editor(action);
         }
         // First the commands that make sense without a picture.
@@ -4463,7 +4606,16 @@ impl App {
             }
             Action::OpenCode => return self.open_code(),
             Action::OpenFace => return self.open_face(),
-            Action::AllPeople => return self.set_only(Only::People(false)),
+            Action::AllPeople => {
+                self.go_above();
+                return;
+            }
+            Action::MapOn => return self.switch_map(),
+            Action::MapCredit => {
+                return self.effects.push(Effect::OpenLink(MAP_TERMS.to_owned()));
+            }
+            Action::OpenPin(n) => return self.open_pin(n),
+            Action::NearPin(n) => return self.approach_pin(n),
             Action::ShowPerson(id) => return self.show_person_with(id),
             Action::HidePerson(id, hidden) => return self.hide_person(id, hidden),
             Action::FaceNames => {
@@ -4490,6 +4642,7 @@ impl App {
             Action::Close => return self.effects.push(Effect::Close),
             Action::Escape => return self.escape(),
             Action::MoreMenu => return self.more_menu(),
+            Action::Scheme(scheme) => return self.set_scheme(scheme),
             Action::Backdrop(b) => return self.effects.push(Effect::Backdrop(b)),
             Action::Language(language) => return self.set_language(language),
             Action::UiScale(percent) => return self.set_ui_scale(percent),
@@ -4540,6 +4693,7 @@ impl App {
             Action::Tab(Tab::Photos) => return self.set_only(Only::Everything),
             Action::Tab(Tab::Alike) => return self.show_alike(Only::Alike),
             Action::Tab(Tab::People) => return self.show_people(),
+            Action::Tab(Tab::Map) => return self.show_map(),
             Action::Spare if self.only == Only::People(false) => {
                 return self.set_only(Only::People(true));
             }
@@ -4557,6 +4711,12 @@ impl App {
             Action::On(deed) => return self.act_on(deed),
             Action::Export(_) => return,
             Action::Credit => return self.effects.push(Effect::OpenLink(ICONS_BY.to_owned())),
+            Action::Terms => return self.effects.push(Effect::OpenLink(ICON_TERMS.to_owned())),
+            Action::Face(face) => return self.set_face(face),
+            Action::Consent => return self.switch_icons(),
+            Action::Welcome => return self.start_welcome(),
+            Action::SetUp | Action::Usual | Action::Backward => return,
+            Action::Onward | Action::Ahead(_) => return,
             Action::Issues => return self.effects.push(Effect::OpenLink(ISSUES.to_owned())),
             Action::ClosePanel => {
                 self.panel = None;
@@ -4760,6 +4920,7 @@ impl App {
             | Action::Settings
             | Action::Home
             | Action::Crumb(_)
+            | Action::Scheme(_)
             | Action::Backdrop(_)
             | Action::Language(_)
             | Action::UiScale(_)
@@ -4777,6 +4938,15 @@ impl App {
             | Action::Exclude
             | Action::Include(_)
             | Action::Credit
+            | Action::Terms
+            | Action::Face(_)
+            | Action::Consent
+            | Action::Welcome
+            | Action::SetUp
+            | Action::Usual
+            | Action::Backward
+            | Action::Onward
+            | Action::Ahead(_)
             | Action::Issues
             | Action::On(_)
             | Action::NoticeStop
@@ -4799,6 +4969,10 @@ impl App {
             | Action::FaceNames
             | Action::ForGood
             | Action::SiteIcons
+            | Action::MapOn
+            | Action::MapCredit
+            | Action::OpenPin(_)
+            | Action::NearPin(_)
             | Action::Even
             | Action::Want(_)
             | Action::ApplyEdits
@@ -4829,7 +5003,7 @@ impl App {
         } else if self.panel.is_some() {
             self.act(Action::ClosePanel);
         } else if self.browsing && self.back_label().is_some() {
-            self.set_only(Only::People(false));
+            self.go_above();
         } else if self.browsing && self.only != Only::Everything {
             self.set_only(Only::Everything);
         } else if self.browsing {
@@ -4941,13 +5115,19 @@ impl App {
     /// thumbnail there, in the gallery or the filmstrip, or for a folder in the
     /// gallery.
     pub fn on_right_click(&mut self, x: f32, y: f32) {
-        if self.editor.is_some() {
+        if self.editor.is_some() || self.welcome.is_some() {
             return;
         }
         self.forget_name();
         self.menu = None;
         self.tip = None;
         self.dirty = true;
+        if self.is_mapped() && self.hit(x, y) == Some(Id::Canvas) {
+            if let Some(n) = self.pin_at(x, y) {
+                self.pin_menu(n, (x, y));
+            }
+            return;
+        }
         let (mut owner, mut folder) = (Id::Canvas, false);
         let path = match self.hit(x, y) {
             Some(Id::Canvas | Id::Prev | Id::Next) if !self.browsing => {
@@ -5529,7 +5709,11 @@ impl App {
             Id::Search if self.layout.search_compact => (s.search, "Ctrl+F"),
             Id::SearchClear => (s.clear_search, "Esc"),
             Id::Busy => (self.scan_title(), ""),
-            Id::AllPeople if self.layout.tabs_compact => (s.all_people, ""),
+            Id::AllPeople if self.layout.tabs_compact => (self.back_label()?, ""),
+            Id::MapIn => (s.zoom_in, "+"),
+            Id::MapOut => (s.zoom_out, "-"),
+            Id::MapAll => (s.show_all_pins, ""),
+            Id::Tab(Tab::Map) if self.layout.tabs_compact => (s.tab_map, ""),
             Id::Tab(Tab::Photos) if self.layout.tabs_compact => (s.tab_photos, ""),
             Id::Tab(Tab::People) if self.layout.tabs_compact => (s.tab_people, ""),
             Id::Tab(Tab::Alike) if self.layout.tabs_compact => (s.tab_alike, ""),
@@ -5582,8 +5766,18 @@ impl App {
         self.dirty = true;
     }
 
+    pub(super) fn set_scheme(&mut self, scheme: Scheme) {
+        if self.scheme != scheme {
+            self.scheme = scheme;
+            self.set_theme();
+            self.effects.push(Effect::Frame { dark: self.theme.dark });
+            self.effects.push(Effect::SaveSettings);
+        }
+    }
+
+    /// Takes on the colours of Windows, or those that were chosen instead.
     pub fn set_theme(&mut self) {
-        let dark = shell::dark_mode();
+        let dark = self.scheme.dark().unwrap_or_else(shell::dark_mode);
         self.theme = Theme { dark, accent: shell::accent(dark), ..self.theme };
         self.dirty = true;
     }

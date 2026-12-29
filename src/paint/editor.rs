@@ -705,16 +705,6 @@ impl App {
 
     // ---- Everywhere ----
 
-    /// The one that is most likely wanted.
-    fn main_button(&self, g: &Gfx, id: Id, name: &str) {
-        let (Some(r), t) = (self.layout.rect(id), &self.theme) else { return };
-        let v = if t.dark { 0.0 } else { 1.0 };
-        let ink = rgba(v, v, v, 0.92);
-        g.fill(r, PLATE_RADIUS, t.accent(1.0));
-        g.fill(r, PLATE_RADIUS, Color { a: 0.12 * self.glow_of(id), ..ink });
-        g.text(name, Font::Strong, r, Align::Center, ink);
-    }
-
     /// Tells how far a download is, or how it ended.
     pub(super) fn notice_card(&self, g: &Gfx) {
         let (Some(r), Some(n)) = (self.layout.rect(Id::Notice), self.notice()) else { return };

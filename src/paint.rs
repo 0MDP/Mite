@@ -1,6 +1,9 @@
 //! Draws the application state. Reads everything, changes nothing.
 
+mod atlas;
 mod editor;
+mod miniature;
+mod welcome;
 
 use windows::Win32::Graphics::Direct2D::{
     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
@@ -10,8 +13,8 @@ use windows::core::Interface;
 use windows_numerics::Matrix3x2;
 
 use crate::app::{
-    About, Action, App, Block, FINDERS, INFO_TOP, INKS, Menu, MenuItem, NETWORKS, PERCENTS, Panel,
-    TRAIL, TextScan, Trail, model_rows, rainbow, shortened, small_side_part,
+    About, Action, App, Block, FINDERS, INFO_TOP, INKS, Info, MAP_CREDIT, Menu, MenuItem, NETWORKS,
+    PERCENTS, Panel, TRAIL, TextScan, Trail, model_rows, rainbow, shortened, small_side_part,
 };
 use crate::catalog::{Heading, Only, Place};
 use crate::decode::Tones;
@@ -26,7 +29,7 @@ use crate::meaning::Pace;
 use crate::ocr::Slab;
 use crate::people::Person;
 use crate::seeker::Scan;
-use crate::settings::{Backdrop, Bars, Language, Repeat, SCALES, TEXT_SCALES};
+use crate::settings::{Backdrop, Bars, FACES, Language, Repeat, SCALES, Scheme, TEXT_SCALES};
 use crate::sound::{self, BANDS};
 use crate::ui::{self, Choice, Extra, Id, Rect, Section, Tab};
 use crate::{shell, view};
@@ -152,6 +155,9 @@ impl App {
             }
             self.video_bar(g);
             self.board(g);
+        } else if self.welcome.is_some() {
+            g.clear(if t.mica { rgba(0.0, 0.0, 0.0, 0.0) } else { t.background() });
+            self.welcome_window(g);
         } else if self.editor.is_some() {
             g.clear(if t.mica { rgba(0.0, 0.0, 0.0, 0.0) } else { t.background() });
             self.editor(g);
@@ -172,7 +178,11 @@ impl App {
                         None => g.soft_shades(&all),
                     }
                 }
-                self.gallery_view(g);
+                if self.is_mapped() {
+                    self.atlas_view(g);
+                } else {
+                    self.gallery_view(g);
+                }
                 self.gallery_bar(g);
                 self.gallery_header(g);
                 self.timeline(g);
@@ -601,6 +611,10 @@ impl App {
         let name = match (&self.gallery.place, self.crumbs.last()) {
             _ if person.is_some_and(|name| !name.is_empty()) => person.unwrap_or_default(),
             _ if person.is_some() => s.nameless,
+            _ if matches!(self.only, Only::Around(_)) => match &self.only {
+                Only::Around(these) if !these.0.0.is_empty() => &these.0.0,
+                _ => s.from_here,
+            },
             (Place::Folder(_) | Place::Near(_) | Place::Tree(_), Some(c)) => c.label.as_str(),
             _ => s.gallery,
         };
@@ -616,6 +630,12 @@ impl App {
                 true => format!("{}: {}", s.count_people, self.gallery.list.people.len()),
                 false => format!("{photos_name}: {photos}"),
             };
+            if self.only == Only::Map {
+                line = format!("{}: {photos}", s.count_on_map);
+                if self.gallery.list.placeless > 0 {
+                    line += &format!(", {}: {}", s.count_placeless, self.gallery.list.placeless);
+                }
+            }
             if videos > 0 && !searching {
                 line += &format!(", {}: {videos}", s.count_videos);
             }
@@ -669,11 +689,13 @@ impl App {
         let on = match self.only {
             Only::Everything => Tab::Photos,
             Only::People(_) | Only::Person(_) => Tab::People,
+            Only::Map | Only::Around(_) => Tab::Map,
             Only::Alike | Only::Like(_) => Tab::Alike,
         };
         for (tab, symbol, name) in [
             (Tab::Photos, Symbol::Photos, self.s.tab_photos),
             (Tab::People, Symbol::People, self.s.tab_people),
+            (Tab::Map, Symbol::Map, self.s.tab_map),
             (Tab::Alike, Symbol::Similar, self.s.tab_alike),
         ] {
             let Some(r) = self.layout.rect(Id::Tab(tab)) else { continue };
@@ -845,7 +867,6 @@ impl App {
 
     /// Minimize, maximize, close: each lights up in a colour of its own.
     fn caption_buttons(&self, g: &Gfx) {
-        const WIDTH: f32 = 1.7;
         let t = &self.theme;
         for (id, [red, green, blue]) in [
             (Id::Minimize, [0.86, 0.63, 0.17]),
@@ -855,32 +876,38 @@ impl App {
             let Some(r) = self.layout.rect(id) else { continue };
             let glow = self.glow_of(id);
             let k = if self.pressed == Some(id) && self.hover == Some(id) { 0.82 } else { 1.0 };
-            g.fill(r, 6.0, rgba(red * k, green * k, blue * k, glow));
+            let side = r.w / ui::CAPTION;
+            g.fill(r, 6.0 * side, rgba(red * k, green * k, blue * k, glow));
             // The icon turns dark on the colour.
             let v = if t.dark { 1.0 - glow } else { 0.0 };
             let c = rgba(v, v, v, 0.92 - 0.2 * glow);
 
-            let (x, y) = r.center();
-            match id {
-                Id::Minimize => g.lines(&[(x - 5.0, y), (x + 5.0, y)], WIDTH, c),
-                Id::Maximize if self.maximized => {
-                    g.stroke(Rect::new(x - 5.5, y - 2.5, 8.0, 8.0), 2.6, WIDTH, c);
-                    let (right, top) = (x + 4.7, y - 4.7);
-                    let back = [
-                        (x - 1.6, top),
-                        (right - 2.0, top),
-                        (right - 0.6, top + 0.6),
-                        (right, top + 2.0),
-                        (right, y + 1.6),
-                    ];
-                    g.lines(&back, WIDTH, c);
-                }
-                Id::Maximize => g.stroke(Rect::new(x - 5.5, y - 5.5, 11.0, 11.0), 3.2, WIDTH, c),
-                _ => {
-                    let d = 4.3;
-                    g.lines(&[(x - d, y - d), (x + d, y + d)], WIDTH, c);
-                    g.lines(&[(x + d, y - d), (x - d, y + d)], WIDTH, c);
-                }
+            g.scaled(side, r.center(), || self.caption_icon(g, id, r, self.maximized, c));
+        }
+    }
+
+    fn caption_icon(&self, g: &Gfx, id: Id, r: Rect, maximized: bool, c: Color) {
+        const WIDTH: f32 = 1.7;
+        let (x, y) = r.center();
+        match id {
+            Id::Minimize => g.lines(&[(x - 5.0, y), (x + 5.0, y)], WIDTH, c),
+            Id::Maximize if maximized => {
+                g.stroke(Rect::new(x - 5.5, y - 2.5, 8.0, 8.0), 2.6, WIDTH, c);
+                let (right, top) = (x + 4.7, y - 4.7);
+                let back = [
+                    (x - 1.6, top),
+                    (right - 2.0, top),
+                    (right - 0.6, top + 0.6),
+                    (right, top + 2.0),
+                    (right, y + 1.6),
+                ];
+                g.lines(&back, WIDTH, c);
+            }
+            Id::Maximize => g.stroke(Rect::new(x - 5.5, y - 5.5, 11.0, 11.0), 3.2, WIDTH, c),
+            _ => {
+                let d = 4.3;
+                g.lines(&[(x - d, y - d), (x + d, y + d)], WIDTH, c);
+                g.lines(&[(x + d, y - d), (x - d, y + d)], WIDTH, c);
             }
         }
     }
@@ -1243,6 +1270,10 @@ impl App {
                 let still = !self.gallery.loaded || self.unseen.left > 0;
                 Some(if still { self.s.looking_people } else { self.s.nobody })
             }
+            Only::Map if self.gallery.loaded => Some(self.s.no_places),
+            Only::Map => Some(self.s.looking_places),
+            Only::Around(_) if self.gallery.loaded => Some(self.s.no_places),
+            Only::Around(_) => Some(self.s.searching),
             _ if !self.gallery.loaded || self.unseen.left > 0 => Some(self.s.looking_alike),
             _ => Some(self.s.none_alike),
         };
@@ -1920,11 +1951,15 @@ impl App {
 
     fn settings_rows(&self, g: &Gfx, panel: Rect) {
         let (t, s) = (&self.theme, self.s);
-        let note = if self.wheel_leafs { s.wheel_leafs_note } else { s.wheel_zooms_note };
-        self.switch(g, Id::Wheel, self.wheel_leafs, s.wheel_leafs, note);
-        self.switch(g, Id::Shades, self.shades, s.shades, s.shades_note);
-        self.switch(g, Id::Rounded, self.rounded, s.rounded, s.rounded_note);
-        self.switch(g, Id::QuickDraw, self.quick_draw, s.quick_draw, s.quick_draw_note);
+        self.view_switches(g);
+        self.switch(g, Id::Consent, self.icons == Some(true), s.icons_consent, self.icons_state());
+        if let Some(r) = self.layout.rect(Id::Welcome) {
+            g.fill(r, 7.0, t.ink(0.035 + 0.04 * self.glow_of(Id::Welcome)));
+            g.stroke(r, 7.0, 1.0, t.faint());
+            g.symbol(Symbol::Sparkles, 18.0, Rect::new(r.x + 10.0, r.y, 24.0, r.h), t.text());
+            let label = Rect::new(r.x + 44.0, r.y, r.w - 54.0, r.h);
+            g.text(s.welcome_again, Font::Body, label, Align::Left, t.text());
+        }
         if let Some(r) = self.layout.rect(Id::Credit) {
             let version = concat!("Mite ", env!("CARGO_PKG_VERSION"));
             let left = Rect { x: panel.x + 18.0, w: r.x - panel.x - 18.0, ..r };
@@ -1939,6 +1974,7 @@ impl App {
         self.switch(g, Id::Even, self.even, s.even, s.even_note);
         let texts = self.find_text == Some(true);
         self.switch(g, Id::FindText, texts, s.find_text, s.find_text_note);
+        self.switch(g, Id::MapOn, self.map == Some(true), s.map_on, s.map_on_note);
         self.switch(g, Id::SiteIcons, self.site_icons, s.site_icons, s.site_icons_note);
         for (n, (id, brain)) in model_rows().enumerate() {
             let (here, getting) = (self.models[n], self.is_getting(brain));
@@ -1948,12 +1984,19 @@ impl App {
                 (_, true) => s.model_here,
                 _ => s.model_missing,
             };
-            let name = self.model_name(brain);
-            self.switch(g, id, here || getting, name, &format!("{state}, {size}"));
+            let Some(r) = self.layout.rect(id) else { continue };
+            self.row(g, id, r);
+            let line = |y: f32, h: f32| Rect::new(r.x + 13.0, r.y + y, r.w - 24.0, h);
+            g.text(self.model_name(brain), Font::Strong, line(7.0, 20.0), Align::Left, t.text());
+            let note = Rect { w: r.w - 72.0, ..line(30.0, 20.0) };
+            g.text(&format!("{state}, {size}"), Font::Caption, note, Align::Left, t.dim());
+            // Beside the second line, so that the name has all the room.
+            self.toggle(g, (r.right() - 52.0, note.center().1 - 1.0), here || getting);
         }
         for (section, line) in &self.layout.sections {
             let name = match section {
                 Section::Interface => s.interface,
+                Section::Icons => s.icons_section,
                 Section::Backdrop => s.backdrop,
                 Section::Bars => s.bars,
                 Section::Viewing => s.viewing,
@@ -1965,37 +2008,7 @@ impl App {
             };
             g.text(name, Font::Caption, *line, Align::Left, t.dim());
         }
-        for (choice, name) in [
-            (Choice::Language, s.language),
-            (Choice::UiScale, s.ui_scale),
-            (Choice::TextScale, s.text_scale),
-            (Choice::Scan, s.scan_pace),
-        ] {
-            let Some(r) = self.layout.rect(Id::Choice(choice)) else { continue };
-            g.fill(r, 7.0, t.ink(0.035));
-            g.stroke(r, 7.0, 1.0, t.faint());
-            let line = Rect::new(r.x + 13.0, r.y + 7.0, r.w - 26.0, 20.0);
-            g.text(name, Font::Strong, line, Align::Left, t.text());
-        }
-        for l in Language::ALL {
-            // In themselves, for whoever does not understand the current one.
-            let name = match l {
-                Language::Auto => s.automatic,
-                Language::English => "English",
-                Language::Russian => "Русский",
-            };
-            self.chip(g, Id::Language(l), name, self.language == l);
-        }
-        for p in SCALES {
-            self.chip(g, Id::UiScale(p), &p.to_string(), self.ui_scale == p);
-        }
-        for p in Pace::ALL {
-            let name = format!("{}, {} %", self.pace_name(p), p.percent());
-            self.chip(g, Id::Scan(p), &name, self.scan == Some(p));
-        }
-        for p in TEXT_SCALES {
-            self.chip(g, Id::TextScale(p), &p.to_string(), self.text_scale == p);
-        }
+        self.choice_rows(g);
         let side = self.how.small_side;
         let percent = format!("{} %", (self.default_volume * 100.0).round());
         let up_to = format!("{} {side} × {side}", s.up_to);
@@ -2043,16 +2056,13 @@ impl App {
             g.text(s.add_folder, Font::Body, label, Align::Left, t.text());
         }
         for b in Backdrop::ALL {
-            // How dense the backdrop is, and how much of the wallpaper it shows.
-            let (name, note, dark, light, tint) = match b {
-                Backdrop::Plain => (s.plain, s.plain_note, 0.17, 0.95, 0.0),
-                Backdrop::Mica => (s.mica, s.mica_note, 0.15, 0.94, 0.10),
-                Backdrop::MicaAlt => (s.mica_alt, s.mica_alt_note, 0.03, 0.86, 0.06),
+            let (name, note) = match b {
+                Backdrop::Plain => (s.plain, s.plain_note),
+                Backdrop::Mica => (s.mica, s.mica_note),
+                Backdrop::MicaAlt => (s.mica_alt, s.mica_alt_note),
             };
             self.option(g, Id::Backdrop(b), self.backdrop == b, name, note, |mini| {
-                let v = if t.dark { dark } else { light };
-                g.fill(mini, 5.0, rgba(v, v, v, 1.0));
-                g.fill(mini, 5.0, t.accent(tint));
+                self.backdrop_sample(g, mini, 5.0, b, t);
                 let bar = Rect::new(mini.x + 6.0, mini.y + 6.0, 14.0, 3.0);
                 g.fill(bar, 1.5, t.ink(0.35));
                 g.fill(Rect { x: mini.right() - 14.0, w: 8.0, ..bar }, 1.5, t.ink(0.35));
@@ -2077,6 +2087,77 @@ impl App {
                     bar(mini.x + 14.0, mini.bottom() - 11.0, mini.w - 28.0);
                 }
             });
+        }
+    }
+
+    /// What pictures look like.
+    fn view_switches(&self, g: &Gfx) {
+        let s = self.s;
+        let note = if self.wheel_leafs { s.wheel_leafs_note } else { s.wheel_zooms_note };
+        self.switch(g, Id::Wheel, self.wheel_leafs, s.wheel_leafs, note);
+        self.switch(g, Id::Shades, self.shades, s.shades, s.shades_note);
+        self.switch(g, Id::Rounded, self.rounded, s.rounded, s.rounded_note);
+        self.switch(g, Id::QuickDraw, self.quick_draw, s.quick_draw, s.quick_draw_note);
+    }
+
+    /// Rows with small buttons.
+    fn choice_rows(&self, g: &Gfx) {
+        let (t, s) = (&self.theme, self.s);
+        for (choice, name) in [
+            (Choice::Language, s.language),
+            (Choice::Face, s.font),
+            (Choice::UiScale, s.ui_scale),
+            (Choice::TextScale, s.text_scale),
+            (Choice::Scheme, s.scheme),
+            (Choice::Scan, s.scan_pace),
+        ] {
+            let Some(r) = self.layout.rect(Id::Choice(choice)) else { continue };
+            g.fill(r, 7.0, t.ink(0.035));
+            g.stroke(r, 7.0, 1.0, t.faint());
+            let line = Rect::new(r.x + 13.0, r.y + 7.0, r.w - 26.0, 20.0);
+            g.text(name, Font::Strong, line, Align::Left, t.text());
+        }
+        for l in Language::ALL {
+            // In themselves, for whoever does not understand the current one.
+            let name = match l {
+                Language::Auto => s.automatic,
+                Language::English => "English",
+                Language::Russian => "Русский",
+            };
+            self.chip(g, Id::Language(l), name, self.language == l);
+        }
+        for scheme in Scheme::ALL {
+            // In the welcome window these are pictures.
+            if self.layout.rect(Id::Choice(Choice::Scheme)).is_some() {
+                self.chip(g, Id::Scheme(scheme), self.scheme_name(scheme).0, self.scheme == scheme);
+            }
+        }
+        for p in SCALES {
+            self.chip(g, Id::UiScale(p), &p.to_string(), self.ui_scale == p);
+        }
+        for p in Pace::ALL {
+            let name = format!("{}, {} %", self.pace_name(p), p.percent());
+            self.chip(g, Id::Scan(p), &name, self.scan == Some(p));
+        }
+        for p in TEXT_SCALES {
+            self.chip(g, Id::TextScale(p), &p.to_string(), self.text_scale == p);
+        }
+        for f in 0..FACES.len() as u8 {
+            let Some(r) = self.layout.rect(Id::Face(f)) else { continue };
+            let chosen = self.face == f;
+            let c = self.button_in(g, Id::Face(f), r, chosen, 6.0);
+            g.stroke(r, 6.0, 1.0, if chosen { t.accent(0.6) } else { t.ink(0.10) });
+            let name = FACES[usize::from(f)];
+            if r.h < 40.0 {
+                // There is no room for more.
+                let short = name.split(' ').next().unwrap_or(name);
+                g.sample(short, (f, 11, false), r, c);
+                continue;
+            }
+            let line = |y: f32, h: f32| Rect::new(r.x, r.y + y, r.w, h);
+            g.sample(s.letters, (f, 20, true), line(5.0, 26.0), c);
+            let c = if chosen { c } else { t.dim() };
+            g.sample(name, (f, 11, false), line(33.0, 16.0), c);
         }
     }
 
@@ -2111,10 +2192,32 @@ impl App {
         }
     }
 
+    /// With a few words about it.
+    fn scheme_name(&self, scheme: Scheme) -> (&'static str, &'static str) {
+        let s = self.s;
+        match scheme {
+            Scheme::System => (s.scheme_system, s.scheme_system_note),
+            Scheme::Light => (s.scheme_light, s.scheme_light_note),
+            Scheme::Dark => (s.scheme_dark, s.scheme_dark_note),
+        }
+    }
+
     fn pace_name(&self, pace: Pace) -> &'static str {
         match pace {
             Pace::Slow => self.s.scan_slow,
             Pace::Fast => self.s.scan_fast,
+        }
+    }
+
+    fn about_model(&self, brain: Brain) -> &'static str {
+        match brain {
+            Brain::Text => self.s.about_text,
+            Brain::Formulas => self.s.about_formulas,
+            Brain::Eraser => self.s.about_eraser,
+            Brain::Cutter => self.s.about_cutter,
+            Brain::Search => self.s.about_search,
+            Brain::People => self.s.about_people,
+            Brain::Icons => "",
         }
     }
 
@@ -2126,20 +2229,31 @@ impl App {
             Brain::Cutter => self.s.model_cutter,
             Brain::Search => self.s.model_search,
             Brain::People => self.s.model_people,
+            Brain::Icons => self.s.icons_section,
         }
     }
 
     /// Something in the settings that is either on or off.
     fn switch(&self, g: &Gfx, id: Id, on: bool, name: &str, note: &str) {
         let (Some(r), t) = (self.layout.rect(id), &self.theme) else { return };
-        g.fill(r, 7.0, t.ink(0.035 + 0.04 * self.glow_of(id)));
-        g.stroke(r, 7.0, 1.0, t.faint());
+        self.row(g, id, r);
         let top = r.center().1 - 25.0;
         let line = |y: f32, h: f32| Rect::new(r.x + 13.0, top + y, r.w - 72.0, h);
         g.text(name, Font::Strong, line(6.0, 20.0), Align::Left, t.text());
         g.text(note, Font::Caption, line(26.0, 18.0), Align::Left, t.dim());
 
-        let track = Rect::new(r.right() - 52.0, r.center().1 - 10.0, 40.0, 20.0);
+        self.toggle(g, (r.right() - 52.0, r.center().1), on);
+    }
+
+    /// Below something that can be set.
+    fn row(&self, g: &Gfx, id: Id, r: Rect) {
+        g.fill(r, 7.0, self.theme.ink(0.035 + 0.04 * self.glow_of(id)));
+        g.stroke(r, 7.0, 1.0, self.theme.faint());
+    }
+
+    /// Begins at `x`, with its middle at `y`.
+    fn toggle(&self, g: &Gfx, (x, y): (f32, f32), on: bool) {
+        let (t, track) = (&self.theme, Rect::new(x, y - 10.0, 40.0, 20.0));
         if on {
             let knob = if t.dark { rgba(0.0, 0.0, 0.0, 0.9) } else { rgba(1.0, 1.0, 1.0, 1.0) };
             g.fill(track, 10.0, t.accent(1.0));
@@ -2151,9 +2265,30 @@ impl App {
     }
 
     fn info_panel(&self, g: &Gfx, r: Rect) {
-        let (t, s) = (&self.theme, self.s);
         let info = self.info(Some(g));
         let over = self.mouse.filter(|_| self.hover == Some(Id::Panel));
+        let tones = self.picture().and_then(|p| p.tones.as_ref());
+        self.info_blocks(g, r, &info, tones, over);
+        let area = Rect { y: r.y + INFO_TOP - 2.0, h: r.h - INFO_TOP, ..r };
+        let room = info.height - r.h;
+        if room > 0.0 {
+            // How far down one is.
+            let h = area.h * r.h / info.height;
+            let y = area.y + (area.h - h) * (self.text_scroll / room).clamp(0.0, 1.0);
+            let bar = Rect::new(r.right() - 8.0, y + 4.0, 3.0, h - 12.0);
+            g.fill(bar, 1.5, self.theme.ink(0.3));
+        }
+    }
+
+    fn info_blocks(
+        &self,
+        g: &Gfx,
+        r: Rect,
+        info: &Info,
+        tones: Option<&Tones>,
+        over: Option<(f32, f32)>,
+    ) {
+        let (t, s) = (&self.theme, self.s);
         let area = Rect { y: r.y + INFO_TOP - 2.0, h: r.h - INFO_TOP, ..r };
         g.clipped(area, 0.0, || {
             for plate in &info.plates {
@@ -2187,7 +2322,11 @@ impl App {
                         g.text(title, Font::Strong, line(8.0, 20.0), Align::Left, t.text());
                         g.text(note, Font::Caption, line(27.0, 18.0), Align::Left, t.dim());
                         let chart = line(53.0, 52.0);
-                        if colors { self.tones(g, chart) } else { self.sound(g, chart) }
+                        match tones.filter(|_| colors) {
+                            Some(tones) => self.tones_of(g, chart, tones),
+                            None if colors => {}
+                            None => self.sound(g, chart),
+                        }
                     }
                     Block::Fact(f) => {
                         if !first {
@@ -2254,23 +2393,10 @@ impl App {
                 }
             }
         });
-        let room = info.height - r.h;
-        if room > 0.0 {
-            // How far down one is.
-            let h = area.h * r.h / info.height;
-            let y = area.y + (area.h - h) * (self.text_scroll / room).clamp(0.0, 1.0);
-            g.fill(Rect::new(r.right() - 8.0, y + 4.0, 3.0, h - 12.0), 1.5, t.ink(0.3));
-        }
     }
 
     /// How often which brightness occurs, from dark to bright. More room means
     /// more steps, not wider ones.
-    fn tones(&self, g: &Gfx, r: Rect) {
-        if let Some(tones) = self.picture().and_then(|p| p.tones.as_ref()) {
-            self.tones_of(g, r, tones);
-        }
-    }
-
     fn tones_of(&self, g: &Gfx, r: Rect, tones: &Tones) {
         let t = &self.theme;
         let steps = (r.w / 4.0).round().clamp(48.0, 128.0) as usize;
@@ -2282,18 +2408,18 @@ impl App {
         bars.iter_mut().flatten().for_each(|v| *v = (*v / most).min(1.0).sqrt());
 
         // Whole pixels: otherwise, there would be fine lines between the steps.
-        let snap = |v: f32| (v * self.scale).round() / self.scale;
         let k = if t.dark { 1.0 } else { 0.80 };
         g.fill(Rect { y: r.bottom(), h: 1.0, ..r }, 0.0, t.ink(0.14));
         for i in 0..steps {
-            let [left, right] = [i, i + 1].map(|i| snap(r.x + r.w * i as f32 / steps as f32));
+            let [left, right] =
+                [i, i + 1].map(|i| g.snapped((r.x + r.w * i as f32 / steps as f32, r.y)).0);
             // From the lowest to the highest; up to each of them, light of that
             // channel is mixed with that of those that reach farther.
             let mut order = [0, 1, 2];
             order.sort_by(|a, b| bars[*a][i].total_cmp(&bars[*b][i]));
             let mut y = r.bottom();
             for (n, channel) in order.into_iter().enumerate() {
-                let top = snap(r.bottom() - bars[channel][i] * r.h);
+                let top = g.snapped((r.x, r.bottom() - bars[channel][i] * r.h)).1;
                 if top < y {
                     let mixed = order[n..].iter().fold(0, |all, c| all | 1 << c);
                     let [cr, cg, cb] = MIXED[mixed].map(|v| v * k);
@@ -2530,10 +2656,12 @@ impl App {
             About::Finding => (s.ask_search.to_owned(), s.ask_search_note),
             About::Likeness => (s.ask_likeness.to_owned(), s.ask_likeness_note),
             About::People => (s.ask_people.to_owned(), s.ask_people_note),
+            About::Map => (s.ask_map.to_owned(), s.ask_map_note),
             About::Texts if !self.has(Brain::Text) => (s.ask_texts.to_owned(), s.ask_texts_get),
             About::Texts => (s.ask_texts.to_owned(), s.ask_texts_note),
             About::ForgettingTexts => (s.forget_texts.to_owned(), s.forget_texts_note),
             About::Hiding(_) => (s.ask_hide.to_owned(), s.ask_hide_note),
+            About::NoIcons => (s.ask_no_icons.to_owned(), s.ask_no_icons_note),
             About::Scanning(_) if self.unseen.waiting > 0 => {
                 (s.ask_scan.to_owned(), many_new.as_str())
             }
@@ -2550,6 +2678,8 @@ impl App {
                     Brain::Cutter => s.without_cutter,
                     Brain::Search => s.without_search,
                     Brain::People => s.without_people,
+                    // Asked in other words.
+                    Brain::Icons => s.ask_no_icons_note,
                 };
                 (title, note)
             }
@@ -2567,7 +2697,10 @@ impl App {
                 (title, note)
             }
         };
-        g.text(&title, Font::Title, line(15.0, 26.0), Align::Left, t.text());
+        // Some names are long.
+        let fits = |f: &Font| g.text_width(&title, *f) <= card.w - 40.0;
+        let font = [Font::Title, Font::Section].into_iter().find(fits).unwrap_or(Font::Strong);
+        g.text(&title, font, line(15.0, 26.0), Align::Left, t.text());
         g.text(note, Font::Caption, line(44.0, 20.0), Align::Left, t.dim());
         for id in self.choices(q) {
             let Some(r) = self.layout.rect(id) else { continue };
@@ -2623,17 +2756,29 @@ impl App {
             let at = Rect { w: at.w - beside, ..at };
             g.text(&label, Font::Body, at, Align::Left, t.text());
         }
-        if let Some(r) = self.layout.rect(Id::No) {
-            self.plate(g, r, self.glow_of(Id::No));
-            g.text(no, Font::Body, r, Align::Center, t.text());
+        if q.prefers_no() {
+            self.main_button(g, Id::No, no);
+            return self.plain_button(g, Id::Yes, yes);
         }
-        if let Some(r) = self.layout.rect(Id::Yes) {
-            let v = if t.dark { 0.0 } else { 1.0 };
-            let ink = rgba(v, v, v, 0.92);
-            g.fill(r, PLATE_RADIUS, t.accent(1.0));
-            g.fill(r, PLATE_RADIUS, Color { a: 0.12 * self.glow_of(Id::Yes), ..ink });
-            g.text(yes, Font::Strong, r, Align::Center, ink);
+        self.plain_button(g, Id::No, no);
+        self.main_button(g, Id::Yes, yes);
+    }
+
+    fn plain_button(&self, g: &Gfx, id: Id, name: &str) {
+        if let Some(r) = self.layout.rect(id) {
+            self.plate(g, r, self.glow_of(id));
+            g.text(name, Font::Body, r, Align::Center, self.theme.text());
         }
+    }
+
+    /// What most people are going to click on.
+    fn main_button(&self, g: &Gfx, id: Id, name: &str) {
+        let (Some(r), t) = (self.layout.rect(id), &self.theme) else { return };
+        let v = if t.dark { 0.0 } else { 1.0 };
+        let ink = rgba(v, v, v, 0.92);
+        g.fill(r, PLATE_RADIUS, t.accent(1.0));
+        g.fill(r, PLATE_RADIUS, Color { a: 0.12 * self.glow_of(id), ..ink });
+        g.text(name, Font::Strong, r, Align::Center, ink);
     }
 
     /// A small button that is one of several choices.

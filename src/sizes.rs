@@ -63,7 +63,8 @@ impl Sizes {
     }
 }
 
-fn file(name: &str) -> Option<PathBuf> {
+/// Where such a file is.
+pub fn file(name: &str) -> Option<PathBuf> {
     // Tests must not fill the user's file.
     let base = std::env::var_os("LOCALAPPDATA").filter(|_| !cfg!(test))?;
     Some(PathBuf::from(base).join(crate::APP_ID).join(name))

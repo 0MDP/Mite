@@ -32,6 +32,36 @@ impl Backdrop {
     }
 }
 
+/// Whether the window is light or dark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Scheme {
+    /// What Windows says.
+    System,
+    Light,
+    Dark,
+}
+
+impl Scheme {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    /// None if that is up to Windows.
+    pub fn dark(self) -> Option<bool> {
+        match self {
+            Self::System => None,
+            Self::Light => Some(false),
+            Self::Dark => Some(true),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
+
 /// Of the texts in the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Language {
@@ -87,6 +117,11 @@ impl Bars {
     }
 }
 
+/// Fonts to choose from. The first one is that of Windows; the others are there
+/// unless somebody has removed them.
+pub const FACES: [&str; 6] =
+    ["Segoe UI", "Bahnschrift", "Calibri", "Sitka Text", "Georgia", "Cascadia Mono"];
+
 /// What happens when a video is over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Repeat {
@@ -115,11 +150,18 @@ pub struct Settings {
     pub window: Option<[i32; 4]>,
     pub maximized: bool,
     pub filmstrip: bool,
+    pub scheme: Scheme,
     pub backdrop: Backdrop,
     pub language: Language,
     /// Percent, one of `SCALES` and one of `TEXT_SCALES`.
     pub ui_scale: u8,
     pub text_scale: u8,
+    /// Which of `FACES`.
+    pub face: u8,
+    /// Whether the icons by Icons8 may be used, once that has been answered.
+    pub icons: Option<bool>,
+    /// Whether a map may be downloaded, once that has been answered.
+    pub map: Option<bool>,
     /// Order and contents of the gallery.
     pub how: How,
     pub look: Look,
@@ -208,10 +250,14 @@ impl Default for Settings {
             window: None,
             maximized: false,
             filmstrip: true,
+            scheme: Scheme::System,
             backdrop: Backdrop::Mica,
             language: Language::Auto,
             ui_scale: 100,
             text_scale: 100,
+            face: 0,
+            icons: None,
+            map: None,
             how: How::default(),
             look: Look { river: true, size: SIZE },
             film_h: FILM_H,
@@ -225,7 +271,7 @@ impl Default for Settings {
             wheel_leafs: false,
             glow: true,
             rounded: true,
-            quick_draw: true,
+            quick_draw: false,
             bars: Bars::Islands,
             filters: Filters::new(),
             recent: Vec::new(),
@@ -314,7 +360,8 @@ impl Settings {
                 }
             )*};
         }
-        take!(filmstrip, backdrop, language, ui_scale, text_scale, how, look, film_h, panel_w);
+        take!(filmstrip, backdrop, language, ui_scale, text_scale, face, icons, map, how, look);
+        take!(scheme, film_h, panel_w);
         take!(ask_delete, volume, autoplay, repeat, muted, wheel_leafs, glow, rounded);
         take!(quick_draw, bars, even, site_icons, face_names, for_good, asked_text, asked_search);
         take!(clever, find_text, scan, put_off, scan_on);
@@ -347,6 +394,10 @@ impl Settings {
                 }
                 "maximized" => s.maximized = value == "1",
                 "filmstrip" => s.filmstrip = value == "1",
+                "theme" => {
+                    let known = Scheme::ALL.into_iter().find(|t| t.name() == value);
+                    s.scheme = known.unwrap_or(s.scheme);
+                }
                 "backdrop" => {
                     let known = Backdrop::ALL.into_iter().find(|b| b.name() == value);
                     s.backdrop = known.unwrap_or(s.backdrop);
@@ -363,6 +414,12 @@ impl Settings {
                     let known = value.parse().ok().filter(|v| TEXT_SCALES.contains(v));
                     s.text_scale = known.unwrap_or(s.text_scale);
                 }
+                "font" => {
+                    let known = FACES.iter().position(|f| *f == value);
+                    s.face = known.map_or(s.face, |n| n as u8);
+                }
+                "icons" => s.icons = Some(value == "1"),
+                "map" => s.map = Some(value == "1"),
                 "sort" => s.how.sort = named(&SORTS, value).unwrap_or(s.how.sort),
                 "descending" => s.how.descending = value == "1",
                 "icon-side" => {
@@ -452,9 +509,17 @@ impl Settings {
         }
         out += &format!("maximized={}\n", u8::from(self.maximized));
         out += &format!("filmstrip={}\n", u8::from(self.filmstrip));
+        out += &format!("theme={}\n", self.scheme.name());
         out += &format!("backdrop={}\n", self.backdrop.name());
         out += &format!("language={}\n", self.language.name());
         out += &format!("scale={}\ntext-scale={}\n", self.ui_scale, self.text_scale);
+        out += &format!("font={}\n", FACES[usize::from(self.face)]);
+        if let Some(on) = self.icons {
+            out += &format!("icons={}\n", u8::from(on));
+        }
+        if let Some(on) = self.map {
+            out += &format!("map={}\n", u8::from(on));
+        }
         out += &format!("sort={}\n", name_of(&SORTS, self.how.sort));
         out += &format!("descending={}\n", u8::from(self.how.descending));
         out += &format!("group={}\n", name_of(&GROUPS, self.how.group));
@@ -537,10 +602,14 @@ mod tests {
                 window,
                 maximized: true,
                 filmstrip: false,
+                scheme: Scheme::Dark,
                 backdrop,
                 language: Language::Russian,
                 ui_scale: 125,
                 text_scale: 90,
+                face: 3,
+                icons: Some(false),
+                map: Some(true),
                 how,
                 look,
                 film_h: 123.5,
@@ -554,7 +623,7 @@ mod tests {
                 wheel_leafs: true,
                 glow: false,
                 rounded: false,
-                quick_draw: false,
+                quick_draw: true,
                 bars: Bars::Floating,
                 filters: [(PathBuf::new(), formats), ("D:\\a=b, c".into(), icons)].into(),
                 recent: vec!["D:\\Фото = 1".into(), "C:\\b".into()],

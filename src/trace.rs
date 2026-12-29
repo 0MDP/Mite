@@ -13,6 +13,10 @@ pub fn enable() {
     ON.store(true, Ordering::Relaxed);
 }
 
+pub fn enabled() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
 fn since_start() -> f64 {
     let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
     let [mut created, mut a, mut b, mut c] = [FILETIME::default(); 4];
