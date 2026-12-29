@@ -1,6 +1,8 @@
 # Changes
 
-## Not released yet
+## 0.1.0, 30 December 2026
+
+The first release. These are the changes since the first version of the code.
 
 - Gallery: what lies behind the pictures adapts to them. Dark pictures get a
   soft light glow and a fine outline on dark windows, all others keep their

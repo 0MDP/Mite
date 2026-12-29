@@ -35,7 +35,8 @@ Remove-Item -Recurse -Force $folder
 
 # Mite gets them again from here if somebody agrees to their terms later.
 Copy-Item "$built\mite.icons" $dist
-Get-ChildItem $dist -File | Where-Object Name -notlike 'SHA256*' | Sort-Object Name | ForEach-Object {
-    '{0}  {1}' -f (Get-FileHash $_.FullName).Hash.ToLower(), $_.Name
-} | Set-Content "$dist\SHA256SUMS.txt"
+$sums = Get-ChildItem $dist -File | Where-Object Name -notlike 'SHA256*' | Sort-Object Name | ForEach-Object {
+    "{0}  {1}`n" -f (Get-FileHash $_.FullName).Hash.ToLower(), $_.Name
+}
+-join $sums | Set-Content -NoNewline "$dist\SHA256SUMS.txt"
 Get-ChildItem $dist -File | ForEach-Object { '{0,-36} {1,6:N1} MB' -f $_.Name, ($_.Length / 1MB) }
