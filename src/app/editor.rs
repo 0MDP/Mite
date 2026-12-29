@@ -837,6 +837,7 @@ impl App {
             Action::Escape if self.export.is_some() => self.end_export(),
             Action::Escape | Action::EditClose | Action::Edit => self.close_editor(),
             Action::NoticeStop => self.stop_waiting(),
+            Action::Renew => self.go_on_with_update(),
             Action::Print => self.start_printing(),
             Action::Compare => {
                 if let Some(e) = &mut self.editor {

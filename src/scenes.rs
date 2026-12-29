@@ -15,6 +15,7 @@ use crate::catalog::{Group, Hits, Only, Place, Sort};
 use crate::decode::{self, Pixels};
 use crate::drawing::Tool;
 use crate::export::Format;
+use crate::fetch::Source;
 use crate::field::Edit;
 use crate::gfx::{self, Gfx, Kind};
 use crate::i18n::strings;
@@ -24,8 +25,11 @@ use crate::paint::Theme;
 use crate::people::Person;
 use crate::search::Engine;
 use crate::seeker::{Scan, Sight, Task};
-use crate::settings::{Backdrop, Bars, Language, Motion, Repeat, Scheme, Settings};
-use crate::ui::{Extra, Id, Rect, Room, Tab, Topic};
+use crate::settings::{Backdrop, Bars, Language, Motion, Repeat, Scheme, Settings, Updates};
+use crate::ui::{Extra, Id, Page, Rect, Room, Tab, Topic};
+use crate::update::{Found, News};
+
+mod showcase;
 
 const PICTURES: usize = 50;
 /// Index of the white picture most scenes show.
@@ -3944,6 +3948,49 @@ fn everything_as_usual() {
     assert!(s.app.welcome.is_none() && s.app.icons == Some(false) && s.app.pack.is_none());
 }
 
+/// The window that installs Mite, without anything being installed.
+#[test]
+fn mite_is_installed_and_removed() {
+    let folder = Folder::new("setup");
+    let effects = |s: &mut Scene| std::mem::take(&mut s.app.effects);
+    let mut s = Scene::new(&folder.file(1), true, Backdrop::Mica);
+    s.app.start_setup(crate::setup::Task::Install, true);
+    s.settle();
+    s.draw("setup 1 install");
+    s.app.act(Action::Mark);
+    effects(&mut s);
+    s.app.act(Action::Onward);
+    let done = effects(&mut s);
+    assert!(matches!(done[..], [Effect::Install { on_desktop: false }]));
+    s.app.on_installed(None);
+    assert_eq!(s.app.welcome.as_ref().unwrap().page, Page::Install);
+    s.app.on_installed(Some("mite.exe".into()));
+    s.settle();
+    s.draw("setup 2 installed");
+    effects(&mut s);
+    s.app.act(Action::Onward);
+    assert!(matches!(effects(&mut s)[..], [Effect::Launch(_), Effect::Close]));
+
+    s.app.start_setup(crate::setup::Task::Remove, true);
+    s.settle();
+    s.draw("setup 3 remove");
+    effects(&mut s);
+    s.app.act(Action::Onward);
+    // What is remembered only goes if somebody says so.
+    assert!(matches!(effects(&mut s)[..], [Effect::Uninstall { forget: false }]));
+    s.app.on_removed(true);
+    s.settle();
+    s.draw("setup 4 removed");
+    effects(&mut s);
+    s.app.act(Action::Escape);
+    assert!(matches!(effects(&mut s)[..], [Effect::Close]));
+
+    // From the settings one can go back.
+    s.app.start_setup(crate::setup::Task::Install, false);
+    s.app.act(Action::Escape);
+    assert!(s.app.welcome.is_none());
+}
+
 /// Pictures of a few journeys, and how many of them there are.
 fn journeys(folder: &Folder) -> usize {
     const PLACES: [(f64, f64, usize); 9] = [
@@ -4138,6 +4185,76 @@ fn settings_take_up_the_window() {
     }
 }
 
+#[test]
+fn a_newer_version_is_offered() {
+    use crate::fetch::Progress;
+    let folder = Folder::new("update");
+    let source = Source {
+        name: "Mite-0.2.0-x64-setup.exe".to_owned(),
+        bytes: 5_600_000,
+        sha256: String::new(),
+        mirrors: Vec::new(),
+    };
+    let found = || Some(Found { version: "0.2.0".to_owned(), file: source.clone() });
+    let some = Progress::Loading { done: 2_100_000, speed: 3.4e6 };
+    for dark in [true, false] {
+        let mut s = Scene::new(&folder.file(3), dark, Backdrop::Mica);
+        let shot = |name: &str| format!("update {name}{}", if dark { "" } else { " light" });
+        // A window that has just been opened asks, but not again right away.
+        s.app.on_timer(Timer::Update);
+        assert!(s.app.settings().updates_asked > 0);
+        s.app.on_update(News::Asked(Ok(None)));
+        assert!(s.app.notice().is_none(), "nobody has asked");
+        s.app.on_update(News::Asked(Ok(found())));
+        s.settle();
+        s.hover(Id::Renew);
+        s.draw(&shot("offered"));
+        // Later.
+        s.click(Id::NoticeStop);
+        assert!(s.app.notice().is_none());
+
+        s.app.on_update(News::Asked(Ok(found())));
+        s.click(Id::Renew);
+        s.app.on_update(News::Loading(some));
+        assert!(s.app.notice().is_some_and(|n| n.part == Some(0.375) && n.button.is_none()));
+        s.settle();
+        s.draw(&shot("loading"));
+        s.app.on_update(News::Replaced(true));
+        s.settle();
+        s.draw(&shot("here"));
+        s.click(Id::Renew);
+        assert!(s.app.updater.restart);
+
+        // By itself: only the end of it is told.
+        let mut s = Scene::new(&folder.file(3), dark, Backdrop::Mica);
+        s.app.act(Action::Settings);
+        s.app.act(Action::Topic(Topic::About));
+        s.settle();
+        s.click_row(Id::Updates(Updates::Install));
+        assert_eq!(s.app.settings().updates, Updates::Install);
+        s.app.on_update(News::Asked(Ok(found())));
+        s.app.on_update(News::Loading(some));
+        assert!(s.app.notice().is_none());
+        s.app.on_update(News::Replaced(true));
+        assert!(s.app.notice().is_some_and(|n| n.button.is_some()));
+        s.settle();
+        s.draw(&shot("settings"));
+        s.click(Id::NoticeStop);
+        assert!(s.app.notice().is_none());
+        // It is told again to whoever asks.
+        s.click_row(Id::CheckNow);
+        assert!(s.app.notice().is_some_and(|n| n.button.is_some()));
+
+        let mut s = Scene::new(&folder.file(3), dark, Backdrop::Mica);
+        s.app.act(Action::Updates(Updates::Off));
+        s.app.on_timer(Timer::Update);
+        assert_eq!(s.app.settings().updates_asked, 0);
+        s.app.act(Action::CheckNow);
+        s.app.on_update(News::Asked(Err(())));
+        assert!(s.app.notice().is_some_and(|n| n.ended == Some(false)));
+    }
+}
+
 const SIX: [f32; 6] = [0.016, 0.034, 0.05, 0.05, 0.05, 0.08];
 
 /// Draws what comes next, after each of these times.
@@ -4276,7 +4393,7 @@ fn on_the_way() {
 /// Nothing is printed here, and no printer is asked.
 #[test]
 fn printing_window() {
-    use crate::printing::{Abilities, Paper, Size};
+    use crate::printing::{Abilities, Paper, Quality, Size};
     use crate::ui::Press;
     let folder = Folder::new("printing");
     let mut s = Scene::new(&folder.file(4), true, Backdrop::Mica);
@@ -4286,6 +4403,8 @@ fn printing_window() {
         media: vec![(1, "Обычная бумага".to_owned()), (2, "Глянцевая фотобумага".to_owned())],
         color: true,
         edges: [3.4, 3.0, 3.4, 5.0],
+        quality: Quality::High,
+        borderless: true,
         ..Default::default()
     };
     let press = |p| Id::Printing(p);
@@ -4314,6 +4433,15 @@ fn printing_window() {
     s.draw("print menu");
     s.app.act(Action::Escape);
     assert!(s.app.menu.is_none() && s.app.printing.is_some());
+    let p = s.app.printing.as_ref().unwrap();
+    assert_eq!((p.quality, p.borderless()), (Quality::High, Some(false)), "as the printer is set");
+    s.click(press(Press::Quality(0)));
+    s.click(press(Press::Margin(0)));
+    let p = s.app.printing.as_ref().unwrap();
+    assert_eq!((p.quality, p.borderless()), (Quality::Draft, Some(true)));
+    assert_eq!(p.edges(), [0.0; 4]);
+    s.draw("print edge");
+    s.click(press(Press::Margin(2)));
     s.click(press(Press::Lie(false)));
     s.click(press(Press::Size(2)));
     s.click(press(Press::Fill(true)));
@@ -4355,4 +4483,55 @@ fn side_buttons_return_to_where_one_was() {
     assert!(s.app.gallery.place == to, "{:?}", s.app.gallery.place);
     s.app.on_side_button(true);
     assert!(s.app.gallery.place == from && s.app.browsing);
+
+    // A tab one has looked into before a photo is not ahead of it any more.
+    s.app.set_only(Only::Alike);
+    s.app.on_side_button(true);
+    s.app.question = None;
+    s.wait(|a| a.gallery.loaded && !a.gallery.files().is_empty());
+    s.settle();
+    s.app.act(Action::Open);
+    let opened = s.app.current.clone();
+    assert!(!s.app.browsing);
+    s.app.on_side_button(true);
+    assert!(s.app.browsing && s.app.only == Only::Everything);
+    s.app.on_side_button(false);
+    assert!(!s.app.browsing && s.app.current == opened, "{:?}", s.app.only);
+}
+
+/// Reads the pictures in `MITE_PICTURES` again and again, as in the background, and
+/// tells how much memory that takes.
+#[test]
+#[ignore]
+fn reading_keeps_no_memory() {
+    let private = || crate::trace::memory() >> 20;
+    // SAFETY: first COM call of this thread. While it is here, nothing is unloaded.
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let dir = PathBuf::from(std::env::var_os("MITE_PICTURES").unwrap());
+    let files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+    let models = crate::fetch::folder().unwrap();
+    let reader = crate::ocr::Reader::gentle();
+    let count: usize = std::env::var("MITE_THREADS").map_or(8, |n| n.parse().unwrap());
+    println!("{} MB at first", private());
+    for round in 0..4 {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..count {
+                s.spawn(|| {
+                    // SAFETY: first COM call of this thread.
+                    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                    let wic = decode::factory().unwrap();
+                    loop {
+                        let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(file) = files.get(n) else { return };
+                        let Ok(p) = decode::without_lock(&wic, file, 1600) else { continue };
+                        let _ = reader.skim(&models, &p);
+                    }
+                });
+            }
+        });
+        println!("{} MB after round {round}", private());
+    }
+    drop(reader);
+    println!("{} MB without the networks", private());
 }

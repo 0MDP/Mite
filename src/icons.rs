@@ -12,12 +12,13 @@ include!(concat!(env!("OUT_DIR"), "/pack.rs"));
 
 pub const FILE: &str = "mite.icons";
 
-/// Where it can be found again: with the version it belongs to.
-const RELEASE: &str = concat!(
-    "https://github.com/0MDP/Mite/releases/download/v",
-    env!("CARGO_PKG_VERSION"),
-    "/mite.icons"
-);
+/// Where a file of a release can be found. Not every server can be reached from
+/// everywhere, so others pass on what GitHub has.
+pub fn mirrors(tag: &str, file: &str) -> Vec<String> {
+    let servers = ["", "https://ghfast.top/", "https://gh-proxy.com/"];
+    let url = format!("https://github.com/0MDP/Mite/releases/download/{tag}/{file}");
+    servers.map(|s| format!("{s}{url}")).to_vec()
+}
 
 /// How opaque each pixel of all icons is. After a sign and a stamp follow the width
 /// and the height of each, then their pixels.
@@ -75,14 +76,13 @@ pub fn delete() -> bool {
     !all.iter().any(|path| path.exists())
 }
 
-/// Where to get them again. Not every server can be reached from everywhere.
+/// Where to get them again: with the version they belong to.
 pub fn source() -> Source {
-    let servers = ["", "https://ghfast.top/", "https://gh-proxy.com/"];
     Source {
         name: FILE.to_owned(),
         bytes: BYTES as u64,
         sha256: SHA256.to_owned(),
-        mirrors: servers.map(|s| format!("{s}{RELEASE}")).to_vec(),
+        mirrors: mirrors(concat!("v", env!("CARGO_PKG_VERSION")), FILE),
     }
 }
 

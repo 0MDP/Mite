@@ -33,6 +33,7 @@ use crate::seeker::{self, Scan, Seeker, Senses, Sight};
 use crate::shell;
 use crate::sizes::{self, Sizes};
 use crate::studio::{Made, Studio};
+use crate::update;
 
 /// Posted to the window when `take` has something to return.
 pub const WM_LOADED: u32 = WM_APP + 1;
@@ -201,6 +202,7 @@ pub enum Done {
     /// A piece of the map.
     Tile(Got),
     Fetch(Brain, Progress),
+    Update(update::News),
 }
 
 #[derive(Default)]
@@ -557,6 +559,29 @@ impl Loader {
                 Some(dir) => drop(fetch::fetch(&brain.sources(), &dir, &stop, &tell)),
                 None => tell(Progress::Failed),
             }
+        });
+    }
+
+    /// Asks GitHub for a newer version of this program.
+    pub fn ask_for_update(&self) {
+        if cfg!(test) {
+            return;
+        }
+        let s = self.0.clone();
+        std::thread::spawn(move || {
+            crate::setup::tidy();
+            s.finish(Done::Update(update::News::Asked(update::ask())));
+        });
+    }
+
+    /// Puts it in the place of this one.
+    pub fn update(&self, found: update::Found, icons: bool, stop: Arc<AtomicBool>) {
+        if cfg!(test) {
+            return;
+        }
+        let s = self.0.clone();
+        std::thread::spawn(move || {
+            update::replace(&found, icons, &stop, &|news| s.finish(Done::Update(news)));
         });
     }
 

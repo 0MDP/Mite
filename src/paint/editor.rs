@@ -842,7 +842,7 @@ impl App {
     }
 
     fn notice_in(&self, g: &Gfx, r: Rect, n: Notice) {
-        let Notice { title, detail, part, ended, symbol, .. } = n;
+        let Notice { title, detail, part, ended, symbol, button, .. } = n;
         let t = &self.theme;
         g.halo(r, BAR_RADIUS, 22.0, if t.dark { 0.16 } else { 0.05 });
         self.flyout(g, r, BAR_RADIUS);
@@ -850,7 +850,11 @@ impl App {
         let failed = ended == Some(false);
         let c = if failed { rgba(0.90, 0.36, 0.32, 1.0) } else { t.accent(1.0) };
         g.symbol(symbol, 20.0, icon, c);
-        let right = if ended.is_none() { 48.0 } else { 14.0 };
+        let right = match self.layout.rect(Id::Renew) {
+            Some(b) => r.right() - b.x + 10.0,
+            None if ended.is_none() => 48.0,
+            None => 14.0,
+        };
         let line = |y: f32, h: f32| Rect::new(r.x + 46.0, r.y + y, r.w - 46.0 - right, h);
         let up = if part.is_some() { 0.0 } else { 4.0 };
         g.clipped(r.inset(1.0), 0.0, || {
@@ -865,6 +869,9 @@ impl App {
         }
         if ended.is_some() {
             self.countdown(g, r, BAR_RADIUS, self.news_left());
+        }
+        if let Some(name) = button {
+            self.main_button(g, Id::Renew, name);
         }
         self.icon_button(g, Id::NoticeStop, Symbol::Close, false);
     }

@@ -37,7 +37,7 @@ use crate::ocr::Slab;
 use crate::people::Person;
 use crate::seeker::Scan;
 use crate::settings::{
-    Backdrop, Bars, FACES, Language, Motion, Repeat, SCALES, SLIDES, Scheme, TEXT_SCALES,
+    Backdrop, Bars, FACES, Language, Motion, Repeat, SCALES, SLIDES, Scheme, TEXT_SCALES, Updates,
 };
 use crate::sound::{self, BANDS};
 use crate::ui::{self, Choice, Dialog, Extra, Id, Rect, Tab};
@@ -2157,6 +2157,7 @@ impl App {
             (Choice::Scan, s.scan_pace),
             (Choice::Motion, s.animations),
             (Choice::Slide, s.slide_time),
+            (Choice::Updates, s.updates),
         ] {
             let Some(r) = self.layout.rect(Id::Choice(choice)) else { continue };
             if self.prefs.is_none() {
@@ -2182,6 +2183,14 @@ impl App {
                 Motion::Off => s.motion_off,
             };
             self.chip(g, Id::Motion(m), name, self.motion == m);
+        }
+        for u in Updates::ALL {
+            let name = match u {
+                Updates::Tell => s.updates_tell,
+                Updates::Install => s.updates_install,
+                Updates::Off => s.updates_off,
+            };
+            self.chip(g, Id::Updates(u), name, self.updates == u);
         }
         for p in SLIDES {
             self.chip(g, Id::Slide(p), &p.to_string(), self.slide == p);

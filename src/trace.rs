@@ -4,6 +4,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::FILETIME;
+use windows::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+};
 use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 
@@ -28,6 +31,16 @@ fn since_start() -> f64 {
     ticks(now).saturating_sub(ticks(created)) as f64 / 10_000.0
 }
 
+/// How many bytes this process has for itself.
+pub fn memory() -> usize {
+    let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
+    let size = size_of_val(&m) as u32;
+    let at = (&raw mut m).cast::<PROCESS_MEMORY_COUNTERS>();
+    // SAFETY: the counters are as large as is said.
+    let done = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), at, size) };
+    done.map_or(0, |()| m.PrivateUsage)
+}
+
 pub fn mark(what: &str) {
     if ON.load(Ordering::Relaxed) {
         println!("{:7.1} ms  {what}", since_start());
@@ -45,6 +58,7 @@ pub fn first_picture() {
 /// Starting is complete: ends a `--bench` run.
 pub fn finish() {
     if ON.load(Ordering::Relaxed) {
+        println!("{:7.1} MB  memory", memory() as f64 / 1e6);
         std::process::exit(0);
     }
 }

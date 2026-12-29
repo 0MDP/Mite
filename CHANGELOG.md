@@ -308,3 +308,19 @@
 - The panel with recognised text looks like the information about a file: paragraphs on
   plates, a tick on what was copied, and a light that runs over the photo meanwhile.
 - The editor moves, too: tools, cropping, turning, the history and before/after.
+- Mite installs itself, for one user and without administrator rights: into the Start
+  menu, the programs that open pictures and videos, and the list of installed programs,
+  from where it can be removed. A portable copy keeps everything in its own folder.
+- Settings: Mite can be made the program that opens pictures and videos.
+- Printing has fast, standard and high quality, shades of grey and printing to the edge,
+  and remembers the printer.
+- Text recognition no longer cuts off the first and last letters of long lines, finds
+  very large letters, and reads letters like é in Latin texts.
+- The forward button of the mouse returns to the photo, whatever tab was open before it.
+- Opening a photo from the gallery is a little calmer.
+- The networks of the editor give their memory back after a minute. The one that cuts out
+  the background held up to 12 GB of the graphics card until Mite was closed.
+- Builds for Windows on ARM, and packages made by GitHub Actions.
+- Updates: Mite looks for a newer version once a day, offers it on a card and replaces
+  itself. The settings can have it do that on its own, or never.
+- The release workflow can have the files signed by SignPath.

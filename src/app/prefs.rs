@@ -111,6 +111,7 @@ impl App {
             excluded: self.excluded.len(),
             stored: self.stored > 0,
             scan: self.has_scan(),
+            install: !crate::setup::is_installed(),
         };
         let wide = ui::prefs(&input).prefs?.note.w;
         let note = self.topic_texts(p.topic).1;
@@ -159,7 +160,7 @@ impl App {
                 }
             }
             Action::Reset => self.ask(About::Resetting),
-            Action::Welcome => {
+            Action::Welcome | Action::Install => {
                 self.prefs = None;
                 return false;
             }
@@ -173,7 +174,8 @@ impl App {
             | Action::Motion(_)
             | Action::Slide(_)
             | Action::Enlarge
-            | Action::Endless => return false,
+            | Action::Endless
+            | Action::MakeDefault => return false,
             Action::Bars(_)
             | Action::Shades
             | Action::Rounded
@@ -190,6 +192,7 @@ impl App {
             | Action::ForGood
             | Action::DeleteStored => return false,
             Action::Model(_) | Action::FindText | Action::Scan(_) => return false,
+            Action::Updates(_) | Action::CheckNow | Action::Renew => return false,
             Action::Credit | Action::Terms | Action::Issues | Action::NoticeStop => return false,
             Action::Minimize | Action::Maximize | Action::Close => return false,
             _ => {}
@@ -218,6 +221,7 @@ impl App {
         if self.even != d.even {
             self.switch_even();
         }
+        self.updates = d.updates;
         self.set_small_side(d.how.small_side);
         self.effects.push(Effect::SaveSettings);
         self.relayout();

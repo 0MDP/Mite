@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- For SignPath, artifact configuration "programs": what is built, before it is packed. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file path="x86_64-pc-windows-msvc/release/mite.exe" product-name="Mite" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+    <pe-file path="aarch64-pc-windows-msvc/release/mite.exe" product-name="Mite" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

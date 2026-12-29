@@ -141,6 +141,9 @@ impl App {
         self.folders_of_settings(g, l);
         for (id, symbol, name) in [
             (Id::Exclude, Symbol::Plus, s.add_folder),
+            (Id::MakeDefault, Symbol::Photos, s.make_default),
+            (Id::Install, Symbol::Desktop, s.install_here),
+            (Id::CheckNow, Symbol::FolderDownloads, s.check_now),
             (Id::Welcome, Symbol::Sparkles, s.welcome_again),
             (Id::Bug, Symbol::Bug, s.report),
             (Id::Credit, Symbol::Link, s.icons_by),

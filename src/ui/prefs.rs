@@ -72,6 +72,8 @@ pub struct PrefsInput {
     pub excluded: usize,
     pub stored: bool,
     pub scan: bool,
+    /// This copy is not yet one of the user's programs.
+    pub install: bool,
 }
 
 #[cfg(test)]
@@ -89,6 +91,7 @@ impl Default for PrefsInput {
             excluded: 0,
             stored: false,
             scan: false,
+            install: true,
         }
     }
 }
@@ -173,7 +176,10 @@ fn groups(i: &PrefsInput) -> Vec<(Option<Head>, Group)> {
             Group::Rows(vec![(Id::Autoplay, ROW), (Id::Even, ROW), (Id::DefaultVolume, SLIDE)]),
         )],
         Topic::Files => {
-            let mut all = vec![(None, rows(&[Id::AskDelete, Id::ForGood]))];
+            let mut own = vec![(Id::MakeDefault, LINK)];
+            own.extend(i.install.then_some((Id::Install, LINK)));
+            let mut all =
+                vec![(None, Group::Rows(own)), (None, rows(&[Id::AskDelete, Id::ForGood]))];
             if i.stored {
                 all.push((Some(Head::Stored), rows(&[Id::Stored])));
             }
@@ -189,7 +195,9 @@ fn groups(i: &PrefsInput) -> Vec<(Option<Head>, Group)> {
         }
         Topic::About => {
             let links = |ids: &[Id]| Group::Rows(ids.iter().map(|id| (*id, LINK)).collect());
+            let updates = vec![choice(Choice::Updates), (Id::CheckNow, LINK)];
             vec![
+                (None, Group::Rows(updates)),
                 (None, links(&[Id::Welcome, Id::Bug])),
                 (None, links(&[Id::Credit, Id::Terms])),
                 (None, links(&[Id::Reset])),

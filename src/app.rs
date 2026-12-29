@@ -13,12 +13,14 @@ mod editor;
 mod export;
 pub mod flow;
 mod info;
+mod installing;
 mod outside;
 mod people;
 mod prefs;
 mod printing;
 mod reading;
 mod seeing;
+mod updating;
 mod waiting;
 mod welcome;
 
@@ -55,7 +57,8 @@ use crate::people::Person;
 use crate::search::Engine;
 use crate::seeker::Sight;
 use crate::seeker::{Scan, Senses};
-use crate::settings::{Backdrop, Bars, Language, Motion, Repeat, Scheme, Settings};
+use crate::settings::{Backdrop, Bars, Language, Motion, Repeat, Scheme, Settings, Updates};
+use crate::setup::Task;
 use crate::shell::Locale;
 use crate::sound::{BANDS, Bands};
 use crate::strip::Strip;
@@ -74,6 +77,7 @@ use flow::{DISSOLVE, Flow, TURN};
 pub use info::Does;
 pub use info::{Block, INFO_TOP, Info, SAMPLE_BYTES, SAMPLE_SIZE};
 use outside::Tv;
+use updating::Updater;
 use waiting::{Batch, Fetching};
 
 pub use reading::{TextScan, model_rows};
@@ -154,10 +158,12 @@ pub enum Timer {
     Spin,
     /// Ask for the map again.
     Map,
+    /// Whether there is a newer version.
+    Update,
 }
 
 impl Timer {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Animation,
         Self::Slide,
         Self::Tip,
@@ -173,6 +179,7 @@ impl Timer {
         Self::News,
         Self::Spin,
         Self::Map,
+        Self::Update,
     ];
 }
 
@@ -202,6 +209,17 @@ pub enum Effect {
     /// Write a file, and tell `on_saved`.
     Save(shell::Save),
     SaveSettings,
+    /// Puts this program among those of the user, and tells `on_installed`.
+    Install {
+        on_desktop: bool,
+    },
+    /// Takes it away, and tells `on_removed`.
+    Uninstall {
+        forget: bool,
+    },
+    Launch(PathBuf),
+    /// Windows asks which program is to open pictures.
+    MakeDefault,
     /// Deletes the icons, and says so if that does not work.
     DropIcons {
         tell: bool,
@@ -416,6 +434,10 @@ pub enum Action {
     Topic(Topic),
     Motion(Motion),
     Slide(u8),
+    Updates(Updates),
+    CheckNow,
+    /// The button on the card about a newer version.
+    Renew,
     Enlarge,
     Endless,
     /// Everything is to be as it was at first.
@@ -427,6 +449,12 @@ pub enum Action {
     Backward,
     Onward,
     Ahead(u8),
+    /// About being one of the user's programs.
+    Install,
+    Launch,
+    Uninstall,
+    Mark,
+    MakeDefault,
     SortBy(Sort),
     Descending(bool),
     GroupBy(Group),
@@ -978,6 +1006,8 @@ pub struct App {
     /// The current picture is about to be printed.
     pub printing: Option<Printing>,
     printed: printing::Habits,
+    /// What the driver was told in its own window is still to be looked at.
+    asked_driver: bool,
     /// Whether to delete several files, and whether that is asked at all.
     pub question: Option<Question>,
     pub editor: Option<Editor>,
@@ -987,9 +1017,14 @@ pub struct App {
     fetching: Option<Fetching>,
     fetch_next: VecDeque<Brain>,
     news: Option<Notice>,
+    pub updates: Updates,
+    updates_asked: u64,
+    pub updater: Updater,
     pub quick_draw: bool,
     /// What is asked the first time.
     pub welcome: Option<Welcome>,
+    /// This window is only there to install or to remove Mite. It leaves no trace.
+    pub setup: bool,
     /// The settings are open, and what they were about the last time.
     pub prefs: Option<Prefs>,
     last_topic: Topic,
@@ -1062,6 +1097,7 @@ impl App {
             ui_scale: settings.ui_scale,
             text_scale: settings.text_scale,
             welcome: None,
+            setup: false,
             prefs: None,
             last_topic: Topic::Looks,
             samples: Samples::default(),
@@ -1198,7 +1234,8 @@ impl App {
             live: Live::default(),
             export: None,
             printing: None,
-            printed: Default::default(),
+            printed: printing::Habits::with(settings.printer),
+            asked_driver: false,
             question: None,
             editor: None,
             copied: None,
@@ -1224,6 +1261,9 @@ impl App {
             flow: Flow::default(),
             laid: None,
             slide: settings.slide,
+            updates: settings.updates,
+            updates_asked: settings.updates_asked,
+            updater: Updater::default(),
             enlarge: settings.enlarge,
             endless: settings.endless,
             fullscreen: false,
@@ -1247,6 +1287,7 @@ impl App {
         Settings {
             window: None,
             maximized: false,
+            printer: self.printed.printer.clone(),
             filmstrip: self.filmstrip,
             scheme: self.scheme,
             backdrop: self.backdrop,
@@ -1284,6 +1325,8 @@ impl App {
             others: Vec::new(),
             motion: self.motion,
             slide: self.slide,
+            updates: self.updates,
+            updates_asked: self.updates_asked,
             enlarge: self.enlarge,
             endless: self.endless,
             bars: self.bars,
@@ -1510,10 +1553,11 @@ impl App {
         let label = |text: &str, extra: f32| {
             self.gfx.as_ref().map_or(80.0, |g| g.text_width(text, Font::Body)) + extra
         };
-        if self.notice().is_some() && !self.fullscreen {
+        if let Some(n) = self.notice().filter(|_| !self.fullscreen) {
             let text = f32::from(self.text_scale) / 100.0;
             let size = (self.width(), self.height());
-            ui::notice(&mut self.layout, size, text);
+            let button = n.button.map(|s| label(s, 28.0));
+            ui::notice(&mut self.layout, size, text, button);
         }
         if let Some(e) = &self.export {
             let (w, h) = (self.width(), self.height());
@@ -1937,7 +1981,9 @@ impl App {
         self.aspects = self.gallery.aspects.clone();
         self.at.set(index);
         self.source = Some(self.gallery.place.clone());
+        // From here on the way forward leads to this picture.
         self.onward.clear();
+        self.ahead.clear();
         self.opened = Some(Instant::now());
         if self.current.as_ref() == Some(&path) {
             return self.return_to_picture();
@@ -3439,6 +3485,7 @@ impl App {
                 Done::Studio(made) => self.on_studio(made),
                 Done::Tile(got) => self.on_tile(got),
                 Done::Fetch(brain, progress) => self.on_fetch(brain, progress),
+                Done::Update(news) => self.on_update(news),
                 Done::Copy(path, turns, pixels) => {
                     self.pending.remove(&Job::Copy(path.clone(), turns));
                     match pixels {
@@ -3796,6 +3843,7 @@ impl App {
             Timer::Moving => self.move_on(),
             Timer::Spin => self.turn(),
             Timer::Map => self.ask_for_tiles_again(),
+            Timer::Update => self.on_update_timer(),
             Timer::Caret if self.typing() => {
                 self.caret = !self.caret;
                 self.effects.push(Effect::SetTimer(Timer::Caret, BLINK));
@@ -4726,6 +4774,9 @@ impl App {
             Id::PrefsBack => Action::Settings,
             Id::Motion(motion) => Action::Motion(motion),
             Id::Slide(seconds) => Action::Slide(seconds),
+            Id::Updates(updates) => Action::Updates(updates),
+            Id::CheckNow => Action::CheckNow,
+            Id::Renew => Action::Renew,
             Id::Enlarge => Action::Enlarge,
             Id::Endless => Action::Endless,
             Id::Reset => Action::Reset,
@@ -4734,6 +4785,11 @@ impl App {
             Id::Backward => Action::Backward,
             Id::Onward => Action::Onward,
             Id::Ahead(n) => Action::Ahead(n),
+            Id::Install => Action::Install,
+            Id::Launch => Action::Launch,
+            Id::Uninstall => Action::Uninstall,
+            Id::Mark => Action::Mark,
+            Id::MakeDefault => Action::MakeDefault,
             Id::Formats => Action::FormatMenu,
             Id::Sort => Action::SortMenu,
             Id::Group => Action::GroupMenu,
@@ -4912,6 +4968,9 @@ impl App {
             Action::Even => return self.switch_even(),
             Action::Motion(motion) => return self.set_motion(motion),
             Action::Slide(seconds) => return self.slide = seconds,
+            Action::Updates(updates) => return self.set_updates(updates),
+            Action::CheckNow => return self.check_now(),
+            Action::Renew => return self.go_on_with_update(),
             Action::Endless => return self.endless = !self.endless,
             Action::Enlarge => {
                 self.enlarge = !self.enlarge;
@@ -4996,6 +5055,9 @@ impl App {
             Action::Welcome => return self.start_welcome(),
             Action::SetUp | Action::Usual | Action::Backward => return,
             Action::Onward | Action::Ahead(_) => return,
+            Action::Install => return self.start_setup(Task::Install, false),
+            Action::MakeDefault => return self.effects.push(Effect::MakeDefault),
+            Action::Launch | Action::Uninstall | Action::Mark => return,
             Action::Issues => return self.effects.push(Effect::OpenLink(ISSUES.to_owned())),
             Action::ClosePanel => {
                 self.panel = None;
@@ -5215,6 +5277,9 @@ impl App {
             | Action::Topic(_)
             | Action::Motion(_)
             | Action::Slide(_)
+            | Action::Updates(_)
+            | Action::CheckNow
+            | Action::Renew
             | Action::Enlarge
             | Action::Endless
             | Action::Reset
@@ -5247,6 +5312,11 @@ impl App {
             | Action::Backward
             | Action::Onward
             | Action::Ahead(_)
+            | Action::Install
+            | Action::Launch
+            | Action::Uninstall
+            | Action::Mark
+            | Action::MakeDefault
             | Action::Issues
             | Action::On(_)
             | Action::NoticeStop
@@ -5989,6 +6059,7 @@ impl App {
                 (self.room_name(room), "")
             }
             Id::NoticeStop if self.notice().is_some_and(|n| n.goes_on) => (s.hide_card, ""),
+            Id::NoticeStop if self.layout.rect(Id::Renew).is_some() => (s.later, ""),
             Id::NoticeStop => (s.cancel, ""),
             Id::Stored => (s.delete_stored, ""),
             Id::PanelMarkdown => (s.copy_markdown, ""),
@@ -6058,6 +6129,8 @@ impl App {
             Id::PanelClose => (s.close, "Esc"),
             Id::SaveMenu => (s.more_ways, ""),
             Id::Printing(ui::Press::Setup) => (s.printer_setup, ""),
+            Id::Printing(ui::Press::Quality(0)) => (s.print_fast, ""),
+            Id::Printing(ui::Press::Margin(0)) => (s.print_borderless, ""),
             Id::Printing(ui::Press::Lie(false)) => (s.paper_upright, ""),
             Id::Printing(ui::Press::Lie(true)) => (s.paper_wide, ""),
             Id::Include(_) => (s.show_again, ""),

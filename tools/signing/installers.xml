@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- For SignPath, artifact configuration "installers": the packed programs are signed already. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file path="Mite-${version}-x64-setup.exe" product-name="Mite" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+    <pe-file path="Mite-${version}-arm64-setup.exe" product-name="Mite" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

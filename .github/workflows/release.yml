@@ -1,0 +1,136 @@
+# Builds everything there is to download. A tag like v0.1.0 also makes a draft of a
+# release with it, which somebody has to look at and publish.
+#
+# The files are signed if the repository has a variable SIGNPATH_ORGANIZATION and a
+# secret SIGNPATH_API_TOKEN: first the programs, then the installers made of them.
+# Somebody has to approve both at SignPath. See tools/signing.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-pc-windows-msvc, aarch64-pc-windows-msvc]
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup target add $env:TARGET
+      - run: cargo build --release --locked --target $env:TARGET
+      - run: |
+          New-Item -ItemType Directory "built\$env:TARGET\release"
+          Copy-Item "target\$env:TARGET\release\mite.exe", "target\$env:TARGET\release\mite.icons" "built\$env:TARGET\release"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: built-${{ matrix.target }}
+          path: built
+          if-no-files-found: error
+
+  package:
+    needs: build
+    runs-on: windows-latest
+    env:
+      SIGNED: ${{ vars.SIGNPATH_ORGANIZATION != '' && github.ref_type == 'tag' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: built-*
+          merge-multiple: true
+          path: target
+      - id: about
+        run: |
+          $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "(.+?)"').Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+              throw "The tag is not that of version $version."
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - if: env.SIGNED == 'true'
+        id: programs
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-programs
+          path: target/*/release/mite.exe
+          if-no-files-found: error
+      - if: env.SIGNED == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION }}
+          project-slug: mite
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: programs
+          github-artifact-id: ${{ steps.programs.outputs.artifact-id }}
+          parameters: |
+            version: "${{ steps.about.outputs.version }}"
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: target
+
+      # What is signed has to be open source, and the icons are not.
+      - run: |
+          foreach ($target in 'x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc') {
+              .\tools\package.ps1 -Target $target -NoIcons:($env:SIGNED -eq 'true')
+          }
+
+      - if: env.SIGNED == 'true'
+        id: installers
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-installers
+          path: target/dist/*-setup.exe
+          if-no-files-found: error
+      - if: env.SIGNED == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION }}
+          project-slug: mite
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: installers
+          github-artifact-id: ${{ steps.installers.outputs.artifact-id }}
+          parameters: |
+            version: "${{ steps.about.outputs.version }}"
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: target/dist
+
+      # Of the files as they are now.
+      - working-directory: target/dist
+        run: |
+          Remove-Item SHA256SUMS.txt
+          Get-ChildItem -File | Sort-Object Name | ForEach-Object {
+              '{0}  {1}' -f (Get-FileHash $_.FullName).Hash.ToLower(), $_.Name
+          } | Set-Content SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: target/dist/*
+          if-no-files-found: error
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: dist
+      - run: gh release create "$TAG" dist/* --repo "$REPO" --draft --title "Mite ${TAG#v}" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}

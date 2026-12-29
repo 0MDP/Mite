@@ -18,6 +18,10 @@ use crate::model::Network;
 /// enlarged to.
 const LARGE: f32 = 2240.0;
 const SMALL: f32 = 1100.0;
+/// Letters that fill much of the picture are too large to be seen as such there. They
+/// are found in one of this size, and are at least so high, as a part of it.
+const FAR: f32 = 640.0;
+const HUGE: f32 = 0.06;
 /// Height of a line, as the networks expect it.
 const TALL: usize = 48;
 /// The least width they are given, and the most.
@@ -301,7 +305,18 @@ impl Reader {
 
     /// The files are in `dir`.
     pub fn read(&self, dir: &Path, p: &Pixels) -> Result<Vec<Line>> {
-        let found = self.find(dir, p, LARGE, SMALL)?;
+        let mut found = self.find(dir, p, LARGE, SMALL)?;
+        let huge = HUGE * p.w.max(p.h) as f32;
+        for far in self.find(dir, p, FAR, FAR)? {
+            // Parts of such a letter can look like a line of tiny ones.
+            let same = |s: &Slab| {
+                s.w.min(s.h) > 0.4 * far.w.min(far.h)
+                    && (far.contains(s.x, s.y) || s.contains(far.x, far.y))
+            };
+            if far.w.min(far.h) > huge && !found.iter().any(same) {
+                found.push(far);
+            }
+        }
         let order = self.order(dir, p, &found, 4)?;
         let mut lines = Vec::new();
         for at in found {
@@ -341,6 +356,13 @@ impl Reader {
                 }
             }
             if best.sure > 0.55 && self.is_text(dir, p, &place, &best)? {
+                if best.text.is_ascii() && best.text.contains(|c: char| c.is_alphabetic()) {
+                    // The usual one knows no letters like é, and takes them for an e.
+                    let other = self.guess(dir, 1, p, &place)?;
+                    if let Some(text) = accented(&best.text, &other.text) {
+                        best.text = text;
+                    }
+                }
                 let Guess { text, stops, .. } = best;
                 lines.push(Line { text, at: place, stops, ..Line::default() });
             }
@@ -457,8 +479,28 @@ impl Reader {
             let k = (kx * ky).sqrt();
             Slab { x: s.x * kx, y: s.y * ky, w: s.w * k, h: s.h * k, ..s }
         };
-        Ok(islands(&map, w as usize).into_iter().map(back).collect())
+        let found: Vec<Slab> = islands(&map, w as usize).into_iter().map(back).collect();
+        Ok((0..found.len()).map(|i| stretched(p, &found, i)).collect())
     }
+}
+
+/// The same text with the marks that the letters have in another reading of it, if that
+/// is the only difference besides spaces.
+fn accented(text: &str, other: &str) -> Option<String> {
+    let mut marked = other.chars().filter(|c| !c.is_whitespace());
+    let mut more = false;
+    let mut one = |c: char| {
+        if c.is_whitespace() {
+            return Some(c);
+        }
+        let m = marked.next()?;
+        // Latin letters with marks end here.
+        let is_marked = c.is_ascii_alphabetic() && ('\u{c0}'..'\u{250}').contains(&m);
+        more |= is_marked;
+        (m == c || is_marked).then_some(m)
+    };
+    let text = text.chars().map(&mut one).collect::<Option<String>>()?;
+    (more && marked.next().is_none()).then_some(text)
 }
 
 /// The same for letters that look the same in several alphabets.
@@ -589,6 +631,77 @@ fn spell(out: &[f32], letters: &[&str], more: f32) -> Guess {
     Guess { text, stops, sure: if count > 0 { sure / count as f32 } else { 0.0 } }
 }
 
+/// The network marks long lines too short, so that their first and last letters are cut
+/// off. This goes on at both ends for as long as there is something like the letters.
+fn stretched(p: &Pixels, all: &[Slab], i: usize) -> Slab {
+    /// In heights of the line: the longest way, the gap at which it ends, what is left
+    /// free after the last letter, and one step.
+    const FAR: f32 = 2.5;
+    const GAP: f32 = 0.32;
+    const FREE: f32 = 0.18;
+    const STEP: f32 = 0.05;
+    let quarter = std::f32::consts::FRAC_PI_2;
+    let at = all[i];
+    // Of large letters it sees enough, and what is beside them is seldom one.
+    if at.w.min(at.h) > HUGE * p.w.max(p.h) as f32 {
+        return at;
+    }
+    if at.h > 1.4 * at.w {
+        let lying = |s: &Slab| Slab { w: s.h, h: s.w, angle: s.angle + quarter, ..*s };
+        let turned: Vec<Slab> = all.iter().map(lying).collect();
+        let s = stretched(p, &turned, i);
+        return Slab { w: s.h, h: s.w, angle: at.angle, ..s };
+    }
+    // How much a column changes from top to bottom, without what is above and below.
+    let change = |x: f32| {
+        let (mut low, mut high) = ([255.0f32; 3], [0.0f32; 3]);
+        for n in 0..16 {
+            let (x, y) = at.outside(x, at.h * (0.14 + 0.72 * n as f32 / 15.0));
+            let c = sample(p, x, y);
+            for k in 0..3 {
+                (low[k], high[k]) = (low[k].min(c[k]), high[k].max(c[k]));
+            }
+        }
+        (0..3).map(|k| high[k] - low[k]).fold(0.0, f32::max)
+    };
+    let mut usual: Vec<f32> = (0..48).map(|n| change(at.w * (n as f32 + 0.5) / 48.0)).collect();
+    usual.sort_by(f32::total_cmp);
+    let least = (0.3 * usual[36]).max(14.0);
+    // Never into what was found beside it, nor out of the picture.
+    let beside = |s: &Slab| {
+        let (x, y) = at.inside(s.x, s.y);
+        let next = (y - at.h / 2.0).abs() < 0.5 * at.h.max(s.h) && s.w >= s.h;
+        next.then_some((x - s.w / 2.0, x + s.w / 2.0))
+    };
+    let others: Vec<_> =
+        (0..all.len()).filter(|n| *n != i).filter_map(|n| beside(&all[n])).collect();
+    let free = |x: f32| {
+        let (px, py) = at.outside(x, at.h / 2.0);
+        let inside = (0.0..p.w as f32).contains(&px) && (0.0..p.h as f32).contains(&py);
+        inside && !others.iter().any(|(from, to)| (*from..*to).contains(&x))
+    };
+    let more = |from: f32, way: f32| {
+        let (mut last, mut gone) = (0.0, 0.0);
+        while gone < FAR && gone - last < GAP && free(from + way * gone * at.h) {
+            gone += STEP;
+            if change(from + way * gone * at.h) > least {
+                last = gone;
+            }
+        }
+        if last == 0.0 {
+            return 0.0;
+        }
+        let mut end = last + FREE;
+        while end > last && !free(from + way * end * at.h) {
+            end -= STEP;
+        }
+        end.max(last) * at.h
+    };
+    let (left, right) = (more(0.0, -1.0), more(at.w, 1.0));
+    let (x, y) = at.outside((at.w + right - left) / 2.0, at.h / 2.0);
+    Slab { x, y, w: at.w + left + right, ..at }
+}
+
 /// The places in a map of where text may be that are certain enough.
 fn islands(map: &[f32], w: usize) -> Vec<Slab> {
     const THERE: f32 = 0.3;
@@ -711,6 +824,37 @@ mod tests {
         let f = found[0];
         assert!((f.angle - 0.3).abs() < 0.05 && (f.x - 100.0).abs() < 1.5, "{f:?}");
         assert!(f.w > 120.0 && f.w < 150.0 && f.h > 16.0 && f.h < 45.0, "{f:?}");
+    }
+
+    #[test]
+    fn letters_get_their_marks() {
+        let marked = accented("UNE IDEE (1)", "UNEIDÉE(1)");
+        assert_eq!(marked.as_deref(), Some("UNE IDÉE (1)"));
+        assert_eq!(accented("idea", "idea"), None);
+        assert_eq!(accented("idee", "idées"), None);
+        assert_eq!(accented("idol", "idél"), Some("idél".into()));
+        assert_eq!(accented("BOPOTA", "ВОРОТА"), None);
+    }
+
+    #[test]
+    fn lines_go_on_to_their_last_letter() {
+        // Strokes from 30 to 170, and more of them after a wide gap.
+        let one = |i: usize| {
+            let (x, y) = (i % 260, i / 260);
+            let ink = (15..25).contains(&y)
+                && ((30..170).contains(&x) || (200..250).contains(&x))
+                && x % 6 < 2;
+            if ink { [20, 20, 20, 255] } else { [240, 240, 240, 255] }
+        };
+        let p = Pixels { w: 260, h: 400, data: (0..260 * 400).flat_map(one).collect() };
+        let short = Slab { x: 100.0, y: 20.0, w: 80.0, h: 20.0, angle: 0.0 };
+        let ends = |s: Slab| (s.x - s.w / 2.0, s.x + s.w / 2.0);
+        let (from, to) = ends(stretched(&p, &[short], 0));
+        assert!((22.0..31.0).contains(&from) && (167.0..180.0).contains(&to), "{from} {to}");
+        // Not into what somebody else has.
+        let other = Slab { x: 160.0, y: 20.0, w: 20.0, h: 20.0, angle: 0.0 };
+        let (_, to) = ends(stretched(&p, &[short, other], 0));
+        assert!(to < 152.0, "{to}");
     }
 
     #[test]

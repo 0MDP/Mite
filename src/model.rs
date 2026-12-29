@@ -294,14 +294,10 @@ impl Networks {
         self.eraser.as_ref().ok_or(E_FAIL.into())
     }
 
-    /// Lets go of the files.
+    /// Lets go of the files, and of the memory: on a graphics card, the network that
+    /// cuts out alone takes gigabytes of it.
     pub fn close(&mut self) {
         *self = Self { slow: self.slow, ..Self::default() };
-    }
-
-    /// Frees the memory of those that read.
-    pub fn rest(&mut self) {
-        (self.reader, self.formulas) = Default::default();
     }
 
     /// Invents what may be behind what is to be erased.

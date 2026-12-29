@@ -1,5 +1,5 @@
 //! What is remembered between runs: a few `key=value` lines in
-//! `%LOCALAPPDATA%`. Anything unreadable falls back to the defaults.
+//! the folder of `data`. Anything unreadable falls back to the defaults.
 
 use std::path::PathBuf;
 
@@ -138,6 +138,24 @@ impl Motion {
     }
 }
 
+/// What happens when there is a newer version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Updates {
+    /// A card offers it.
+    Tell,
+    /// It is put in the place of this one, and used from the next start on.
+    Install,
+    /// Nobody asks for one.
+    Off,
+}
+
+impl Updates {
+    pub const ALL: [Self; 3] = [Self::Tell, Self::Install, Self::Off];
+}
+
+const UPDATES: [(&str, Updates); 3] =
+    [("tell", Updates::Tell), ("install", Updates::Install), ("off", Updates::Off)];
+
 /// How many seconds a slideshow can stay at a picture.
 pub const SLIDES: [u8; 4] = [3, 5, 10, 20];
 
@@ -223,6 +241,8 @@ pub struct Settings {
     pub filters: Filters,
     /// Folders whose path was typed, the last one first.
     pub recent: Vec<PathBuf>,
+    /// The one that was used last.
+    pub printer: Option<String>,
     /// Folders that no gallery shows, with everything inside.
     pub excluded: Vec<PathBuf>,
     /// Quiet videos are played louder and loud ones quieter.
@@ -248,6 +268,9 @@ pub struct Settings {
     /// It was allowed for all pictures at this place, and is not over yet. See
     /// `Place::key`.
     pub scan_on: Option<PathBuf>,
+    pub updates: Updates,
+    /// When somebody last asked for a newer version, in seconds since 1970.
+    pub updates_asked: u64,
     /// Lines only a newer version understands: they are not lost here.
     pub others: Vec<String>,
 }
@@ -305,11 +328,14 @@ impl Default for Settings {
             quick_draw: false,
             bars: Bars::Islands,
             motion: Motion::System,
+            updates: Updates::Tell,
+            updates_asked: 0,
             slide: 5,
             enlarge: true,
             endless: false,
             filters: Filters::new(),
             recent: Vec::new(),
+            printer: None,
             excluded: Vec::new(),
             even: true,
             site_icons: false,
@@ -346,8 +372,7 @@ fn volume(s: &str) -> Option<f32> {
 }
 
 fn file() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(base).join(crate::APP_ID).join("settings.txt"))
+    crate::data::folder().map(|dir| dir.join("settings.txt"))
 }
 
 impl Settings {
@@ -399,8 +424,8 @@ impl Settings {
         take!(scheme, film_h, panel_w);
         take!(ask_delete, volume, autoplay, repeat, muted, wheel_leafs, glow, rounded);
         take!(quick_draw, bars, even, site_icons, face_names, for_good, asked_text, asked_search);
-        take!(motion, slide, enlarge, endless);
-        take!(clever, find_text, scan, put_off, scan_on);
+        take!(updates, updates_asked, motion, slide, enlarge, endless);
+        take!(clever, find_text, scan, put_off, scan_on, printer);
         // The window that is closed last decides where the next one opens.
         (all.window, all.maximized) = (self.window, self.maximized);
 
@@ -496,6 +521,7 @@ impl Settings {
                 "muted" => s.muted = value == "1",
                 "exclude" if !value.is_empty() => s.excluded.push(value.into()),
                 "recent" if s.recent.len() < MAX_RECENT => s.recent.push(value.into()),
+                "printer" if !value.is_empty() => s.printer = Some(value.to_owned()),
                 "glow" => s.glow = value == "1",
                 "even-volume" => s.even = value == "1",
                 "site-icons" => s.site_icons = value == "1",
@@ -522,9 +548,12 @@ impl Settings {
                     let known = value.parse().ok().filter(|v| SLIDES.contains(v));
                     s.slide = known.unwrap_or(s.slide);
                 }
+                "updates" => s.updates = named(&UPDATES, value).unwrap_or(s.updates),
+                "updates-asked" => s.updates_asked = value.parse().unwrap_or(0),
                 "enlarge" => s.enlarge = value == "1",
                 "endless" => s.endless = value == "1",
                 "wheel-leafs" => s.wheel_leafs = value == "1",
+                "printer" => {}
                 "exclude" | "recent" | "volume-of" => {}
                 _ if !key.is_empty() => s.others.push(format!("{key}={value}")),
                 _ => {}
@@ -592,6 +621,8 @@ impl Settings {
         out += &format!("bars={}\n", self.bars.name());
         out += &format!("animations={}\n", self.motion.name());
         out += &format!("slideshow={}\n", self.slide);
+        out += &format!("updates={}\n", name_of(&UPDATES, self.updates));
+        out += &format!("updates-asked={}\n", self.updates_asked);
         out += &format!("enlarge={}\n", u8::from(self.enlarge));
         out += &format!("endless={}\n", u8::from(self.endless));
         out += &format!("wheel-leafs={}\n", u8::from(self.wheel_leafs));
@@ -608,6 +639,9 @@ impl Settings {
         out += &format!("scan={}\n", self.scan.map_or("ask", |p| name_of(&PACES, p)));
         out += &format!("scan-put-off={}\n", u8::from(self.put_off));
         // A path that is not proper Unicode is not worth the trouble.
+        if let Some(printer) = &self.printer {
+            out += &format!("printer={printer}\n");
+        }
         for dir in self.recent.iter().filter_map(|d| d.to_str()) {
             out += &format!("recent={dir}\n");
         }
@@ -672,6 +706,8 @@ mod tests {
                 muted: true,
                 wheel_leafs: true,
                 motion: Motion::Off,
+                updates: Updates::Install,
+                updates_asked: 1_800_000_000,
                 slide: 10,
                 enlarge: false,
                 endless: true,
@@ -680,6 +716,7 @@ mod tests {
                 quick_draw: true,
                 bars: Bars::Floating,
                 filters: [(PathBuf::new(), formats), ("D:\\a=b, c".into(), icons)].into(),
+                printer: Some("Canon = 1".to_owned()),
                 recent: vec!["D:\\Фото = 1".into(), "C:\\b".into()],
                 excluded: vec!["D:\\Личное".into()],
                 even: false,

@@ -106,8 +106,7 @@ pub fn folder() -> Option<PathBuf> {
         // Tests are not to ask anybody, nor to look at what the user has.
         return std::env::var_os("MITE_MAP").map(PathBuf::from);
     }
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(base).join(crate::APP_ID).join("map"))
+    crate::data::folder().map(|dir| dir.join("map"))
 }
 
 fn data(s: &Shared, site: &mut Option<Site>, mut tile: Tile) -> Option<Vec<u8>> {

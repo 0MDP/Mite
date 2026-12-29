@@ -1,6 +1,8 @@
 //! What is asked the first time: how everything should look, and whether the terms for
 //! the icons are accepted. Until somebody has answered, it is asked again.
 
+use std::path::PathBuf;
+
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 
 use super::flow::TURN;
@@ -32,6 +34,10 @@ pub struct Welcome {
     pub zoom: f32,
     /// The page before this one, which gives way to it.
     pub before: Page,
+    /// When installing or removing: what can be chosen about that, and where the
+    /// program is now.
+    pub marked: bool,
+    pub exe: Option<PathBuf>,
 }
 
 /// What windows in miniature show. None of it belongs to anybody.
@@ -72,6 +78,8 @@ impl App {
             onward: true,
             zoom: 1.0,
             before: Page::Hello,
+            marked: false,
+            exe: None,
         });
         self.rescale();
         self.relayout();
@@ -106,6 +114,10 @@ impl App {
             Page::Bars => (s.page_bars, s.page_bars_note),
             Page::Ahead => (s.page_ahead, s.page_ahead_note),
             Page::Icons => (s.page_icons, s.page_icons_note),
+            Page::Install => (s.page_install, s.page_install_note),
+            Page::Installed => (s.page_installed, s.page_installed_note),
+            Page::Remove => (s.page_remove, s.page_remove_note),
+            Page::Removed => (s.page_removed, s.page_removed_note),
         }
     }
 
@@ -147,7 +159,7 @@ impl App {
         true
     }
 
-    fn turn_page(&mut self, page: Page) {
+    pub(super) fn turn_page(&mut self, page: Page) {
         let Some(w) = &mut self.welcome else { return };
         w.onward = page as usize > w.page as usize;
         (w.before, w.page, w.turned) = (w.page, page, 0.0);
@@ -159,6 +171,9 @@ impl App {
 
     /// Whether that is all there is to do about this command.
     pub(super) fn act_in_welcome(&mut self, action: Action) -> bool {
+        if let Some(done) = self.act_in_setup(&action) {
+            return done;
+        }
         let Some(w) = &mut self.welcome else { return false };
         let at = w.page as usize;
         match action {
@@ -237,7 +252,7 @@ impl App {
         }
     }
 
-    fn close_welcome(&mut self) {
+    pub(super) fn close_welcome(&mut self) {
         self.keep_view(TURN, None);
         self.welcome = None;
         self.rescale();

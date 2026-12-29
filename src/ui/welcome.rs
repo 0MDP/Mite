@@ -14,11 +14,30 @@ pub enum Page {
     /// What to download before it is needed.
     Ahead,
     Icons,
+    /// Not questions about the look, but whether Mite is to be one of the programs
+    /// of the user.
+    Install,
+    Installed,
+    Remove,
+    Removed,
 }
 
 impl Page {
     pub const ALL: [Self; 6] =
         [Self::Hello, Self::Text, Self::Backdrop, Self::Bars, Self::Ahead, Self::Icons];
+
+    /// The buttons of a page with nothing but the logo and two of them. The second
+    /// one of some is something to choose.
+    pub fn buttons(self) -> Option<(Id, Option<Id>)> {
+        Some(match self {
+            Self::Hello => (Id::SetUp, Some(Id::Usual)),
+            Self::Install => (Id::Install, Some(Id::Mark)),
+            Self::Installed => (Id::Launch, Some(Id::MakeDefault)),
+            Self::Remove => (Id::Uninstall, Some(Id::Mark)),
+            Self::Removed => (Id::Onward, None),
+            _ => return None,
+        })
+    }
 }
 
 pub struct WelcomeInput {
@@ -96,7 +115,7 @@ pub fn welcome(i: &WelcomeInput) -> Layout {
     let line = LINE_H * i.text;
     let mut p = WelcomeLayout { stage, ..Default::default() };
 
-    if i.page == Page::Hello {
+    if let Some((first, second)) = i.page.buttons() {
         let note = i.note as f32 * line;
         let all = 40.0 + 6.0 + LOGO + 20.0 + note + 32.0 + 2.0 * 46.0 + 10.0;
         let y = (TITLE_H + (i.h - TITLE_H - all) * 0.44).max(TITLE_H);
@@ -104,8 +123,8 @@ pub fn welcome(i: &WelcomeInput) -> Layout {
         p.logo = Rect::new(x, y + 46.0, wide, LOGO);
         p.note = Rect::new(x, p.logo.bottom() + 20.0, wide, note);
         let y = p.note.bottom() + 32.0;
-        l.items.push((Id::SetUp, Rect::new(x, y, wide, 46.0)));
-        l.items.push((Id::Usual, Rect::new(x, y + 56.0, wide, 46.0)));
+        l.items.push((first, Rect::new(x, y, wide, 46.0)));
+        l.items.extend(second.map(|id| (id, Rect::new(x, y + 56.0, wide, 46.0))));
         l.welcome = Some(p);
         return l;
     }
@@ -125,7 +144,8 @@ pub fn welcome(i: &WelcomeInput) -> Layout {
     let mut y = p.note.bottom() + 22.0;
     let first = l.items.len();
     match i.page {
-        Page::Hello => {}
+        // These are done already.
+        Page::Hello | Page::Install | Page::Installed | Page::Remove | Page::Removed => {}
         Page::Text => {
             for choice in Choice::ALL {
                 // The fonts are worth a closer look.
@@ -219,7 +239,8 @@ mod tests {
     #[test]
     fn everything_is_in_the_window() {
         for (w, h) in [(MIN_W, MIN_H), (900.0, 600.0), (1200.0, 800.0), (2560.0, 1400.0)] {
-            for page in Page::ALL {
+            let others = [Page::Install, Page::Installed, Page::Remove, Page::Removed];
+            for page in Page::ALL.into_iter().chain(others) {
                 let l = welcome(&input(w, h, page));
                 let p = l.welcome.as_ref().unwrap();
                 let inside = |r: Rect| r.x >= 0.0 && r.right() <= w && r.w > 0.0;

@@ -529,7 +529,7 @@ pub fn other_folders() -> [Option<PathBuf>; 4] {
     [FOLDERID_Documents, FOLDERID_Music, FOLDERID_Profile, FOLDERID_SkyDrive].map(known_folder)
 }
 
-fn known_folder(id: GUID) -> Option<PathBuf> {
+pub fn known_folder(id: GUID) -> Option<PathBuf> {
     // SAFETY: the returned string is freed by `take`.
     let path = unsafe { SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None).ok().map(take) };
     path.map(PathBuf::from)

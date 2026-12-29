@@ -17,8 +17,7 @@ const OFFSET: Duration = Duration::from_secs(11_644_473_600);
 
 fn file() -> Option<PathBuf> {
     // Tests must not touch the user's file.
-    let base = std::env::var_os("LOCALAPPDATA").filter(|_| !cfg!(test))?;
-    Some(PathBuf::from(base).join(crate::APP_ID).join("gallery.bin"))
+    crate::data::folder().filter(|_| !cfg!(test)).map(|dir| dir.join("gallery.bin"))
 }
 
 pub fn load() -> Option<Found> {

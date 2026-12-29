@@ -4,6 +4,8 @@
 //! Everything that asks a printer runs on a thread of its own, because some of them take
 //! seconds to answer. Lengths are in millimetres unless it says otherwise.
 
+mod ticket;
+
 use std::path::PathBuf;
 
 use windows::Win32::Foundation::{ERROR_CANCELLED, GetLastError, HWND};
@@ -117,6 +119,22 @@ impl Mode {
         Self(vec![0; bytes.max(size_of::<DEVMODEW>()).div_ceil(8)])
     }
 
+    /// # Safety
+    /// There have to be so many bytes.
+    unsafe fn copied(from: *const u8, bytes: usize) -> Self {
+        let mut mode = Self::with_room(bytes);
+        // SAFETY: there is room for them, in memory of its own.
+        unsafe { std::ptr::copy_nonoverlapping(from, mode.0.as_mut_ptr().cast(), bytes) };
+        mode
+    }
+
+    /// How long it is, with what only the driver knows, and where.
+    fn bytes(&self) -> (u32, *const DEVMODEW) {
+        let long = |m: &DEVMODEW| usize::from(m.dmSize) + usize::from(m.dmDriverExtra);
+        let long = self.get().map_or(0, long).min(self.0.len() * 8);
+        (long as u32, self.0.as_ptr().cast())
+    }
+
     fn get(&self) -> Option<&DEVMODEW> {
         // SAFETY: there is room for one at least, and any bits are valid in it.
         (!self.0.is_empty()).then(|| unsafe { &*self.0.as_ptr().cast() })
@@ -196,7 +214,7 @@ pub enum Quality {
 }
 
 impl Quality {
-    pub const ALL: [Self; 4] = [Self::Usual, Self::Draft, Self::Medium, Self::High];
+    pub const ALL: [Self; 3] = [Self::Draft, Self::Medium, Self::High];
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -216,6 +234,11 @@ pub struct Abilities {
     pub mode: Mode,
     /// What cannot be printed on at the left, top, right and bottom of upright paper.
     pub edges: [f32; 4],
+    /// How it is set now.
+    pub quality: Quality,
+    /// Whether it can print up to the edge, and whether it is set to do that.
+    pub borderless: bool,
+    pub is_borderless: bool,
 }
 
 /// What is to be printed, and how.
@@ -224,6 +247,8 @@ pub struct Order {
     pub printer: String,
     pub mode: Mode,
     pub quality: Quality,
+    /// Up to the edge or not, if it can do both.
+    pub borderless: Option<bool>,
     /// With what was done to the photo; where it says how large, that does not matter.
     pub plan: Plan,
     pub from: (u32, u32),
@@ -398,12 +423,42 @@ fn abilities(name: &str, wishes: Option<Mode>) -> Option<Abilities> {
     let mut upright = mode.clone();
     upright.lay(false);
     let edges = Device::open(&p.1, &upright).map_or([0.0; 4], |d| d.edges());
-    Some(Abilities { papers, media, color, mode, edges })
+    // Not every driver answers this.
+    let offer = ticket::offer(name, &mode).unwrap_or_default();
+    Some(Abilities {
+        papers,
+        media,
+        color,
+        mode,
+        edges,
+        quality: offer.quality,
+        borderless: offer.borderless,
+        is_borderless: offer.is_borderless,
+    })
+}
+
+/// With wishes that only the driver understands, or else as close to them as possible.
+fn wished(name: &str, mode: &Mode, quality: Quality, borderless: Option<bool>) -> Mode {
+    if quality == Quality::Usual && borderless.is_none() {
+        return mode.clone();
+    }
+    ticket::with(name, mode, quality, borderless).unwrap_or_else(|_| {
+        let mut mode = mode.clone();
+        mode.set_quality(quality);
+        mode
+    })
 }
 
 /// Lets the driver ask for everything else it wants to know. Blocks until it is answered.
-pub fn ask_driver(window: HWND, name: &str, mode: &Mode) -> Option<Mode> {
-    Printer::open(name)?.mode(Some(mode), Some(window))
+pub fn ask_driver(
+    window: HWND,
+    name: &str,
+    mode: &Mode,
+    quality: Quality,
+    borderless: Option<bool>,
+) -> Option<Mode> {
+    let mode = wished(name, mode, quality, borderless);
+    Printer::open(name)?.mode(Some(&mode), Some(window))
 }
 
 /// Something to draw on, in pixels of the printer.
@@ -447,8 +502,7 @@ fn print(f: &IWICImagingFactory, order: &Order) -> Outcome {
 
 fn printed(f: &IWICImagingFactory, order: &Order) -> Option<Outcome> {
     let p = Printer::open(&order.printer)?;
-    let mut mode = order.mode.clone();
-    mode.set_quality(order.quality);
+    let mut mode = wished(&order.printer, &order.mode, order.quality, order.borderless);
     mode.lay(order.wide);
     let mode = p.mode(Some(&mode), None)?;
     let device = Device::open(&p.1, &mode)?;
@@ -609,8 +663,15 @@ mod tests {
         let (all, usual) = printers();
         for name in &all {
             let a = abilities(name, None);
-            let a = a.map(|a| (a.papers.len(), a.media.len(), a.color, a.edges, a.mode.paper()));
-            println!("{name}: {a:?}");
+            let Some(a) = a else { continue };
+            println!("{name}: {} papers, colour {}, {:?}", a.papers.len(), a.color, a.edges);
+            println!("  {:?}, borderless {} {}", a.quality, a.borderless, a.is_borderless);
+            for (q, edge) in [(Quality::Draft, false), (Quality::High, true)] {
+                let mode = wished(name, &a.mode, q, a.borderless.then_some(edge));
+                let set = Printer::open(name).unwrap().mode(Some(&mode), None).unwrap();
+                let now = ticket::offer(name, &set).unwrap();
+                println!("  {q:?} {edge}: {now:?}, paper {} {}", set.paper(), set.in_color());
+            }
         }
         println!("{:?}", all.get(usual));
     }
@@ -640,6 +701,7 @@ mod tests {
                 printer: printer.to_owned(),
                 mode: mode.clone(),
                 quality: Quality::High,
+                borderless: None,
                 plan: Plan {
                     path: path.clone(),
                     turns: 0,

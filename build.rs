@@ -120,7 +120,12 @@ fn main() {
     r.set_icon_with_id("assets/file.ico", "2");
     r.set_manifest_file("assets/app.manifest");
     r.set("ProductName", "Mite");
+    // This is the name in the Task Manager.
     r.set("FileDescription", "Mite");
+    r.set("CompanyName", "0MDP");
+    r.set("LegalCopyright", "© 2026 0MDP, AGPL-3.0");
+    r.set("OriginalFilename", "mite.exe");
+    r.set("InternalName", "mite");
     r.compile().expect("the resource compiler of the Windows SDK is needed to build");
 
     let out = std::env::var("OUT_DIR").unwrap();

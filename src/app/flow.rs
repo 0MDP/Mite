@@ -22,7 +22,9 @@ use crate::ui::{Extra, Id, Rect, Room, TITLE_H};
 
 /// Seconds a view takes to give way to another one, and a picture to fly.
 pub const TURN: f32 = 0.22;
-pub const FLIGHT: f32 = 0.34;
+pub const FLIGHT: f32 = 0.44;
+/// The way back is known already.
+const RETURN: f32 = 0.36;
 /// The same between the window and the full screen.
 const LEAP: f32 = 0.38;
 /// The same for one picture of a slideshow.
@@ -398,7 +400,7 @@ impl App {
         let path = self.current.clone().filter(there);
         let from = self.photo_place();
         let flight = path.zip(from).map(|(path, from)| Flight { path, from, way: Way::Back });
-        self.keep_view(FLIGHT, flight);
+        self.keep_view(RETURN, flight);
     }
 
     /// The window is about to fill the screen, or to get smaller again. Its corner will be

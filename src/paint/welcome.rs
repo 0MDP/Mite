@@ -66,11 +66,24 @@ impl App {
                 });
             });
         }
-        if w.page == Page::Hello {
+        if let Some((first, second)) = w.page.buttons() {
+            let s = self.s;
+            let (one, two) = match w.page {
+                Page::Install if crate::setup::is_there() => (s.update, s.on_desktop),
+                Page::Install => (s.install, s.on_desktop),
+                Page::Installed => (s.launch, s.make_default),
+                Page::Remove => (s.uninstall, s.forget_all),
+                Page::Removed => (s.close, ""),
+                _ => (s.set_up, s.just_usual),
+            };
             self.welcome_head(g);
             self.logo(g, l.logo, ease(w.opened));
-            self.main_button(g, Id::SetUp, self.s.set_up);
-            return self.plain_button(g, Id::Usual, self.s.just_usual);
+            self.main_button(g, first, one);
+            return match second {
+                Some(Id::Mark) => self.mark_row(g, two, w.marked),
+                Some(id) => self.plain_button(g, id, two),
+                None => {}
+            };
         }
         self.plain_button(g, Id::Backward, self.s.backward);
         let last = w.page == Page::Icons;
@@ -90,9 +103,19 @@ impl App {
         let (Some(w), Some(l)) = (&self.welcome, &self.layout.welcome) else { return };
         let (title, note) = self.welcome_texts(w.page);
         // On the first page it leads to the logo.
-        let c = if w.page == Page::Hello { self.theme.dim() } else { self.theme.text() };
+        let c = if w.page.buttons().is_some() { self.theme.dim() } else { self.theme.text() };
         g.text(title, Font::Headline, l.head, Align::Left, c);
         self.welcome_text(g, note, l.note);
+    }
+
+    /// Something to choose below the button that does it.
+    fn mark_row(&self, g: &Gfx, name: &str, on: bool) {
+        let Some(r) = self.layout.rect(Id::Mark) else { return };
+        g.fill(r, PLATE_RADIUS, self.theme.ink(0.06 * self.glow_of(Id::Mark)));
+        let mark = Rect::new(r.x + 12.0, r.center().1 - 10.0, 20.0, 20.0);
+        self.check(g, mark, on);
+        let line = Rect::new(r.x + 44.0, r.y, r.w - 52.0, r.h);
+        g.text(name, Font::Body, line, Align::Left, self.theme.text());
     }
 
     /// The icon, whose tiles come together, and the name in its colours.

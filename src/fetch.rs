@@ -227,8 +227,7 @@ pub fn folder() -> Option<PathBuf> {
         // What is on the computer must not make a difference.
         return std::env::var_os("MITE_MODELS").map(PathBuf::from);
     }
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(base).join(crate::APP_ID).join("models"))
+    crate::data::folder().map(|dir| dir.join("models"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

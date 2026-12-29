@@ -212,8 +212,7 @@ pub struct Faces {
 impl Faces {
     /// Tests have none of their own unless they say where.
     pub fn place() -> Option<PathBuf> {
-        let base = std::env::var_os("LOCALAPPDATA").filter(|_| !cfg!(test))?;
-        Some(PathBuf::from(base).join(crate::APP_ID).join("people.bin"))
+        crate::data::folder().filter(|_| !cfg!(test)).map(|dir| dir.join("people.bin"))
     }
 
     /// Where an earlier version kept them.

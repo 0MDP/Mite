@@ -3,7 +3,7 @@
 use super::*;
 use crate::app::Printing;
 use crate::app::flow::Key;
-use crate::printing::{MARGINS, Size, placed};
+use crate::printing::{MARGINS, Quality, Size, placed};
 use crate::ui::{Press, PrintLayout};
 
 /// Below this many pixels per inch, one sees that there are too few.
@@ -33,9 +33,17 @@ impl App {
             return self.no_printer(g, l.column);
         }
         self.fields(g, p);
-        let labels = [s.paper_lies, s.copies, s.photo_size, s.on_paper, s.margins];
+        let labels =
+            [s.quality, s.ink, s.paper_lies, s.copies, s.photo_size, s.on_paper, s.margins];
         for (r, name) in l.labels.iter().zip(labels) {
             g.text(name, Font::Caption, *r, Align::Left, t.dim());
+        }
+        for (n, quality) in Quality::ALL.into_iter().enumerate() {
+            let name = [s.quality_draft, s.quality_medium, s.quality_high][n];
+            self.chip(g, Id::Printing(Press::Quality(n as u8)), name, p.quality == quality);
+        }
+        for (on, name) in [(true, s.in_color), (false, s.in_gray)] {
+            self.chip(g, Id::Printing(Press::Ink(on)), name, p.in_color() == on);
         }
         for wide in [false, true] {
             let id = Id::Printing(Press::Lie(wide));
@@ -160,8 +168,6 @@ impl App {
             (Press::Printer, s.printer, printer.map_or(s.printer_asked.to_owned(), Clone::clone)),
             (Press::Paper, s.paper, known(p.paper().map(|p| &*p.name))),
             (Press::Media, s.paper_kind, known(p.media())),
-            (Press::Quality, s.quality, self.quality_name(p.quality).to_owned()),
-            (Press::Ink, s.ink, (if p.in_color() { s.in_color } else { s.in_gray }).to_owned()),
         ] {
             let id = Id::Printing(press);
             let Some(r) = self.layout.rect(id) else { continue };

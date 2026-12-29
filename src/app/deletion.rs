@@ -160,6 +160,8 @@ impl App {
         self.pressed = None;
         self.set_hover(None);
         self.relayout();
+        // Whoever stays after all does not want another start, either.
+        self.updater.restart &= yes;
         match q.about {
             About::Networks => {
                 self.asked_text = true;

@@ -15,6 +15,7 @@ mod app;
 mod cast;
 mod catalog;
 mod codes;
+mod data;
 mod decode;
 mod drawing;
 mod edit;
@@ -46,6 +47,7 @@ mod scenes;
 mod search;
 mod seeker;
 mod settings;
+mod setup;
 mod shell;
 mod sizes;
 mod sound;
@@ -53,6 +55,7 @@ mod strip;
 mod studio;
 mod trace;
 mod ui;
+mod update;
 mod video;
 mod view;
 mod web;
@@ -70,6 +73,7 @@ use windows::core::{HSTRING, Result, w};
 
 use catalog::{Place, Query};
 use loader::{Job, Loader};
+use setup::Task;
 
 /// Shown to people.
 pub const APP_NAME: &str = "Mite";
@@ -78,6 +82,7 @@ pub const APP_ID: &str = "mite";
 
 fn main() {
     let (mut path, mut welcome) = (None, false);
+    let (mut task, mut quiet) = (setup::is_setup().then_some(Task::Install), false);
     for arg in std::env::args_os().skip(1) {
         // Prints how long starting took, then exits.
         if arg == "--bench" {
@@ -85,13 +90,53 @@ fn main() {
         // Shows the window that is there the first time, whatever has been chosen.
         } else if arg == "--welcome" {
             welcome = true;
+        // Puts Mite among the programs of the user, or takes it away.
+        } else if setup::is_switch(&arg, "install") {
+            task = Some(Task::Install);
+        } else if setup::is_switch(&arg, "uninstall") {
+            task = Some(Task::Remove);
+        // Without any window.
+        } else if setup::is_switch(&arg, "quiet") {
+            quiet = true;
         } else {
             path = Some(PathBuf::from(arg));
         }
     }
+    if let Some(task) = task {
+        let done = if quiet { quietly(task) } else { run_setup(task) };
+        return done.unwrap_or_else(|e| if quiet { std::process::exit(1) } else { fatal(&e) });
+    }
     if let Err(e) = run(path, welcome) {
         fatal(&e);
     }
+}
+
+fn quietly(task: Task) -> Result<()> {
+    // SAFETY: first COM call of this thread.
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+    Ok(setup::quietly(task)?)
+}
+
+/// A window that is there for nothing else.
+fn run_setup(task: Task) -> Result<()> {
+    // SAFETY: first COM call of this thread.
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+    // As it was, except for what would keep it from being seen or have it do more.
+    let mut settings = settings::Settings::load();
+    (settings.icons, settings.maximized) = (None, false);
+    let dark = settings.scheme.dark().unwrap_or_else(shell::dark_mode);
+    let hwnd = window::create(&settings, dark)?;
+    let mica = window::set_backdrop(hwnd, settings.backdrop);
+    let mica = mica && settings.backdrop != settings::Backdrop::Plain;
+    let theme = paint::Theme { dark, accent: shell::accent(dark), mica };
+    let motion = settings.motion;
+    let strings = i18n::strings(settings.language);
+    let mut app = app::App::new(Loader::new((1920, 1080)), strings, theme, settings);
+    app.set_motion(motion);
+    app.start_setup(task, true);
+    window::start(hwnd, app, false)?;
+    window::message_loop();
+    Ok(())
 }
 
 fn run(path: Option<PathBuf>, welcome: bool) -> Result<()> {
@@ -149,6 +194,9 @@ fn run(path: Option<PathBuf>, welcome: bool) -> Result<()> {
     match path {
         Some(p) => app.open(p),
         None => app.open_gallery(Place::Home),
+    }
+    if !trace::enabled() {
+        app.look_for_updates();
     }
     window::start(hwnd, app, maximized)?;
     std::thread::spawn(shell::set_file_icon);

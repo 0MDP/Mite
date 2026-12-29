@@ -66,8 +66,7 @@ impl Sizes {
 /// Where such a file is.
 pub fn file(name: &str) -> Option<PathBuf> {
     // Tests must not fill the user's file.
-    let base = std::env::var_os("LOCALAPPDATA").filter(|_| !cfg!(test))?;
-    Some(PathBuf::from(base).join(crate::APP_ID).join(name))
+    crate::data::folder().filter(|_| !cfg!(test)).map(|dir| dir.join(name))
 }
 
 /// Changes whenever the file does (FNV-1a).

@@ -34,8 +34,7 @@ pub struct Texts {
 impl Texts {
     /// Tests have none of their own unless they say where.
     pub fn place() -> Option<PathBuf> {
-        let base = std::env::var_os("LOCALAPPDATA").filter(|_| !cfg!(test))?;
-        Some(PathBuf::from(base).join(crate::APP_ID).join("texts.bin"))
+        crate::data::folder().filter(|_| !cfg!(test)).map(|dir| dir.join("texts.bin"))
     }
 
     pub fn open(path: Option<&Path>) -> Self {

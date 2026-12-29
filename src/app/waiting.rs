@@ -51,6 +51,8 @@ pub struct Notice {
     pub symbol: Symbol,
     /// Closing the card only hides it.
     pub goes_on: bool,
+    /// What one can do about it, beside closing the card.
+    pub button: Option<&'static str>,
 }
 
 impl App {
@@ -148,7 +150,8 @@ impl App {
     pub(super) fn tell(&mut self, title: String, detail: String, well: bool) {
         let symbol = if well { Symbol::Done } else { Symbol::Info };
         let ended = Some(well);
-        self.news = Some(Notice { title, detail, part: None, ended, symbol, goes_on: false });
+        let (part, goes_on, button) = (None, false, None);
+        self.news = Some(Notice { title, detail, part, ended, symbol, goes_on, button });
         self.flow.news = Some(Instant::now());
         self.effects.push(Effect::SetTimer(Timer::News, NEWS_TIME));
     }
@@ -164,6 +167,7 @@ impl App {
                 ended: None,
                 symbol: Symbol::Edit,
                 goes_on: false,
+                button: None,
             });
         }
         if let Some(n) = &self.news {
@@ -171,6 +175,9 @@ impl App {
             return Some(Notice { title, detail, ..*n });
         }
         let Some(f) = &self.fetching else {
+            if let Some(notice) = self.update_notice() {
+                return Some(notice);
+            }
             let (task, done, all) = self.scan_progress()?;
             let (title, symbol) = match task {
                 Look::See => (s.scanning, Symbol::Sparkles),
@@ -184,6 +191,7 @@ impl App {
                 ended: None,
                 symbol,
                 goes_on: true,
+                button: None,
             });
         };
         let title = match f.brain {
@@ -195,9 +203,16 @@ impl App {
             Brain::People => s.getting_people,
             Brain::Icons => s.getting_icons,
         };
-        let all = f.brain.bytes();
+        let (detail, part) = self.how_far(f.progress, f.brain.bytes());
+        let (title, symbol) = (title.to_owned(), Symbol::FolderDownloads);
+        Some(Notice { title, detail, part, ended: None, symbol, goes_on: false, button: None })
+    }
+
+    /// In words, and as a part of the whole.
+    pub(super) fn how_far(&self, progress: Progress, all: u64) -> (String, Option<f32>) {
+        let s = self.s;
         let mb = |bytes: f64| s.number(bytes / 1e6, if bytes < 10e6 { 1 } else { 0 });
-        let (detail, part) = match f.progress {
+        match progress {
             Progress::Loading { done, speed } => {
                 let of = format!("{} {} {} {}", mb(done as f64), s.of, mb(all as f64), s.mb);
                 let speed = if speed > 0.0 {
@@ -209,9 +224,7 @@ impl App {
             }
             Progress::Looking => (s.looking_for_server.to_owned(), Some(0.0)),
             _ => (s.checking_file.to_owned(), Some(1.0)),
-        };
-        let (title, symbol) = (title.to_owned(), Symbol::FolderDownloads);
-        Some(Notice { title, detail, part, ended: None, symbol, goes_on: false })
+        }
     }
 
     pub(super) fn stop_waiting(&mut self) {
@@ -222,6 +235,7 @@ impl App {
         if self.news.take().is_none() {
             match &self.fetching {
                 Some(f) => f.stop.store(true, Ordering::Relaxed),
+                None if self.update_notice().is_some() => self.put_update_away(),
                 None => self.scan_card = false,
             }
         }

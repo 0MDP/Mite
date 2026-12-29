@@ -289,9 +289,10 @@ fn cells(l: &mut Layout, e: &mut EditLayout, i: &EditInput) {
 }
 
 /// A card for something that goes on while one does something else, below the
-/// buttons at the top.
-pub fn notice(l: &mut Layout, (w, h): (f32, f32), text: f32) {
-    let size = ((330.0 * text.max(1.0)).min(w - 2.0 * EDGE), 62.0);
+/// buttons at the top. `button` is the width of what one can do about it.
+pub fn notice(l: &mut Layout, (w, h): (f32, f32), text: f32, button: Option<f32>) {
+    let more = button.map_or(0.0, |b| b - 30.0);
+    let size = ((330.0 * text.max(1.0) + more).min(w - 2.0 * EDGE), 62.0);
     // Where it covers nothing one needs, as it may stay for minutes.
     let past = l.edit.as_ref().and_then(|e| e.panel).filter(|_| w >= 1200.0);
     let low = match past {
@@ -304,7 +305,15 @@ pub fn notice(l: &mut Layout, (w, h): (f32, f32), text: f32) {
     let x = right - size.0 - 6.0;
     let r = Rect::new(x, y, size.0, size.1);
     l.items.push((Id::Notice, r));
-    l.items.push((Id::NoticeStop, Rect::new(r.right() - 38.0, r.y + 6.0, 32.0, 32.0)));
+    let stop = Rect::new(r.right() - 38.0, r.y + 6.0, 32.0, 32.0);
+    if let Some(b) = button {
+        // Beside each other, in the middle.
+        let y = r.center().1 - BTN_H / 2.0;
+        l.items.push((Id::Renew, Rect::new(stop.x - 6.0 - b, y, b, BTN_H)));
+        l.items.push((Id::NoticeStop, Rect { y, ..stop }));
+    } else {
+        l.items.push((Id::NoticeStop, stop));
+    }
 }
 
 #[cfg(test)]

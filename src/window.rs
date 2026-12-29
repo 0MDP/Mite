@@ -31,7 +31,7 @@ use crate::loader::WM_LOADED;
 use crate::settings::{Backdrop, Settings};
 use crate::ui::{self, Id, Press};
 use crate::video::{Player, WM_PREPARED, WM_VIDEO};
-use crate::{icons, shell, trace};
+use crate::{icons, setup, shell, trace};
 
 /// How long the window waits for its first picture before it appears without.
 const FIRST_PICTURE: Duration = Duration::from_millis(60);
@@ -140,6 +140,21 @@ fn run(hwnd: HWND, effect: Effect) {
                 if !icons::delete() && tell {
                     with(hwnd, |a| a.notify(a.s.icons_stay));
                 }
+            }
+            Effect::Install { on_desktop } => {
+                let exe = setup::install(on_desktop).ok();
+                with(hwnd, |a| a.on_installed(exe));
+            }
+            Effect::Uninstall { forget } => {
+                let done = setup::remove(forget).is_ok();
+                with(hwnd, |a| a.on_removed(done));
+            }
+            Effect::Launch(exe) => ok = setup::launch(&exe).is_ok(),
+            Effect::MakeDefault => {
+                // The installed copy is known already, and is the better choice.
+                let known = setup::is_there() && !setup::is_installed();
+                ok = (known || setup::introduce().is_ok())
+                    && shell::open_link(hwnd, setup::DEFAULT_APPS);
             }
             Effect::SaveSettings => save_settings(hwnd),
             Effect::Save(s) => {
@@ -475,6 +490,9 @@ pub fn start(hwnd: HWND, app: App, maximized: bool) -> Result<()> {
     while begun.elapsed() < FIRST_PICTURE {
         with(hwnd, |a| a.on_loaded());
         let ready = |a: &mut App| {
+            if a.setup {
+                return true;
+            }
             if a.browsing {
                 return a.gallery.loaded && a.thumbs_ready();
             }
@@ -581,6 +599,9 @@ fn recover(hwnd: HWND) {
 }
 
 fn save_settings(hwnd: HWND) {
+    if with(hwnd, |a| a.setup) == Some(true) {
+        return;
+    }
     let mut place =
         WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
     // Closed from full screen: remember the window it was before.
@@ -1309,6 +1330,10 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         WM_DESTROY => {
             if let Some(mut app) = APP.with(|a| a.borrow_mut().take()) {
                 app.leave_tv();
+                if app.updater.restart {
+                    let shown = app.current.take().filter(|_| !app.browsing);
+                    let _ = setup::restart(shown.as_deref());
+                }
             }
             OUTPUT.with(|o| o.borrow_mut().take());
             // SAFETY: ends the message loop.

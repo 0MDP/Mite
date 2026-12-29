@@ -1,7 +1,7 @@
 //! Layout of the window in which one chooses how a photo is printed.
 
 use super::*;
-use crate::printing::{MARGINS, Size};
+use crate::printing::{MARGINS, Quality, Size};
 
 /// What can be pressed there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -10,14 +10,15 @@ pub enum Press {
     Printer,
     Paper,
     Media,
-    Quality,
-    Ink,
     /// The window of the driver.
     Setup,
     /// Add a printer, if there is none.
     Add,
     /// Whether the paper lies on its side.
     Lie(bool),
+    Quality(u8),
+    /// Whether in colour.
+    Ink(bool),
     Size(u8),
     Fill(bool),
     Margin(u8),
@@ -36,8 +37,9 @@ pub struct PrintLayout {
     pub preview: Rect,
     /// Two lines below the preview.
     pub notes: Rect,
-    /// Above which way it lies, copies, size, whether it fills, and the margins.
-    pub labels: [Rect; 5],
+    /// Above quality, colour, which way it lies, copies, size, whether it fills, and the
+    /// margins.
+    pub labels: [Rect; 7],
     /// Everything on the right, for when there is nothing to choose.
     pub column: Rect,
 }
@@ -70,11 +72,11 @@ pub fn printing(l: &mut Layout, (w, h): (f32, f32), media: bool, ready: Result<(
     }
     put(Press::Go, go);
 
-    // Labels and chips take as much room as ever; the rest is shared.
-    let chips = 20.0 + 28.0;
-    let spare = column.h - 3.0 * chips - 2.0 * APART;
-    let gap = ((spare - 3.0 * 34.0) / 9.0).clamp(4.0, 16.0);
-    let field = ((spare - 4.0 * gap) / 3.0).clamp(34.0, 48.0);
+    // Chips take as much room as ever; the rest is shared.
+    const CHIPS: f32 = 18.0 + 28.0;
+    let spare = column.h - 10.0 - 4.0 * CHIPS - APART;
+    let gap = ((spare - 2.0 * 34.0) / 6.0).clamp(4.0, 16.0);
+    let field = ((spare - 4.0 * gap) / 2.0).clamp(30.0, 48.0);
     let mut y = column.y;
     put(Press::Printer, Rect::new(column.x, y, COLUMN - field - APART, field));
     put(Press::Setup, Rect::new(column.right() - field, y, field, field));
@@ -86,32 +88,30 @@ pub fn printing(l: &mut Layout, (w, h): (f32, f32), media: bool, ready: Result<(
     } else {
         put(Press::Paper, Rect::new(column.x, y, COLUMN, field));
     }
-    y += field + APART;
-    put(Press::Quality, Rect::new(column.x, y, half, field));
-    put(Press::Ink, Rect::new(right, y, half, field));
     y += field + gap;
 
-    let mut label = |n: usize, x: f32, y: f32| out.labels[n] = Rect::new(x, y, half, 16.0);
-    let mut row = |all: &[Press], x: f32, w: f32, y: f32| {
+    // A label, and choices below it.
+    let mut row = |n: usize, all: &[Press], x: f32, w: f32, y: f32| {
+        out.labels[n] = Rect::new(x, y, w, 15.0);
         let one = (w + 4.0) / all.len() as f32;
         for (i, press) in all.iter().enumerate() {
-            put(*press, Rect::new(x + i as f32 * one, y + 20.0, one - 4.0, 28.0));
+            put(*press, Rect::new(x + i as f32 * one, y + 18.0, one - 4.0, 28.0));
         }
     };
-    label(0, column.x, y);
-    label(1, right, y);
-    row(&[Press::Lie(false), Press::Lie(true)], column.x, half, y);
-    row(&[Press::Fewer, Press::Copies, Press::More], right, half, y);
-    y += chips + gap;
-    label(2, column.x, y);
+    let qualities: Vec<Press> = (0..Quality::ALL.len() as u8).map(Press::Quality).collect();
+    const INKS: f32 = 104.0;
+    row(0, &qualities, column.x, COLUMN - INKS - 8.0, y);
+    row(1, &[Press::Ink(true), Press::Ink(false)], column.right() - INKS, INKS, y);
+    y += CHIPS + gap;
+    row(2, &[Press::Lie(false), Press::Lie(true)], column.x, half, y);
+    row(3, &[Press::Fewer, Press::Copies, Press::More], right, half, y);
+    y += CHIPS + gap;
     let sizes: Vec<Press> = (0..Size::ALL.len() as u8).map(Press::Size).collect();
-    row(&sizes, column.x, COLUMN, y);
-    y += chips + gap;
-    label(3, column.x, y);
-    label(4, right, y);
-    row(&[Press::Fill(false), Press::Fill(true)], column.x, half, y);
+    row(4, &sizes, column.x, COLUMN, y);
+    y += CHIPS + gap;
+    row(5, &[Press::Fill(false), Press::Fill(true)], column.x, half, y);
     let margins: Vec<Press> = (0..MARGINS.len() as u8).map(Press::Margin).collect();
-    row(&margins, right, half, y);
+    row(6, &margins, right, half, y);
     l.printing = Some(out);
 }
 

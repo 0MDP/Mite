@@ -24,7 +24,7 @@ pub const DRAFT: u32 = 2560;
 const TINY: u32 = 160;
 /// And of one that is read.
 const PAGE: u32 = 4096;
-/// After so long, the networks that read are not needed for now.
+/// After so long, the networks are not needed for now.
 const REST: Duration = Duration::from_secs(60);
 
 /// A picture that is being edited, upright and as it was.
@@ -118,7 +118,7 @@ impl Studio {
                                 tell(made);
                             }
                         }
-                        Err(RecvTimeoutError::Timeout) => networks.rest(),
+                        Err(RecvTimeoutError::Timeout) => networks.close(),
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
                 }

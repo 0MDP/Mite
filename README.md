@@ -1,47 +1,163 @@
-<p align="center"><img src="assets/app.svg" width="112" alt=""></p>
+<p align="center"><img src="assets/app.svg" width="104" alt=""></p>
 <h1 align="center">Mite</h1>
-<p align="center">A small, fast viewer for pictures, GIFs and videos on Windows 11, written in Rust.</p>
+<p align="center">A photo and video viewer for Windows 11 with a gallery and an editor,<br>written in Rust. 5 MB, no web view, no account.</p>
 
-![A picture with the filmstrip](docs/viewer.png)
+![A photo in Mite with the filmstrip and the context menu](docs/viewer.webp)
 
-- **Native.** Direct2D, DirectComposition and Mica. No web view, no framework.
-- **Viewer.** Zoom, filmstrip, slideshow, information about the picture.
-- **Text and codes.** Select text right on the picture, in many languages and at
-  any angle; formulas become LaTeX, and QR codes show where they lead.
-- **Gallery.** All pictures by date or a single folder, in rows that keep the
-  shape of every picture or in squares; sorting, grouping and filters. Search by what
-  pictures show, by the text on them and by the people who are on them, and find
-  similar ones, all offline.
-- **Map.** Pictures where they were taken, on a map that is drawn in the colours of
-  the theme.
-- **Editor.** Crop, light, colour, looks and drawing; hide faces and texts, erase
-  objects and change the background, all on your computer. Every step can be taken
-  back, and so can a saved picture.
-- **GIFs and videos** play in place, all about equally loud.
-- **On a TV.** Google Cast and DLNA, straight from your computer.
-- **Visual search** with Google, Yandex or Bing, in your browser.
-- **Yours or as usual.** A welcome window with a live example for language, font,
-  background and buttons, or one click for the defaults.
-- English and Russian, and everything or only the texts as large as you like.
+Mite opens the pictures and videos on your computer, keeps them in a gallery and edits
+them. It is drawn with Direct2D and DirectComposition, uses the Mica background of
+Windows 11, and shows a photo about a fifth of a second after it is started. Text
+recognition, search, people and the editor work on your computer: no picture is sent
+anywhere unless you ask for it.
 
-Mite is young. Expect rough edges.
+Mite is young. Expect rough edges, and please
+[report them](https://github.com/0MDP/Mite/issues).
+
+## Download
+
+| | Installer | Portable |
+| --- | --- | --- |
+| Windows 11, Intel and AMD (x64) | `Mite-…-x64-setup.exe` | `Mite-…-x64-portable.zip` |
+| Windows 11 on ARM (arm64) | `Mite-…-arm64-setup.exe` | `Mite-…-arm64-portable.zip` |
+
+All files are on the [page of the latest release](https://github.com/0MDP/Mite/releases/latest),
+together with their SHA-256 checksums.
+
+The installer needs no administrator rights. It copies Mite to
+`%LOCALAPPDATA%\Programs\Mite`, adds it to the Start menu and to the programs that
+Windows offers for pictures and videos, and it can be removed in the Windows settings
+like any other program. The portable copy keeps its settings in its own folder; it can
+be registered for pictures as well, from its settings.
+
+Mite looks for a newer version about once a day and offers to replace itself. In the
+settings, under *About*, you can have it do that on its own, or never.
+
+The files are not signed yet, so Windows may say that it protected your PC. *More info*
+and *Run anyway* start the installer. See the [code signing policy](#code-signing-policy).
+The ARM64 version is built and checked by the
+compiler, but nobody has tried it on a real device so far.
+
+## Compared with Windows Photos
+
+![From start to photo: Mite 0.20 s, Windows Photos 0.80 s. Memory with one photo open: 44 MB and 106 MB. Size on the disk: 5 MB without the optional AI models, and 881 MB.](docs/compared.webp)
+
+The size of Mite is that without the AI models, which are optional and
+[downloaded one by one](#models-and-privacy). Memory is the private working set.
+
+This is Mite 0.1.0 and Windows Photos 2026.11090, measured on a Ryzen 7 5700X with a GeForce RTX 3060: a 12-megapixel JPEG, neither
+program running before, the median of seven runs after one that does not count. Both are
+measured in the same way, by watching the screen until the photo appears.
+[tools/benchmark.ps1](tools/benchmark.ps1) repeats it on your computer.
+
+## What it does
+
+### Viewing
+
+Mite shows JPEG, PNG, WebP, GIF, BMP, TIFF and ICO files, and everything else Windows has
+a decoder for, such as HEIC, AVIF and RAW. Videos and GIFs play in the same window. A
+filmstrip leads through the folder, and the information panel lists what the camera has
+recorded, with a histogram that also follows a playing video. Different videos are
+played about equally loud. Photos can be printed with a preview of the sheet, drawn on,
+saved in another format or size, and shown on a TV with Google Cast or DLNA.
+
+Text on a picture, or on a paused video, can be selected like text on a page, in Latin
+and Cyrillic scripts, Chinese and Japanese, and at any angle. Formulas become LaTeX, and
+QR codes show where they lead before you open them.
+
+![Selecting the text on a street sign](docs/text.webp)
+
+### Gallery
+
+The gallery shows a folder, or all pictures there are, in rows that keep the shape of
+every photo or in squares. It sorts, groups and filters them, and a timeline at the side
+leads to any month. Photos with a location are also on a map, similar shots are collected
+so that the spare ones can be deleted, and photos of the same person come together once
+you have allowed Mite to look for faces.
+
+![The gallery with the timeline at the left](docs/gallery.webp)
+
+![Zooming and scrolling the gallery, then opening a photo](docs/browse.webp)
+
+The search finds pictures by what they show, by the text on them and by the people you
+have named. You write what you are looking for in your own words, in many languages.
+
+![Searching for a lighthouse, a cat and a city at night](docs/search.webp)
+
+### Editing
+
+The editor crops and straightens, adjusts light and colour, applies looks or takes
+the colours of another photo, and draws. It hides faces and texts, blurs, replaces or removes the
+background, and erases objects. Every step can be taken back, the edits of one photo can
+be applied to many, and the original can be restored after saving.
+
+![Erasing a lighthouse from a photo](docs/erase.webp)
+
+*The time the eraser needs, some seconds depending on the processor, is cut out here.*
+
+### Settings
+
+At the first start a few pages with a live example ask for the language, the font and its
+size, the theme, the background and the arrangement of the buttons. One click takes the
+usual values instead. The interface is in English and Russian.
+
+## Models and privacy
+
+The larger abilities use neural networks that are not part of Mite. It offers each of
+them when you first need it, downloads it only if you agree, and deletes it again in the
+settings. All of them run on your computer.
+
+| Ability | Download |
+| --- | ---: |
+| Better text recognition (without it, that of Windows is used) | 45 MB |
+| Formulas | 162 MB |
+| Search by what pictures show | 384 MB |
+| Telling people apart | 39 MB |
+| Erasing objects | 208 MB |
+| Cutting out the background | 115 MB |
+
+About once a day Mite asks GitHub which version is the latest one. GitHub sees your
+address and the version you have, as with any download, and nothing else; the settings
+turn this off. Otherwise, Mite goes online only for the map and for the icons of sites
+that QR codes lead to, and for visual search with Google, Yandex or Bing, which opens in
+your browser. There is no telemetry.
+
+## Code signing policy
+
+Mite does not have a certificate yet. It is to come from the SignPath Foundation, and from
+the first signed release on this applies: free code signing provided by
+[SignPath.io](https://about.signpath.io), certificate by
+[SignPath Foundation](https://signpath.org).
+
+- Authors, reviewers and approvers: [0MDP](https://github.com/0MDP)
+- Signed files are built from this repository by
+  [GitHub Actions](.github/workflows/release.yml), and every release is approved by hand.
+- Privacy: see [Models and privacy](#models-and-privacy).
 
 ## Building
 
-You need Windows, [Rust](https://rustup.rs) 1.88 or newer and the Visual Studio
-Build Tools with a Windows SDK.
+You need Windows 11, [Rust](https://rustup.rs) 1.88 or newer and the Visual Studio Build
+Tools with a Windows SDK.
 
 ```powershell
 cargo build --release
 .\target\release\mite.exe "C:\path\to\picture.jpg"
 ```
 
-Without a path Mite opens the gallery, and with `--welcome` the welcome window.
 The build puts a second file next to the program, `mite.icons`, which belongs to it.
-Pictures are decoded by Windows, so HEIC,
-AVIF, RAW and some videos may need an extension from the Microsoft Store.
+Without a path Mite opens the gallery, and with `--welcome` the pages of the first start.
+[tools/package.ps1](tools/package.ps1) makes the installer and the portable archive. For
+ARM, add `--target aarch64-pc-windows-msvc` and the ARM64 tools of Visual Studio.
+
+Mite is made of the interfaces of Windows from the window to the decoders, so there is no
+version for Linux or macOS, and none is planned.
+
+HEIC, AVIF, RAW and some videos may need a free or paid extension from the Microsoft
+Store, as in every program that uses the decoders of Windows.
 
 ## Keys
+
+<details>
+<summary>All keyboard shortcuts and gestures</summary>
 
 | Key | |
 | --- | --- |
@@ -65,6 +181,8 @@ AVIF, RAW and some videos may need an extension from the Microsoft Store.
 | `L` | repeat a video, all videos of the folder, or nothing |
 | `H` | hide or show the floating bar |
 | `Ctrl+,` | settings |
+
+</details>
 
 ## Licence
 
@@ -101,3 +219,6 @@ QR codes are read by [rqrr](https://github.com/WanzenBug/rqrr) (MIT or Apache 2.
 
 Mite is an independent project, not affiliated with or endorsed
 by Microsoft. Windows is a trademark of the Microsoft group of companies.
+
+The photos in the pictures above are from [Wikimedia Commons](https://commons.wikimedia.org)
+and were released into the public domain (CC0) by their authors.

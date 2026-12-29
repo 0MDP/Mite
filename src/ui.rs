@@ -10,7 +10,7 @@ use crate::export::Format;
 use crate::gallery::PAD;
 use crate::meaning::Pace;
 use crate::settings::{
-    Backdrop, Bars, FACES, Language, Motion, SCALES, SLIDES, Scheme, TEXT_SCALES,
+    Backdrop, Bars, FACES, Language, Motion, SCALES, SLIDES, Scheme, TEXT_SCALES, Updates,
 };
 
 pub use editor::*;
@@ -253,6 +253,10 @@ pub enum Id {
     PrefsBack,
     Motion(Motion),
     Slide(u8),
+    Updates(Updates),
+    CheckNow,
+    /// The button on a card.
+    Renew,
     Enlarge,
     Endless,
     /// Everything is to be as it was at first.
@@ -285,6 +289,13 @@ pub enum Id {
     Backward,
     Onward,
     Ahead(u8),
+    /// Puts Mite among the programs of the user, starts it there, takes it away; what
+    /// can be chosen about that; and has Windows ask what opens pictures.
+    Install,
+    Launch,
+    Uninstall,
+    Mark,
+    MakeDefault,
 }
 
 /// What a gallery shows of the files at a place.
@@ -310,6 +321,7 @@ pub enum Choice {
     Scan,
     Motion,
     Slide,
+    Updates,
 }
 
 impl Choice {
@@ -328,6 +340,7 @@ impl Choice {
             Self::Scan => Pace::ALL.map(Id::Scan).to_vec(),
             Self::Motion => Motion::ALL.map(Id::Motion).to_vec(),
             Self::Slide => SLIDES.map(Id::Slide).to_vec(),
+            Self::Updates => Updates::ALL.map(Id::Updates).to_vec(),
         }
     }
 }
@@ -744,7 +757,8 @@ fn is_setting(id: Id) -> bool {
             Id::Even | Id::SiteIcons | Id::MapOn | Id::Model(_) | Id::Scan(_) | Id::FindText
         )
         || matches!(id, Id::Face(_) | Id::Consent | Id::Terms | Id::Welcome | Id::Ahead(_))
-        || matches!(id, Id::Scheme(_))
+        || matches!(id, Id::Scheme(_) | Id::Install | Id::MakeDefault)
+        || matches!(id, Id::Updates(_) | Id::CheckNow)
 }
 
 pub fn layout(i: &Input) -> Layout {

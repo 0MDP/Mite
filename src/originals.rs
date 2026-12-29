@@ -22,8 +22,7 @@ fn folder() -> Option<PathBuf> {
         // Those of whoever runs the tests are none of their business.
         return std::env::var_os("MITE_ORIGINALS").map(PathBuf::from);
     }
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(base).join(crate::APP_ID).join("originals"))
+    crate::data::folder().map(|dir| dir.join("originals"))
 }
 
 /// Size and time of a file, which change when somebody else changes it.
