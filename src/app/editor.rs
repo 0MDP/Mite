@@ -594,7 +594,7 @@ impl App {
         self.make_looks();
     }
 
-    pub(super) fn has(&self, brain: Brain) -> bool {
+    pub fn has(&self, brain: Brain) -> bool {
         fetch::folder().is_some_and(|dir| brain.is_here(&dir))
     }
 

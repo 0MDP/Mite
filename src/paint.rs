@@ -10,24 +10,29 @@ use windows::core::Interface;
 use windows_numerics::Matrix3x2;
 
 use crate::app::{
-    About, Action, App, Block, INFO_TOP, INKS, Menu, MenuItem, NETWORKS, PERCENTS, Panel, TRAIL,
-    TextScan, Trail, model_rows, rainbow, shortened,
+    About, Action, App, Block, FINDERS, INFO_TOP, INKS, Menu, MenuItem, NETWORKS, PERCENTS, Panel,
+    TRAIL, TextScan, Trail, model_rows, rainbow, shortened, small_side_part,
 };
-use crate::catalog::{Heading, Place};
+use crate::catalog::{Heading, Only, Place};
 use crate::decode::Tones;
 use crate::drawing::Tool;
 use crate::export::Format;
 use crate::fetch::Brain;
 use crate::field::Field;
 use crate::folder::{self, Kind};
-use crate::gallery::{PAD, TickKind};
+use crate::gallery::{PAD, STUCK, TickKind};
 use crate::gfx::{Align, Color, Font, Gfx, Icon, SOFT_REACH, Shade, Symbol, rect_f, rgba};
 use crate::meaning::Pace;
 use crate::ocr::Slab;
+use crate::seeker::Scan;
 use crate::settings::{Backdrop, Bars, Language, Repeat, SCALES, TEXT_SCALES};
 use crate::sound::{self, BANDS};
-use crate::ui::{self, Choice, Extra, Id, Rect, Section};
+use crate::ui::{self, Choice, Extra, Id, Rect, Section, Tab};
 use crate::{shell, view};
+
+/// How much of the picture of a ticked box the box takes, and how round it is.
+const TICK_BOX: f32 = 0.75;
+const TICK_ROUND: f32 = 0.17;
 
 /// From this zoom on, single pixels are what one wants to look at.
 const PIXEL_ZOOM: f32 = 6.0;
@@ -285,10 +290,25 @@ impl App {
         self.title(g);
         self.facts(g);
         self.icon_button(g, Id::Bug, Symbol::Bug, false);
+        self.busy(g);
         self.keep_button(g);
         if self.layout.tray.is_none() {
             self.tools(g);
         }
+    }
+
+    /// Something goes on in the background.
+    fn busy(&self, g: &Gfx) {
+        let (Some(r), t) = (self.layout.rect(Id::Busy), &self.theme) else { return };
+        self.button(g, Id::Busy, r, false);
+        let (at, radius) = (r.center(), 7.5);
+        g.ring(at, radius, 2.0, t.ink(0.13));
+        let point = |i: usize| {
+            let a = (self.spin + i as f32 / 24.0 * 0.3) * std::f32::consts::TAU;
+            (at.0 + radius * a.cos(), at.1 + radius * a.sin())
+        };
+        let points: Vec<_> = (0..=24).map(point).collect();
+        g.arc(&points, 2.0, t.accent(1.0));
     }
 
     /// Saves what was drawn. Bright, because it is only there when it is needed.
@@ -526,6 +546,7 @@ impl App {
         self.islands(g);
         self.home_button(g, Id::Home);
         self.icon_button(g, Id::Bug, Symbol::Bug, false);
+        self.busy(g);
         self.icon_button(g, Id::More, Symbol::MoreVertical, false);
         if let Some(r) = self.layout.rect(Id::Up) {
             if self.crumbs.len() > 1 {
@@ -582,14 +603,15 @@ impl App {
             if videos > 0 && !searching {
                 line += &format!(", {}: {videos}", s.count_videos);
             }
+            let everything = self.only == Only::Everything;
             let left_out = [(hidden, s.files), (self.gallery.list.hidden, s.folders)];
-            let left_out = left_out.into_iter().filter(|(n, _)| *n > 0 && !searching);
+            let left_out = left_out.into_iter().filter(|(n, _)| *n > 0 && !searching && everything);
             let left_out: Vec<_> = left_out.map(|(n, forms)| s.count(n, forms)).collect();
             if !left_out.is_empty() {
                 line +=
                     &format!(", {}: {}", s.count_hidden, left_out.join(&format!(" {} ", s.and)));
             }
-            let (left, all) = self.unseen;
+            let Scan { left, all, .. } = self.unseen;
             let told = self.notice().is_some_and(|n| n.goes_on);
             if left > 0 && !told && (searching || self.search.active) {
                 line += &format!(", {}: {} {} {all}", s.looked_at, all - left, s.of);
@@ -601,6 +623,7 @@ impl App {
             g.text(&line, Font::Note, r, Align::Left, t.dim());
         }
         self.subfolders_switch(g);
+        self.tabs(g);
         self.search_field(g);
         for (id, icon) in [
             (Id::Formats, Symbol::Filter),
@@ -621,6 +644,30 @@ impl App {
         if self.gallery.scroll > 0.5 {
             let c = self.layout.canvas;
             g.fill(Rect::new(c.x + PAD, c.y - 1.0, c.w - 2.0 * PAD, 1.0), 0.0, t.ink(0.085));
+        }
+    }
+
+    /// All photos, or only those that are like others, and what to do with these.
+    fn tabs(&self, g: &Gfx) {
+        let t = &self.theme;
+        let on = if self.only == Only::Everything { Tab::Photos } else { Tab::Alike };
+        for (tab, symbol, name) in [
+            (Tab::Photos, Symbol::Photos, self.s.tab_photos),
+            (Tab::Alike, Symbol::Similar, self.s.tab_alike),
+        ] {
+            let Some(r) = self.layout.rect(Id::Tab(tab)) else { continue };
+            let c = self.button(g, Id::Tab(tab), r, tab == on);
+            if self.layout.tabs_compact {
+                g.symbol(symbol, SYMBOL, r, c);
+                continue;
+            }
+            g.symbol(symbol, SYMBOL, Rect::new(r.x + 9.0, r.y, 24.0, r.h), c);
+            let label = Rect::new(r.x + 39.0, r.y, r.w - 43.0, r.h);
+            g.text(name, Font::Body, label, Align::Left, c);
+        }
+        if let (Some(r), Some(text)) = (self.layout.rect(Id::Spare), self.spare_label()) {
+            self.plate(g, r, self.glow_of(Id::Spare));
+            g.text(&text, Font::Body, r, Align::Center, t.text());
         }
     }
 
@@ -672,12 +719,14 @@ impl App {
         g.clipped(Rect { x: area.x - 1.0, w: area.w + 2.0, ..area }, 0.0, || {
             let line = Rect { x: area.x - moved, w: 10_000.0, ..area };
             let (_, y) = area.center();
-            if field.all {
-                let w = g.text_width(text, Font::Body);
-                g.fill(Rect::new(line.x, y - 10.0, w, 20.0), 2.0, t.accent(0.35));
+            let part = field.selected();
+            if !part.is_empty() {
+                let x = g.text_width(&text[..part.start], Font::Body);
+                let w = g.text_width(&text[..part.end], Font::Body) - x;
+                g.fill(Rect::new(line.x + x, y - 10.0, w, 20.0), 2.0, t.accent(0.35));
             }
             g.text(text, Font::Body, line, Align::Left, t.text());
-            if field.active && self.caret && !field.all {
+            if field.active && self.caret && part.is_empty() {
                 let x = line.x + g.text_width(field.before_caret(), Font::Body);
                 g.fill(Rect::new(x, y - 9.0, 1.3, 18.0), 0.0, t.text());
             }
@@ -910,17 +959,21 @@ impl App {
     }
 
     fn zoom_slider(&self, g: &Gfx, r: Rect) {
-        let (Some(stage), t) = (self.stage(), &self.theme) else { return };
+        let Some(stage) = self.stage() else { return };
+        let part = view::slider_from_scale(stage.scale_range(), self.view.target_scale());
+        self.slider_at(g, r, part, self.glow_of(Id::Slider));
+    }
+
+    fn slider_at(&self, g: &Gfx, r: Rect, part: f32, glow: f32) {
+        let t = &self.theme;
         let (left, width) = (r.x + 10.0, r.w - 20.0);
-        let y = r.center().1;
-        let x =
-            left + width * view::slider_from_scale(stage.scale_range(), self.view.target_scale());
+        let (x, y) = (left + width * part, r.center().1);
         g.fill(Rect::new(left, y - 2.0, width, 4.0), 2.0, t.ink(0.22));
         g.fill(Rect::new(left, y - 2.0, x - left, 4.0), 2.0, t.accent(1.0));
         let knob = if t.dark { rgba(0.27, 0.27, 0.27, 1.0) } else { rgba(1.0, 1.0, 1.0, 1.0) };
         g.circle((x, y), 10.0, t.faint());
         g.circle((x, y), 9.0, knob);
-        g.circle((x, y), 5.0 + 1.2 * self.glow_of(Id::Slider), t.accent(1.0));
+        g.circle((x, y), 5.0 + 1.2 * glow, t.accent(1.0));
     }
 
     // ---- Picture ----
@@ -1103,12 +1156,20 @@ impl App {
         if !self.gallery.loaded && !self.slow {
             return;
         }
+        let looks = match &self.only {
+            Only::Everything => None,
+            _ if !self.gallery.loaded || self.unseen.left > 0 => Some(self.s.looking_alike),
+            _ => Some(self.s.none_alike),
+        };
+        if let Some(text) = looks {
+            return g.text(text, Font::Strong, line, Align::Center, t.text());
+        }
         if !self.gallery.loaded {
             return g.text(self.s.searching, Font::Body, line, Align::Center, t.dim());
         }
         if !self.how.search.is_empty() {
             // More may turn up as long as not every picture has been looked at.
-            let text = if self.unseen.0 > 0 { self.s.searching } else { self.s.nothing_found };
+            let text = if self.unseen.left > 0 { self.s.searching } else { self.s.nothing_found };
             return g.text(text, Font::Strong, line, Align::Center, t.text());
         }
         let note = Rect { y: line.y - 20.0, ..line };
@@ -1306,39 +1367,45 @@ impl App {
             }
             for (suggested, count, r) in gallery.folder_headings() {
                 let name = if suggested { self.s.suggested } else { self.s.other_folders };
-                self.section(g, name, count, r);
+                self.section(g, name, count, r, Font::Section);
             }
-            for (heading, count, r) in gallery.headings() {
-                let name = match heading {
-                    Heading::Day([y, m, d]) => {
-                        shell::format_date([*y, *m, *d, 0, 0], &self.locale).0
-                    }
-                    Heading::Month(date) => shell::format_month(*date, &self.locale),
-                    Heading::Year(y) => y.to_string(),
-                    Heading::Format(ext) => ext.to_uppercase(),
-                    Heading::NoDate => self.s.no_date.to_owned(),
-                    Heading::Named => self.s.found_by_name.to_owned(),
-                    Heading::Seen => self.s.found_by_content.to_owned(),
+            for (heading, files, r) in gallery.headings() {
+                let name = self.heading_name(heading, files.start);
+                let font = match heading {
+                    Heading::Named | Heading::Written | Heading::Nearly => Font::Found,
+                    Heading::Seen | Heading::Like(_) => Font::Found,
+                    _ => Font::Section,
                 };
-                self.section(g, &name, count, r);
+                self.section(g, &name, files.len(), r, font);
+                if *heading == Heading::Alike {
+                    let over = self.is_over_keep(files.start);
+                    let r = self.best_button(&files, r);
+                    g.fill(r, 7.0, t.ink(if over { 0.10 } else { 0.05 }));
+                    g.stroke(r, 7.0, 1.0, t.ink(0.08));
+                    g.text(self.s.keep_best, Font::Note, r, Align::Center, t.text());
+                }
             }
             for i in gallery.visible(gallery.scroll) {
                 let r = gallery.cell(i);
                 let path = &gallery.files()[i].path;
                 self.photo_tile(g, path, r, radius);
                 self.badge(g, path, r, 7.0, self.look.size);
+                if gallery.is_best(i) {
+                    self.best_mark(g, r);
+                }
                 let chosen = self.is_chosen(path);
                 self.tile_ring(g, r, radius, chosen || gallery.selected == Some(i), self.lit(i));
                 if chosen {
                     let side = 22.0f32.min(r.w.min(r.h) * 0.45);
                     let apart = side * 0.3;
                     let mark = Rect::new(r.right() - side - apart, r.y + apart, side, side);
-                    g.lift(mark, side * 0.27);
+                    g.lift(mark, side * TICK_ROUND);
                     self.tick(g, mark);
                 }
             }
         });
         self.gallery_edges(g);
+        self.stuck_heading(g);
         if let Some((bar, thumb)) = gallery.bar() {
             let held = self.pressed == Some(Id::GalleryBar);
             let wide = if held { 1.0 } else { self.glow_of(Id::GalleryBar) };
@@ -1349,20 +1416,79 @@ impl App {
         }
     }
 
+    /// Tells which of several pictures is worth keeping.
+    fn best_mark(&self, g: &Gfx, r: Rect) {
+        let w = g.text_width(self.s.best, Font::Digits) + 14.0;
+        if w > r.w - 12.0 {
+            return;
+        }
+        let at = Rect::new(r.x + 7.0, r.y + 7.0, w, 21.0);
+        g.fill(at, 5.0, rgba(0.0, 0.0, 0.0, 0.58));
+        g.text(self.s.best, Font::Digits, at, Align::Center, rgba(1.0, 1.0, 1.0, 0.95));
+    }
+
+    /// A box to tick, where more than one thing can be chosen.
+    fn check(&self, g: &Gfx, r: Rect, on: bool) {
+        let (symbol, c) = match on {
+            true => (Symbol::Checked, self.theme.accent(1.0)),
+            false => (Symbol::SubfoldersOff, self.theme.dim()),
+        };
+        g.symbol(symbol, 22.0, r, c);
+    }
+
     /// The square of something that is chosen.
     fn tick(&self, g: &Gfx, r: Rect) {
         let t = &self.theme;
-        g.fill(r, r.w * 0.27, t.accent(1.0));
-        let v = if t.dark { 0.0 } else { 1.0 };
-        g.symbol(Symbol::Done, r.w * 0.72, r, rgba(v, v, v, 0.92));
+        // The box in the icon lets the picture through.
+        let v = if t.dark { 0.09 } else { 1.0 };
+        g.fill(r, r.w * TICK_ROUND, rgba(v, v, v, 0.96));
+        g.symbol(Symbol::Checked, r.w / TICK_BOX, r, t.accent(1.0));
+    }
+
+    /// `first` is the first file below it.
+    fn heading_name(&self, heading: &Heading, first: usize) -> String {
+        match heading {
+            Heading::Day([y, m, d]) => shell::format_date([*y, *m, *d, 0, 0], &self.locale).0,
+            Heading::Month(date) => shell::format_month(*date, &self.locale),
+            Heading::Year(y) => y.to_string(),
+            Heading::Format(ext) => ext.to_uppercase(),
+            Heading::NoDate => self.s.no_date.to_owned(),
+            Heading::Named => self.s.found_by_name.to_owned(),
+            Heading::Written => self.s.found_by_text.to_owned(),
+            Heading::Nearly => self.s.found_nearly.to_owned(),
+            Heading::Seen => self.s.found_by_content.to_owned(),
+            Heading::Alike => {
+                let time = self.gallery.files().get(first).and_then(|e| e.modified);
+                let date = time.and_then(shell::local_time);
+                date.map_or(String::new(), |d| shell::format_date(d, &self.locale).0)
+            }
+            Heading::Like(name) => format!("{} «{name}»", self.s.alike_to),
+        }
+    }
+
+    /// Stays at the top while what belongs to it goes by.
+    fn stuck_heading(&self, g: &Gfx) {
+        let Some((heading, count, pushed)) = self.gallery.stuck() else { return };
+        let area = self.layout.canvas;
+        let name = self.heading_name(heading, 0);
+        let count = count.to_string();
+        let w = g.text_width(&name, Font::Found) + g.text_width(&count, Font::Note) + 38.0;
+        let y = area.y + 8.0 + pushed;
+        let r = Rect::new(area.x + PAD - 6.0, y, w.min(area.w - 2.0 * PAD), STUCK - 8.0);
+        g.clipped(area, 0.0, || {
+            self.flyout(g, r, BAR_RADIUS);
+            let line = Rect { x: r.x + 14.0, w: r.w - 28.0, ..r };
+            g.text(&name, Font::Found, line, Align::Left, self.theme.text());
+            g.text(&count, Font::Note, line, Align::Right, self.theme.dim());
+        });
     }
 
     /// Heading above a part of the gallery, with the number of things in it.
-    fn section(&self, g: &Gfx, name: &str, count: usize, r: Rect) {
+    fn section(&self, g: &Gfx, name: &str, count: usize, r: Rect, font: Font) {
         let t = &self.theme;
         let line = Rect { y: r.y + 6.0, h: r.h - 6.0, ..r };
-        g.text(name, Font::Section, line, Align::Left, t.text());
-        let x = line.x + g.text_width(name, Font::Section) + 10.0;
+        g.text(name, font, line, Align::Left, t.text());
+        let x = line.x + g.text_width(name, font) + 10.0;
         // On the same line as the larger name.
         let rest = Rect::new(x, line.y - 0.8, 80.0, line.h);
         g.text(&count.to_string(), Font::Note, rest, Align::Left, t.dim());
@@ -1682,6 +1808,8 @@ impl App {
         self.switch(g, Id::AskDelete, self.ask_delete, s.ask_delete, s.ask_delete_note);
         self.switch(g, Id::Autoplay, self.autoplay, s.autoplay, s.autoplay_note);
         self.switch(g, Id::Even, self.even, s.even, s.even_note);
+        let texts = self.find_text == Some(true);
+        self.switch(g, Id::FindText, texts, s.find_text, s.find_text_note);
         self.switch(g, Id::SiteIcons, self.site_icons, s.site_icons, s.site_icons_note);
         for (n, (id, brain)) in model_rows().enumerate() {
             let (here, getting) = (self.models[n], self.is_getting(brain));
@@ -2252,6 +2380,7 @@ impl App {
         self.flyout(g, card, 12.0);
         let line = |y: f32, h: f32| Rect::new(card.x + 20.0, card.y + y, card.w - 40.0, h);
         let [no, yes] = q.answers(s);
+        let many_new = format!("{}: {}", s.new_files, self.unseen.waiting);
         let (title, note) = match &q.about {
             About::Leaving if self.editor.is_some() => (s.unsaved_drawing.to_owned(), s.edits_lost),
             About::Discarding if self.editor.is_some() => {
@@ -2263,7 +2392,14 @@ impl App {
             }
             About::Networks => (s.ask_networks.to_owned(), s.ask_networks_note),
             About::Finding => (s.ask_search.to_owned(), s.ask_search_note),
+            About::Likeness => (s.ask_likeness.to_owned(), s.ask_likeness_note),
+            About::Texts if !self.has(Brain::Text) => (s.ask_texts.to_owned(), s.ask_texts_get),
+            About::Texts => (s.ask_texts.to_owned(), s.ask_texts_note),
+            About::ForgettingTexts => (s.forget_texts.to_owned(), s.forget_texts_note),
             About::Hiding(_) => (s.ask_hide.to_owned(), s.ask_hide_note),
+            About::Scanning(_) if self.unseen.waiting > 0 => {
+                (s.ask_scan.to_owned(), many_new.as_str())
+            }
             About::Scanning(_) if self.is_getting(Brain::Search) => {
                 (s.ask_scan.to_owned(), s.ask_scan_later_note)
             }
@@ -2281,9 +2417,10 @@ impl App {
             }
             About::Leaving => (s.unsaved_drawing.to_owned(), s.unsaved_note),
             About::Discarding => (s.discard_drawing.to_owned(), s.discard_note),
-            About::Deleting(files) => {
+            About::Deleting(files) | About::DeletingAlike(files) => {
                 let title = format!("{} {}?", s.delete_all, s.count(files.len(), s.files));
-                (title, s.delete_note)
+                let alike = matches!(q.about, About::DeletingAlike(_));
+                (title, if alike { s.delete_alike_note } else { s.delete_note })
             }
         };
         g.text(&title, Font::Title, line(15.0, 26.0), Align::Left, t.text());
@@ -2303,6 +2440,16 @@ impl App {
                     aside = format!("{} {} {}", s.up_to, pace.percent(), s.of_processor);
                     (pace == *chosen, self.pace_name(pace).to_owned())
                 }
+                (Id::Want(n), About::Finding) => {
+                    let brain = FINDERS[usize::from(n)];
+                    let mb = (brain.bytes() as f64 / 1e6).round();
+                    aside = match self.models[brain as usize] {
+                        true => s.model_here.to_owned(),
+                        false => format!("{mb} {}", s.mb),
+                    };
+                    let name = if n == 0 { s.finds_content } else { s.finds_text };
+                    (q.wants[usize::from(n)], name.to_owned())
+                }
                 (Id::Want(n), _) => {
                     let brain = NETWORKS[usize::from(n)];
                     let mb = (brain.bytes() as f64 / 1e6).round();
@@ -2321,10 +2468,8 @@ impl App {
                 if on {
                     g.circle(mark.center(), 4.4, t.accent(1.0));
                 }
-            } else if on {
-                self.tick(g, mark);
             } else {
-                g.stroke(mark.inset(0.5), 5.0, 1.2, t.ink(0.45));
+                self.check(g, mark, on);
             }
             let at = Rect::new(mark.right() + 10.0, r.y, r.right() - mark.right() - 14.0, r.h);
             let at = Rect { w: at.w - 8.0, ..at };
@@ -2386,6 +2531,13 @@ impl App {
                 self.zoom_slider(g, r);
                 continue;
             }
+            if item.action == Action::SmallSlider {
+                let part = small_side_part(self.how.small_side);
+                self.slider_at(g, App::small_slider(r), part, 0.0);
+                let label = Rect { w: r.w - 10.0, ..r };
+                g.text(&item.keys, Font::Caption, label, Align::Right, t.dim());
+                continue;
+            }
             if m.selected == Some(i) {
                 let part = if i < m.buttons { r.inset(2.0) } else { r.inset_xy(0.0, 1.0) };
                 g.fill(part, 5.0, t.ink(0.075));
@@ -2410,8 +2562,10 @@ impl App {
                 x = r.x + 41.0;
             }
             if let Some(on) = item.checked {
-                if on {
-                    let at = Rect::new(r.x + 9.0, r.y, 22.0, r.h);
+                let at = Rect::new(r.x + 9.0, r.y, 22.0, r.h);
+                if m.owner == Id::Formats {
+                    self.check(g, at, on);
+                } else if on {
                     g.symbol(Symbol::Done, SYMBOL, at, t.accent(1.0));
                 }
                 x = r.x + 41.0;

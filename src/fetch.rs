@@ -1,7 +1,8 @@
 //! Downloads the files of the neural networks, once somebody wants them.
 //!
 //! Not every server can be reached from everywhere, so there are several with
-//! the same file. All are tried at once, and the quickest one is used; should it
+//! the same file: Hugging Face, others that pass on its files, and ModelScope,
+//! which keeps copies of its own. All are tried at once, and the quickest one is used; should it
 //! fail on the way, the next one goes on from there. What comes is checked, so
 //! it does not matter who it is from.
 
@@ -50,13 +51,21 @@ impl Brain {
     /// The files it consists of.
     pub fn sources(self) -> Vec<Source> {
         let one = |name: &str, path: &str, bytes: u64, sha256: &str| {
-            let mirrors = ["https://huggingface.co", "https://hf-mirror.com"];
-            Source {
-                name: name.to_owned(),
-                bytes,
-                sha256: sha256.to_owned(),
-                mirrors: mirrors.map(|s| format!("{s}/{path}")).to_vec(),
+            let servers =
+                ["https://huggingface.co", "https://hf-mirror.com", "https://aifasthub.com"];
+            let mut mirrors = servers.map(|s| format!("{s}/{path}")).to_vec();
+            // The formulas are the only ones it does not have.
+            let copy = match path.split_once("/resolve/main/") {
+                Some(("Carve/LaMa-ONNX", file)) => Some(("libstack/lama-fp32-onnx", file)),
+                Some((from, _)) if from.starts_with("breezedeus/") => None,
+                other => other,
+            };
+            if let Some((from, file)) = copy {
+                mirrors.push(format!(
+                    "https://www.modelscope.cn/api/v1/models/{from}/repo?Revision=master&FilePath={file}"
+                ));
             }
+            Source { name: name.to_owned(), bytes, sha256: sha256.to_owned(), mirrors }
         };
         match self {
             Self::Text => vec![
@@ -111,20 +120,12 @@ impl Brain {
                 208_044_816,
                 "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6",
             )],
-            Self::Cutter => {
-                let mut s = one(
-                    "birefnet-lite.onnx",
-                    "onnx-community/BiRefNet_lite-ONNX/resolve/main/onnx/model_fp16.onnx",
-                    114_538_221,
-                    "d39b897ceb16ae654c1731f3dba0cf9b368d9cae74b5a57459b455cc8bfec402",
-                );
-                s.mirrors.push(
-                    "https://www.modelscope.cn/models/onnx-community/BiRefNet_lite-ONNX\
-                     /resolve/master/onnx/model_fp16.onnx"
-                        .to_owned(),
-                );
-                vec![s]
-            }
+            Self::Cutter => vec![one(
+                "birefnet-lite.onnx",
+                "onnx-community/BiRefNet_lite-ONNX/resolve/main/onnx/model_fp16.onnx",
+                114_538_221,
+                "d39b897ceb16ae654c1731f3dba0cf9b368d9cae74b5a57459b455cc8bfec402",
+            )],
             Self::Search => vec![
                 one(
                     meaning::FILES[0],
@@ -558,6 +559,18 @@ mod tests {
         std::fs::write(dir.join("right"), data()).unwrap();
         let sha256 = sum(&dir.join("right")).unwrap();
         Source { name: "file".to_owned(), bytes: 3_000_000, sha256, mirrors }
+    }
+
+    /// Servers that only pass on the files of another are of no use without it.
+    #[test]
+    fn all_but_the_formulas_are_kept_elsewhere_too() {
+        for brain in Brain::ALL {
+            for s in brain.sources() {
+                let own = s.mirrors.iter().filter(|m| m.contains("//www.modelscope.cn/")).count();
+                assert_eq!(own, usize::from(brain != Brain::Formulas), "{}", s.name);
+                assert_eq!(s.mirrors.len(), 3 + own);
+            }
+        }
     }
 
     #[test]

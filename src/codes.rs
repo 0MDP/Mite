@@ -51,50 +51,117 @@ pub fn icon_address(host: &str) -> Option<String> {
     known.then(|| format!("https://{host}/favicon.ico"))
 }
 
+/// Longer side of a small picture that is worth enlarging: with less than three
+/// pixels for each of its points, a code is hard to make out.
+const SMALL: u32 = 700;
+
 /// Finds all codes that can be read.
 pub fn find(p: &Pixels) -> Vec<Code> {
-    let mut found: Vec<Code> = Vec::new();
     // Small ones need all pixels there are, but noise is less of a problem with
     // fewer of them.
     let longest = p.w.max(p.h);
-    for side in [longest, 1000, 600] {
-        if side < longest || found.is_empty() && side == longest {
-            for light in [false, true] {
-                if found.is_empty() {
-                    found = find_at(p, side, light);
-                }
-            }
-        }
+    let mut sides = vec![longest];
+    if longest <= SMALL {
+        sides.extend([2 * longest, 3 * longest]);
     }
-    found
+    sides.extend([1000, 600].into_iter().filter(|s| *s < longest));
+    let grey = Grey::new(p);
+    let sizes: Vec<Grey> = sides.into_iter().filter_map(|side| grey.resized(side)).collect();
+    let read = |change: &dyn Fn(&Grey) -> Grey| {
+        sizes.iter().map(|g| find_in(&change(g))).find(|found| !found.is_empty())
+    };
+    // The usual way first, then light codes on something dark.
+    read(&Grey::clone)
+        .or_else(|| read(&Grey::reversed))
+        .or_else(|| read(&Grey::only_black))
+        .unwrap_or_default()
 }
 
-fn find_at(p: &Pixels, side: u32, light: bool) -> Vec<Code> {
-    let step = f64::from(p.w.max(p.h)) / f64::from(side);
-    let (w, h) = ((f64::from(p.w) / step) as usize, (f64::from(p.h) / step) as usize);
-    if w < 21 || h < 21 {
-        return Vec::new();
+/// How bright each pixel is.
+#[derive(Clone)]
+struct Grey {
+    w: usize,
+    h: usize,
+    data: Vec<u8>,
+}
+
+impl Grey {
+    fn new(p: &Pixels) -> Self {
+        let one = |c: &[u8; 4]| {
+            let v = (u32::from(c[0]) + 2 * u32::from(c[1]) + u32::from(c[2])) / 4;
+            // What is transparent is seen as white.
+            (v + 255 - u32::from(c[3])).min(255) as u8
+        };
+        let data = p.data.as_chunks::<4>().0.iter().map(one).collect();
+        Self { w: p.w as usize, h: p.h as usize, data }
     }
-    // Averages of what each point stands for.
-    let grey = |x: usize, y: usize| {
-        let range = |v: usize, most: u32| {
-            let from = ((v as f64 * step) as usize).min(most as usize - 1);
-            from..(((v + 1) as f64 * step) as usize).clamp(from + 1, most as usize)
+
+    /// None if no code would fit in there.
+    fn resized(&self, side: u32) -> Option<Self> {
+        let step = self.w.max(self.h) as f64 / f64::from(side);
+        let (w, h) = ((self.w as f64 / step) as usize, (self.h as f64 / step) as usize);
+        let one = |i: usize| self.at(i % w, i / w, step);
+        (w >= 21 && h >= 21).then(|| Self { w, h, data: (0..w * h).map(one).collect() })
+    }
+
+    fn reversed(&self) -> Self {
+        Self { data: self.data.iter().map(|v| 255 - v).collect(), ..*self }
+    }
+
+    /// Everything that is not black becomes white. A code without its white frame on
+    /// something dark, as on the screen of a phone, melts into it otherwise.
+    fn only_black(&self) -> Self {
+        const BLACK: u8 = 28;
+        let one = |i: usize| {
+            let v = self.data[i];
+            // Where black meets white, the edge is in the middle between them.
+            let edge = || {
+                let (x, y) = (i % self.w, i / self.w);
+                let (mut least, mut most) = (v, v);
+                for y in y.saturating_sub(1)..(y + 2).min(self.h) {
+                    for v in &self.data[y * self.w..][x.saturating_sub(1)..(x + 2).min(self.w)] {
+                        (least, most) = (least.min(*v), most.max(*v));
+                    }
+                }
+                least < BLACK && most > 170
+            };
+            if v < BLACK || v < 128 && edge() { 0 } else { 255 }
+        };
+        Self { data: (0..self.data.len()).map(one).collect(), ..*self }
+    }
+
+    /// In a picture with `step` of these pixels for each of its own: their average,
+    /// or what is between them if there are not enough.
+    fn at(&self, x: usize, y: usize, step: f64) -> u8 {
+        if step < 1.0 {
+            let part = |v: usize, most: usize| {
+                let at = ((v as f64 + 0.5) * step - 0.5).clamp(0.0, (most - 1) as f64);
+                let first = at as usize;
+                (first, (first + 1).min(most - 1), at - first as f64)
+            };
+            let ((x0, x1, fx), (y0, y1, fy)) = (part(x, self.w), part(y, self.h));
+            let one = |x: usize, y: usize| f64::from(self.data[y * self.w + x]);
+            let row = |y: usize| one(x0, y) * (1.0 - fx) + one(x1, y) * fx;
+            return (row(y0) * (1.0 - fy) + row(y1) * fy).round() as u8;
+        }
+        let range = |v: usize, most: usize| {
+            let from = ((v as f64 * step) as usize).min(most - 1);
+            from..(((v + 1) as f64 * step) as usize).clamp(from + 1, most)
         };
         let (mut sum, mut count) = (0u32, 0u32);
-        for y in range(y, p.h) {
-            for x in range(x, p.w) {
-                let c = &p.data[(y * p.w as usize + x) * 4..][..4];
-                let v = (u32::from(c[0]) + 2 * u32::from(c[1]) + u32::from(c[2])) / 4;
-                // What is transparent is seen as white.
-                sum += v + 255 - u32::from(c[3]);
+        for y in range(y, self.h) {
+            for v in &self.data[y * self.w..][range(x, self.w)] {
+                sum += u32::from(*v);
                 count += 1;
             }
         }
-        let v = (sum / count).min(255) as u8;
-        if light { 255 - v } else { v }
-    };
-    let mut image = rqrr::PreparedImage::prepare_from_greyscale(w, h, grey);
+        (sum / count) as u8
+    }
+}
+
+fn find_in(p: &Grey) -> Vec<Code> {
+    let (w, h) = (p.w, p.h);
+    let mut image = rqrr::PreparedImage::prepare_from_greyscale(w, h, |x, y| p.data[y * w + x]);
     let mut found: Vec<Code> = Vec::new();
     for grid in image.detect_grids() {
         let Ok((_, text)) = grid.decode() else { continue };
@@ -177,6 +244,69 @@ pub mod tests {
             .iter_mut()
             .for_each(|c| (0..3).for_each(|n| c[n] = 255 - c[n]));
         assert_eq!(find(&light).len(), 1, "a light code on something dark");
+    }
+
+    /// Only the code: two pixels and a half for each of its points, or without a
+    /// white frame on something nearly black.
+    #[test]
+    fn small_and_bare_codes_are_read() {
+        let rows: Vec<&[u8]> = CODE.lines().map(str::as_bytes).collect();
+        let make = |size: f32, side: u32, around: u8, white: i32| {
+            let begin = (side as f32 - 25.0 * size) / 2.0;
+            let one = |i: u32| {
+                // Blurred, as if it had been made smaller.
+                let sum: u32 = (0..16)
+                    .map(|n| {
+                        let x = (i % side) as f32 + (n % 4) as f32 / 4.0;
+                        let y = (i / side) as f32 + (n / 4) as f32 / 4.0;
+                        let (u, v) = ((x - begin) / size, (y - begin) / size);
+                        let (u, v) = (u.floor() as i32, v.floor() as i32);
+                        let inside = (0..25).contains(&u) && (0..25).contains(&v);
+                        let frame =
+                            (-white..25 + white).contains(&u) && (-white..25 + white).contains(&v);
+                        match inside {
+                            true if rows[v as usize][u as usize] == b'#' => 0,
+                            false if !frame => u32::from(around),
+                            _ => 255,
+                        }
+                    })
+                    .sum();
+                let v = (sum / 16) as u8;
+                [v, v, v, 255]
+            };
+            let data = (0..side * side).flat_map(one).collect();
+            Pixels { w: side, h: side, data }
+        };
+        for (size, side, around, white) in
+            [(2.5, 110, 30, 2), (6.0, 300, 58, 0), (4.0, 1200, 58, 0)]
+        {
+            let found = find(&make(size, side, around, white));
+            assert_eq!(found.len(), 1, "{size} in {side}");
+            let c = found[0].corners[0].0 * side as f32;
+            assert!((c - (side as f32 - 25.0 * size) / 2.0).abs() < size, "{c}");
+        }
+    }
+
+    /// All pictures in the folder `MITE_CODES`.
+    #[test]
+    #[ignore]
+    fn real_codes() {
+        // SAFETY: first COM call of this thread.
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            )
+        };
+        let wic = crate::decode::factory().unwrap();
+        for f in std::fs::read_dir(std::env::var_os("MITE_CODES").unwrap()).unwrap() {
+            let path = f.unwrap().path();
+            let Ok(p) = crate::decode::without_lock(&wic, &path, 2000) else { continue };
+            let begun = std::time::Instant::now();
+            let found = find(&p);
+            let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+            println!("{name}: {} x {}, {} codes, {:?}", p.w, p.h, found.len(), begun.elapsed());
+        }
     }
 
     #[test]

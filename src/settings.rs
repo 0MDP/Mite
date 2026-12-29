@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use crate::app::{MAX_RECENT, MAX_VOLUMES};
-use crate::catalog::{Filters, Group, How, Place, Sort};
+use crate::catalog::{Filters, Group, How, Place, SMALL_SIDES, Sort};
 use crate::gallery::{Look, SIZE, SIZES};
 use crate::meaning::Pace;
 use crate::ui::{FILM_H, FILM_HS, PANEL_W, PANEL_WS};
@@ -162,10 +162,17 @@ pub struct Settings {
     pub asked_search: bool,
     /// Pictures are also found by what they show, if there is a network for that.
     pub clever: bool,
+    /// Whether they are also found by what is written on them, if that was asked.
+    pub find_text: Option<bool>,
     /// How fast they are looked at for that, once it has been allowed.
     pub scan: Option<Pace>,
     /// That was put off once.
     pub put_off: bool,
+    /// It was allowed for all pictures at this place, and is not over yet. See
+    /// `Place::key`.
+    pub scan_on: Option<PathBuf>,
+    /// Lines only a newer version understands: they are not lost here.
+    pub others: Vec<String>,
 }
 
 const SORTS: [(&str, Sort); 4] = [
@@ -224,8 +231,11 @@ impl Default for Settings {
             asked_text: false,
             asked_search: false,
             clever: true,
+            find_text: None,
             scan: None,
             put_off: false,
+            scan_on: None,
+            others: Vec::new(),
         }
     }
 }
@@ -301,7 +311,7 @@ impl Settings {
         take!(filmstrip, backdrop, language, ui_scale, text_scale, how, look, film_h, panel_w);
         take!(ask_delete, volume, autoplay, repeat, muted, wheel_leafs, glow, rounded);
         take!(quick_draw, bars, even, site_icons, asked_text, asked_search);
-        take!(clever, scan, put_off);
+        take!(clever, find_text, scan, put_off, scan_on);
         // The window that is closed last decides where the next one opens.
         (all.window, all.maximized) = (self.window, self.maximized);
 
@@ -349,6 +359,10 @@ impl Settings {
                 }
                 "sort" => s.how.sort = named(&SORTS, value).unwrap_or(s.how.sort),
                 "descending" => s.how.descending = value == "1",
+                "icon-side" => {
+                    let side = value.parse().ok().filter(|v| SMALL_SIDES.contains(v));
+                    s.how.small_side = side.unwrap_or(s.how.small_side);
+                }
                 "group" => s.how.group = named(&GROUPS, value).unwrap_or(s.how.group),
                 // Once there was one choice for all places.
                 "formats" => s.filter(value, ""),
@@ -389,7 +403,9 @@ impl Settings {
                 "asked-text" => s.asked_text = value == "1",
                 "asked-search" => s.asked_search = value == "1",
                 "ai-search" => s.clever = value == "1",
+                "find-text" => s.find_text = Some(value == "1"),
                 "scan" => s.scan = named(&PACES, value),
+                "scan-goes-on" => s.scan_on = Some(value.into()),
                 "scan-put-off" => s.put_off = value == "1",
                 "rounded" => s.rounded = value == "1",
                 "quick-draw" => s.quick_draw = value == "1",
@@ -398,6 +414,8 @@ impl Settings {
                     s.bars = known.unwrap_or(s.bars);
                 }
                 "wheel-leafs" => s.wheel_leafs = value == "1",
+                "exclude" | "recent" | "volume-of" => {}
+                _ if !key.is_empty() => s.others.push(format!("{key}={value}")),
                 _ => {}
             }
         }
@@ -432,6 +450,7 @@ impl Settings {
         out += &format!("sort={}\n", name_of(&SORTS, self.how.sort));
         out += &format!("descending={}\n", u8::from(self.how.descending));
         out += &format!("group={}\n", name_of(&GROUPS, self.how.group));
+        out += &format!("icon-side={}\n", self.how.small_side);
         let sign = |on: bool| if on { '+' } else { '-' };
         for (place, formats) in &self.filters {
             let formats = formats.iter().map(|(e, on)| format!("{}{e}", sign(*on)));
@@ -458,11 +477,20 @@ impl Settings {
         out += &format!("asked-text={}\n", u8::from(self.asked_text));
         out += &format!("asked-search={}\n", u8::from(self.asked_search));
         out += &format!("ai-search={}\n", u8::from(self.clever));
+        if let Some(on) = self.find_text {
+            out += &format!("find-text={}\n", u8::from(on));
+        }
         out += &format!("scan={}\n", self.scan.map_or("ask", |p| name_of(&PACES, p)));
         out += &format!("scan-put-off={}\n", u8::from(self.put_off));
         // A path that is not proper Unicode is not worth the trouble.
         for dir in self.recent.iter().filter_map(|d| d.to_str()) {
             out += &format!("recent={dir}\n");
+        }
+        if let Some(dir) = self.scan_on.as_ref().and_then(|d| d.to_str()) {
+            out += &format!("scan-goes-on={dir}\n");
+        }
+        for line in &self.others {
+            out += &format!("{line}\n");
         }
         for dir in self.excluded.iter().filter_map(|d| d.to_str()) {
             out += &format!("exclude={dir}\n");
@@ -487,7 +515,13 @@ mod tests {
             let formats = [("mp4".to_owned(), true), ("gif".to_owned(), false)].into();
             let icons = [("ico".to_owned(), true)].into();
             let group = Group::Year;
-            let how = How { sort: Sort::Size, descending: false, group, ..How::default() };
+            let how = How {
+                sort: Sort::Size,
+                descending: false,
+                group,
+                small_side: 96,
+                ..How::default()
+            };
             let look = Look { river: false, size: 333.5 };
             let s = Settings {
                 window,
@@ -520,8 +554,11 @@ mod tests {
                 asked_text: true,
                 asked_search: true,
                 clever: false,
+                find_text: Some(false),
                 scan: Some(Pace::Fast),
                 put_off: true,
+                scan_on: Some("D:\\Фото".into()),
+                others: vec!["something-new=1".into()],
             };
             assert_eq!(Settings::parse(&s.to_text()), s);
         }

@@ -145,6 +145,10 @@ pub enum Symbol {
     Blur,
     Black,
     Sparkles,
+    Photos,
+    Similar,
+    Letters,
+    Checked,
 }
 
 impl Symbol {
@@ -244,6 +248,10 @@ impl Symbol {
             Self::Blur => '\u{EB42}',
             Self::Black => '\u{E73B}',
             Self::Sparkles => '\u{E945}',
+            Self::Photos => '\u{E8B9}',
+            Self::Similar => '\u{E8C8}',
+            Self::Letters => '\u{E8D2}',
+            Self::Checked => '\u{E73A}',
         }
     }
 }
@@ -374,6 +382,8 @@ pub enum Font {
     Title,
     /// Above a group of pictures.
     Section,
+    /// The same above what was found.
+    Found,
     Headline,
     Icon,
     IconCaption,
@@ -465,6 +475,7 @@ impl Fonts {
                 (Font::Title, label(strong, 18.0, small)?),
                 (Font::Note, label(normal, 13.5, capital)?),
                 (Font::Section, label(strong, 15.5, small)?),
+                (Font::Found, label(strong, 19.0, small)?),
                 (Font::Headline, label(strong, 30.0, small)?),
                 (Font::Icon, make(icons, normal, 16.0)?),
                 (Font::IconCaption, make(icons, normal, 10.0)?),

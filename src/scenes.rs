@@ -13,7 +13,7 @@ use crate::app::{
     About, Action, App, Deed, Does, Effect, ICONS_BY, MenuItem, Panel, TextScan, Timer,
 };
 use crate::cast::Device;
-use crate::catalog::{Group, Place, Sort};
+use crate::catalog::{Group, Hits, Only, Place, Sort};
 use crate::decode::{self, Pixels};
 use crate::drawing::Tool;
 use crate::export::Format;
@@ -24,8 +24,9 @@ use crate::loader::Loader;
 use crate::meaning::Pace;
 use crate::paint::Theme;
 use crate::search::Engine;
+use crate::seeker::{Scan, Task};
 use crate::settings::{Backdrop, Bars, Language, Repeat, Settings};
-use crate::ui::{Extra, Id, Rect, Room};
+use crate::ui::{Extra, Id, Rect, Room, Tab};
 
 const PICTURES: usize = 50;
 /// Index of the white picture most scenes show.
@@ -121,6 +122,7 @@ impl Scene {
             backdrop,
             asked_text: true,
             asked_search: true,
+            find_text: Some(false),
             scan: Some(Pace::Slow),
             ..Settings::default()
         };
@@ -2059,7 +2061,7 @@ fn paths_are_typed() {
 
     // A click on the folder one is in opens the field and offers the usual ones.
     s.click(Id::Crumb(s.app.crumbs.len() as u8 - 1));
-    assert!(s.app.path.active && s.app.path.all);
+    assert!(s.app.path.active && s.app.path.is_all());
     assert_eq!(s.app.path.text(), folder.0.display().to_string());
     assert!(s.app.menu.as_ref().is_some_and(|m| m.items.len() > 1));
     s.draw("path offers");
@@ -2970,6 +2972,7 @@ fn a_better_search_is_offered_once() {
         s.settle();
         s.draw(if dark { "offer search dark" } else { "offer search light" });
         s.app.effects.clear();
+        assert_eq!(s.app.question.as_ref().unwrap().wants, [true, true]);
         s.click(Id::No);
         assert!(s.app.effects.iter().any(|e| matches!(e, Effect::SaveSettings)));
         assert!(s.app.question.is_none() && s.app.settings().asked_search);
@@ -2997,6 +3000,11 @@ fn explanations_fit() {
             s.ask_hide_note,
             s.ask_scan_note,
             s.ask_scan_later_note,
+            s.ask_likeness_note,
+            s.ask_texts_note,
+            s.ask_texts_get,
+            s.forget_texts_note,
+            s.delete_alike_note,
             s.without_text,
             s.without_formulas,
             s.without_eraser,
@@ -3017,6 +3025,7 @@ fn explanations_fit() {
             s.even_note,
             s.site_icons_note,
             s.ask_delete_note,
+            s.find_text_note,
         ];
         let options = [s.islands_note, s.floating_note, s.plain_note, s.mica_note, s.mica_alt_note];
         let all = [
@@ -3029,12 +3038,217 @@ fn explanations_fit() {
             let wide = |t: &&&str| g.text_width(t, gfx::Font::Caption) > room;
             long.extend(texts.iter().filter(wide).copied());
         }
-        let titles =
-            [s.wheel_leafs, s.shades, s.quick_draw, s.site_icons, s.even, s.autoplay, s.ask_delete];
+        let titles = [
+            s.wheel_leafs,
+            s.shades,
+            s.quick_draw,
+            s.site_icons,
+            s.even,
+            s.autoplay,
+            s.ask_delete,
+            s.find_text,
+        ];
         let wide = |t: &&&str| g.text_width(t, gfx::Font::Strong) > 208.0;
         long.extend(titles.iter().filter(wide).copied());
     }
     assert!(long.is_empty(), "{long:#?}");
+}
+
+/// Few new pictures are looked at without a word, many are asked about.
+#[test]
+fn only_many_new_pictures_are_asked_about() {
+    use crate::fetch::{Brain, Progress};
+    let folder = Folder::new("many new");
+    for dark in [true, false] {
+        let name = |s: &str| format!("{s} {}", if dark { "dark" } else { "light" });
+        let gallery = || {
+            let mut s = Scene::new(&folder.file(4), dark, Backdrop::Mica);
+            // Asks the same while it arrives.
+            s.app.fetch_for_test(Brain::Search, Progress::Loading { done: 90_000_000, speed: 9e6 });
+            s.app.scan = Some(Pace::Fast);
+            s.click(Id::Gallery);
+            s.wait(|a| a.gallery.loaded);
+            s
+        };
+        let mut s = gallery();
+        s.click(Id::Search);
+        assert!(s.app.question.is_none() && s.app.typing());
+
+        let mut s = gallery();
+        let many = Scan { task: Task::See, left: 0, all: 0, waiting: 340 };
+        s.app.seen_for_test(many);
+        s.click(Id::Search);
+        s.draw(&name("ask many new"));
+        let about = |s: &Scene| s.app.question.as_ref().map(|q| q.about.clone());
+        assert_eq!(about(&s), Some(About::Scanning(Pace::Fast)), "the same as before");
+        s.app.effects.clear();
+        s.click(Id::Yes);
+        assert!(s.app.typing() && s.app.settings().scan_on.is_some());
+
+        // Reading them is something to be asked about once.
+        let mut s = gallery();
+        s.app.find_text = None;
+        s.click(Id::Search);
+        s.draw(&name("ask texts"));
+        assert_eq!(about(&s), Some(About::Texts));
+        s.click(Id::No);
+        assert!(s.app.typing() && s.app.settings().find_text == Some(false));
+    }
+}
+
+/// Pictures of a few pixels can be left out, whatever their format.
+#[test]
+fn icons_are_left_out() {
+    let folder = Folder::new("icons");
+    let icon = folder.0.join("icon.bmp");
+    std::fs::write(&icon, bmp(&painting(1, 100, 100))).unwrap();
+    std::fs::write(folder.0.join("larger.bmp"), bmp(&painting(2, 200, 200))).unwrap();
+    for dark in [true, false] {
+        let mut s = Scene::new_with(&folder.file(4), dark, PICTURES + 2);
+        s.click(Id::Gallery);
+        s.wait(|a| a.gallery.files().len() == PICTURES + 2);
+        s.settle();
+        s.click(Id::Formats);
+        let count = |a: &App| {
+            let items = &a.menu.as_ref().unwrap().items;
+            items.iter().find(|i| i.action == Action::Small).unwrap().keys.clone()
+        };
+        s.wait(|a| count(a) == "1");
+        let (x, y) = row_of(&s.app, Action::Small);
+        s.app.on_mouse_move(x, y);
+        s.app.on_mouse_down(x, y);
+        s.app.on_mouse_up(x, y);
+        s.wait(|a| a.gallery.files().len() == PICTURES + 1);
+        assert!(s.app.gallery.index_of(&icon).is_none() && s.app.menu.is_some());
+        s.settle();
+        s.draw(if dark { "icons dark" } else { "icons light" });
+
+        // Up to which size is up to the user.
+        let menu = s.app.menu.as_ref().unwrap();
+        let row = menu.items.iter().position(|i| i.action == Action::SmallSlider).unwrap();
+        let slider = App::small_slider(menu.row(row));
+        let y = slider.center().1;
+        s.app.on_mouse_down(slider.center().0, y);
+        s.app.on_mouse_move(slider.right() - 40.0, y);
+        s.app.on_mouse_up(slider.right() - 40.0, y);
+        assert!(s.app.how.small_side > 200, "{}", s.app.how.small_side);
+        s.wait(|a| a.gallery.files().len() == PICTURES && count(a) == "2");
+        let settings = s.app.settings();
+        assert_eq!(settings.how.small_side, s.app.how.small_side);
+        assert!(!settings.how_at(&s.app.gallery.place).shows(crate::catalog::SMALL));
+    }
+}
+
+/// What was found says why, also further down, and what is typed can be selected.
+#[test]
+fn found_parts_and_typed_text() {
+    let folder = Folder::new("found");
+    let paths = |all: std::ops::Range<usize>| all.map(|n| folder.file(n)).collect::<Vec<_>>();
+    let hits = Hits { written: paths(0..14), seen: paths(14..24), ..Hits::default() };
+    for dark in [true, false] {
+        let mut s = Scene::new(&folder.file(4), dark, Backdrop::Mica);
+        s.click(Id::Gallery);
+        s.wait(|a| a.gallery.loaded);
+        s.app.act(Action::Search);
+        s.app.type_text("два слова");
+        s.wait(|a| !a.is_listing());
+        s.app.alike_for_test(&hits);
+        s.settle();
+        assert!(s.app.gallery.stuck().is_none(), "it is still where it belongs");
+        s.draw(if dark { "found dark" } else { "found light" });
+        let (x, y) = s.app.layout.canvas.center();
+        s.app.on_wheel(x, y, -2.0, false, false);
+        s.settle();
+        assert_eq!(s.app.gallery.stuck().map(|h| h.0), Some(&crate::catalog::Heading::Written));
+        s.draw(if dark { "stuck dark" } else { "stuck light" });
+
+        // With the mouse: a part, then a word.
+        let search = s.app.layout.rect(Id::Search).unwrap();
+        let y = search.center().1;
+        let picked = |a: &App| a.search.text()[a.search.selected()].to_owned();
+        s.app.on_mouse_down(search.right() - 30.0, y);
+        s.app.on_mouse_move(search.x, y);
+        s.app.on_mouse_up(search.x, y);
+        assert_eq!(picked(&s.app), "два слова");
+        s.app.on_mouse_down(search.x + 34.0, y);
+        s.app.on_mouse_up(search.x + 34.0, y);
+        assert_eq!(picked(&s.app), "");
+        s.app.on_double_click(search.x + 40.0, y);
+        assert_eq!(picked(&s.app), "два");
+        s.draw(if dark { "selected dark" } else { "selected light" });
+        s.app.effects.clear();
+        assert!(s.app.copy_typed());
+        assert!(s.app.effects.iter().any(|e| matches!(e, Effect::CopyText(t, _) if t == "два")));
+        s.app.type_text("три");
+        assert_eq!(s.app.search.text(), "три слова");
+    }
+}
+
+/// Pictures of which there are several can be reduced to the best one.
+#[test]
+fn only_the_best_is_kept() {
+    let folder = Folder::new("alike");
+    let paths = |all: &[usize]| all.iter().map(|n| folder.file(*n)).collect::<Vec<_>>();
+    let hits = || Hits {
+        sets: vec![paths(&[4, 8, 12]), paths(&[5, 9]), paths(&[2, 6, 10, 14, 18])],
+        seen: paths(&[4, 8, 12, 0, 16]),
+        ..Hits::default()
+    };
+    for dark in [true, false] {
+        let mut s = Scene::new(&folder.file(4), dark, Backdrop::Mica);
+        s.click(Id::Gallery);
+        s.wait(|a| a.gallery.loaded);
+        s.settle();
+        s.draw(if dark { "tabs dark" } else { "tabs light" });
+        // Without its network there is only a question.
+        s.click(Id::Tab(Tab::Alike));
+        assert_eq!(s.app.question.as_ref().map(|q| &q.about), Some(&About::Likeness));
+        s.click(Id::No);
+        assert!(s.app.only == Only::Everything);
+        s.wait(|a| a.gallery.files().len() == PICTURES);
+
+        s.app.set_only(Only::Alike);
+        s.wait(|a| !a.is_listing());
+        s.app.alike_for_test(&hits());
+        s.settle();
+        assert!(s.app.layout.rect(Id::Sort).is_none() && s.app.gallery.files().len() == 10);
+        let heading = s.app.gallery.headings().nth(1).unwrap();
+        assert_eq!(heading.1, 3..5);
+        let (x, y) = s.app.best_button(&heading.1, heading.2).center();
+        s.app.on_mouse_move(x, y);
+        s.settle();
+        s.draw(if dark { "alike dark" } else { "alike light" });
+        s.app.effects.clear();
+        s.app.on_mouse_down(x, y);
+        s.app.on_mouse_up(x, y);
+        let about = s.app.question.as_ref().map(|q| q.about.clone());
+        assert_eq!(about, Some(About::DeletingAlike(paths(&[9]))), "asks even about one");
+        s.click(Id::Yes);
+        let deleted = |e: &Effect| matches!(e, Effect::Recycle(all) if *all == paths(&[9]));
+        assert!(s.app.effects.iter().any(deleted));
+        // The one that is left is like no other any more.
+        s.app.on_deleted(&folder.file(9));
+        assert_eq!(s.app.gallery.files().len(), 8);
+
+        s.click(Id::Spare);
+        assert_eq!(s.app.chosen_count(), 6);
+        let warning = s.app.s.chosen_alike;
+        assert!(has_toast(&s, warning), "nobody has looked at them");
+        s.draw(if dark { "spare dark" } else { "spare light" });
+        s.app.act(Action::Escape);
+        s.app.act(Action::Escape);
+        assert!(s.app.only == Only::Everything && s.app.browsing);
+
+        s.wait(|a| a.gallery.files().len() == PICTURES);
+        s.app.set_only(Only::Like(folder.file(4)));
+        s.wait(|a| !a.is_listing());
+        s.app.alike_for_test(&hits());
+        s.settle();
+        s.draw(if dark { "like one dark" } else { "like one light" });
+        assert_eq!(s.app.gallery.files()[0].path, folder.file(4));
+        s.app.act(Action::Search);
+        assert!(s.app.only == Only::Everything && s.app.typing());
+    }
 }
 
 /// Before pictures are looked at, one can hide folders and say when and how fast.
@@ -3105,15 +3319,107 @@ fn looking_at_pictures_is_asked_for() {
         assert!(s.app.is_clever());
         // The download is over; now the pictures are counted.
         s.app.fetch_for_test(Brain::Search, Progress::Cancelled);
-        s.app.seen_for_test(1660, 2000);
+        let scan = Scan { task: Task::Read, left: 1660, all: 2000, waiting: 0 };
+        s.app.seen_for_test(scan);
         assert!(s.app.notice().is_some_and(|n| n.goes_on && n.part == Some(0.17)));
         s.hover(Id::Clever);
         s.draw(if dark { "scanning dark" } else { "scanning light" });
         s.click(Id::NoticeStop);
-        assert!(s.app.notice().is_none() && s.app.unseen.0 > 0, "goes on unseen");
-        s.app.seen_for_test(0, 2000);
+        assert!(s.app.notice().is_none() && s.app.unseen.left > 0, "goes on unseen");
+        assert!(s.app.layout.rect(Id::Busy).is_some());
+        s.click(Id::Busy);
+        assert!(s.app.notice().is_some_and(|n| n.goes_on));
+        s.app.seen_for_test(Scan { left: 0, ..scan });
+        assert!(s.app.notice().is_some_and(|n| n.ended == Some(true)));
+        assert!(s.app.layout.rect(Id::Busy).is_none());
+        // Many new ones are only asked about when they are needed.
+        s.app.seen_for_test(Scan { left: 0, all: 0, waiting: 340, ..scan });
+        assert!(s.app.question.is_none());
+        s.app.act(Action::NoticeStop);
         assert!(s.app.notice().is_none());
     }
+}
+
+/// Needs the networks in `MITE_MODELS` and more than 100 pictures in `MITE_MANY`.
+#[test]
+#[ignore]
+fn new_pictures_wait_only_if_there_are_many() {
+    let dir = PathBuf::from(std::env::var_os("MITE_MANY").unwrap());
+    let mut all: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+    all.sort();
+    let few = Folder::new("few");
+    for path in &all[..30] {
+        std::fs::copy(path, few.0.join(path.file_name().unwrap())).unwrap();
+    }
+    let mut s = Scene::new_with(&few.0.join(all[0].file_name().unwrap()), true, PICTURES + 30);
+    s.app.scan = Some(Pace::Fast);
+    s.click(Id::Gallery);
+    s.wait(|a| a.unseen.left > 0);
+    s.wait(|a| a.unseen.left == 0);
+    assert!(s.app.question.is_none() && s.app.notice().is_none(), "without a word");
+    assert_eq!((s.app.unseen.all, s.app.unseen.waiting), (PICTURES + 30, 0));
+
+    let mut s = Scene::new_with(&all[0], true, all.len());
+    s.app.scan = Some(Pace::Fast);
+    s.click(Id::Gallery);
+    s.wait(|a| a.unseen.waiting > 0);
+    assert_eq!((s.app.unseen.waiting, s.app.unseen.left), (all.len(), 0));
+    s.click(Id::Search);
+    assert_eq!(s.app.question.as_ref().map(|q| &q.about), Some(&About::Scanning(Pace::Fast)));
+    s.click(Id::Yes);
+    s.wait(|a| a.unseen.left > 0);
+    s.wait(|a| a.unseen.left == 0);
+    assert_eq!((s.app.unseen.all, s.app.unseen.waiting), (all.len(), 0));
+    assert!(s.app.settings().scan_on.is_none(), "over");
+}
+
+/// Reads the pictures in `MITE_PICTURES` with the networks in `MITE_MODELS`, and
+/// prints which of them are nearly the same.
+#[test]
+#[ignore]
+fn pictures_are_read_and_compared() {
+    let dir = PathBuf::from(std::env::var_os("MITE_PICTURES").unwrap());
+    let file = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let mut s = Scene::new_with(&file, true, std::fs::read_dir(&dir).unwrap().count());
+    s.click(Id::Gallery);
+    s.wait(|a| a.gallery.loaded);
+    s.app.find_text = Some(true);
+    s.app.act(Action::Scan(Pace::Fast));
+    s.app.act(Action::Search);
+    s.app.type_text("a");
+    let (begun, mut last) = (Instant::now(), None);
+    while s.app.unseen.left > 0 || s.app.unseen.all == 0 {
+        s.app.on_loaded();
+        if last != Some(s.app.unseen.task) {
+            last = Some(s.app.unseen.task);
+            println!("{:?} {:?}", s.app.unseen, begun.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    println!("{:?} in {:?}", s.app.unseen, begun.elapsed());
+    for words in std::env::var("MITE_WORDS").unwrap().split(';') {
+        s.app.edit_text(Edit::SelectAll);
+        s.app.type_text(words);
+        s.wait(|a| !a.is_listing());
+        let list = &s.app.gallery.list;
+        let names: Vec<_> = list.files.iter().map(|e| e.path.file_stem().unwrap()).collect();
+        println!("{words}: {:?} {:?}", list.groups, &names[..names.len().min(5)]);
+    }
+    s.draw("found by text");
+    let begun = Instant::now();
+    s.app.set_only(Only::Alike);
+    s.wait(|a| !a.is_listing());
+    println!("compared in {:?}", begun.elapsed());
+    let mut start = 0;
+    for (_, n) in &s.app.gallery.list.groups {
+        let all = start..start + n;
+        start += n;
+        let names: Vec<_> =
+            s.app.gallery.files()[all].iter().map(|e| e.path.file_name().unwrap()).collect();
+        println!("  {names:?}");
+    }
+    s.settle();
+    s.draw("found alike");
 }
 
 /// Searches the pictures in `MITE_PICTURES` with the networks in `MITE_MODELS`.
@@ -3131,9 +3437,9 @@ fn pictures_are_found() {
     }
     s.app.act(Action::Search);
     s.app.type_text("закат на море");
-    s.wait(|a| a.unseen.0 > 0 && a.unseen.0 < a.unseen.1);
-    s.wait(|a| a.unseen.0 == 0);
-    println!("{} pictures in {:?}", s.app.unseen.1, begun.elapsed());
+    s.wait(|a| a.unseen.left > 0 && a.unseen.left < a.unseen.all);
+    s.wait(|a| a.unseen.left == 0);
+    println!("{} pictures in {:?}", s.app.unseen.all, begun.elapsed());
     for words in std::env::var("MITE_WORDS").unwrap().split(';') {
         s.app.edit_text(Edit::SelectAll);
         s.app.type_text(words);

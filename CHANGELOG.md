@@ -202,3 +202,28 @@
 - What lights up on buttons is smaller, as far from the corners of the plate as from
   its sides, and a press spreads from the pointer.
 - Many texts are shorter and more to the point.
+- Gallery: AI search also finds text on pictures: receipts, screenshots,
+  documents. Results come in groups: by name, by text, by content. Both parts can
+  be chosen when it is switched on, and in the settings. What was read stays on
+  this computer and is deleted when the search by text is switched off.
+- Gallery: a tab with similar photos. The best one of each group is marked;
+  "Keep the best one" moves the others to the recycle bin, "Select duplicates"
+  chooses them all. "Find similar photos" is in the menu of a picture.
+- AI search: up to 99 new pictures are scanned without a question, with the
+  speed chosen last. A sign beside the button for reporting a bug turns while that
+  goes on; a click on it shows how far it is.
+- Settings a newer version wrote are no longer lost when an older one is opened.
+- QR codes: small ones, light ones on a dark background, and those without a white
+  margin are read too.
+- Gallery: the filter can leave out icons, which are pictures of up to 128 × 128
+  pixels in any format. The size can be changed there.
+- AI search: what was found by text is sorted like everything else. Files with
+  words that are only similar are shown if no file has the exact ones. The headings are
+  larger and stay on screen while one scrolls through what belongs to them.
+- Text in fields can be selected with the mouse and with `Shift`, a double click
+  takes a word, and `Ctrl+C` and `Ctrl+X` work.
+- Similar photos: selecting and deleting them comes with a warning that they were
+  chosen automatically. Mite always asks before it deletes them.
+- Where several things can be chosen, there are boxes with a tick.
+- Models: all but the ones for formulas can also be downloaded from ModelScope if
+  Hugging Face cannot be reached.

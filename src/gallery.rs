@@ -15,6 +15,8 @@ pub const PAD: f32 = 24.0;
 const FOLDER_W: f32 = 230.0;
 const FOLDER_H: f32 = 46.0;
 const HEADING: f32 = 48.0;
+/// Where a heading that stays on screen ends.
+pub const STUCK: f32 = 46.0;
 const BAR_W: f32 = 14.0;
 
 /// Height of a row, which the user can change.
@@ -400,16 +402,51 @@ impl Gallery {
         self.folder_heads.iter().map(head)
     }
 
-    /// Visible headings, where they are on screen.
-    pub fn headings(&self) -> impl Iterator<Item = (&Heading, usize, Rect)> + '_ {
+    /// Visible headings, with the files below them, and where they are on screen.
+    pub fn headings(&self) -> impl Iterator<Item = (&Heading, Range<usize>, Rect)> + '_ {
         let a = self.area;
+        let mut end = 0;
         self.heads
             .iter()
             .zip(&self.list.groups)
             .map(move |(y, (h, n))| {
-                (h, *n, self.on_screen(Rect::new(PAD, *y, a.w - 2.0 * PAD, HEADING)))
+                end += n;
+                let r = self.on_screen(Rect::new(PAD, *y, a.w - 2.0 * PAD, HEADING));
+                (h, end - n..end, r)
             })
             .filter(move |(_, _, r)| r.bottom() > a.y && r.y < a.bottom())
+    }
+
+    /// The heading of what fills the screen once it has left it, with the files below
+    /// it, and how far the next one has pushed it up. Only where the pictures do not
+    /// tell themselves what they are doing there.
+    pub fn stuck(&self) -> Option<(&Heading, usize, f32)> {
+        let on_screen = |y: &f32| y - self.scroll;
+        let i = self.heads.partition_point(|y| on_screen(y) < -4.0).checked_sub(1)?;
+        let (heading, count) = self.list.groups.get(i)?;
+        let found = matches!(
+            heading,
+            Heading::Named | Heading::Written | Heading::Nearly | Heading::Seen | Heading::Like(_)
+        );
+        let next = self.heads.get(i + 1).map_or(f32::MAX, on_screen);
+        found.then_some((heading, *count, (next - STUCK - 4.0).min(0.0)))
+    }
+
+    /// The first of those that are nearly the same.
+    pub fn is_best(&self, index: usize) -> bool {
+        let mut start = 0;
+        self.list.groups.iter().any(|(heading, n)| {
+            start += n;
+            *heading == Heading::Alike && start - n == index
+        })
+    }
+
+    /// All others of them.
+    pub fn spare(&self) -> impl Iterator<Item = &Entry> {
+        let alike = |(heading, n): &(Heading, usize)| (*heading == Heading::Alike, *n);
+        let all = self.list.groups.iter().map(alike);
+        let spare = all.flat_map(|(alike, n)| (0..n).map(move |i| alike && i > 0));
+        self.files().iter().zip(spare).filter(|(_, spare)| *spare).map(|(e, _)| e)
     }
 
     /// The pictures that can be seen, at least partly, when scrolled to `top`.
@@ -518,8 +555,11 @@ impl Gallery {
             end += n;
             end > i
         });
-        if let Some((_, n)) = group {
+        let mut alone = None;
+        if let Some((heading, n)) = group {
             *n -= 1;
+            // There is nothing left it could be like.
+            alone = (*heading == Heading::Alike && *n == 1).then(|| end - 2);
         }
         self.list.groups.retain(|(_, n)| *n > 0);
 
@@ -530,6 +570,9 @@ impl Gallery {
         let ends: Vec<usize> = marks.iter().skip(1).map(|m| m.1).chain([count]).collect();
         let mut end = ends.into_iter();
         marks.retain(|m| end.next().is_some_and(|e| m.1 < e));
+        if let Some(path) = alone.map(|i| self.list.files[i].path.clone()) {
+            self.remove(&path);
+        }
     }
 
     // ---- Scroll bar ----

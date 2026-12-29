@@ -99,6 +99,8 @@ pub enum Id {
     Prev,
     Next,
     OpenFile,
+    /// Turns as long as pictures are looked at in the background.
+    Busy,
     /// Leads from a gallery to the one with every picture.
     Home,
     /// To the folder above.
@@ -109,6 +111,10 @@ pub enum Id {
     SearchClear,
     /// Whether pictures are also found by what they show.
     Clever,
+    /// Everything there is, or only what is nearly the same.
+    Tab(Tab),
+    /// Chooses all but the best of those, or deletes what is chosen.
+    Spare,
     Formats,
     Sort,
     Group,
@@ -220,10 +226,23 @@ pub enum Id {
     Stored,
     /// One of the networks.
     Model(u8),
+    /// Whether they are also found by what is written on them.
+    FindText,
     /// How fast pictures are looked at.
     Scan(Pace),
     /// In a question: one more folder to be hidden.
     HideOther,
+}
+
+/// What a gallery shows of the files at a place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tab {
+    Photos,
+    Alike,
+}
+
+impl Tab {
+    pub const ALL: [Self; 2] = [Self::Photos, Self::Alike];
 }
 
 /// Settings with more than two values.
@@ -290,6 +309,8 @@ const GRIP: (f32, f32) = (28.0, 15.0);
 const GRIP_EDGE: f32 = 11.0;
 /// Heading and buttons above the pictures of a gallery.
 pub const HEADER_H: f32 = 80.0;
+/// The tabs below the heading.
+const TABS_H: f32 = 46.0;
 const HEADER_BTN: f32 = 52.0;
 const SEARCH_W: f32 = 176.0;
 /// Width of the timeline at the left edge.
@@ -328,6 +349,8 @@ pub struct Input {
     pub stored: bool,
     /// Pictures may be looked at to find them by what they show.
     pub scan: bool,
+    /// They are looked at right now.
+    pub busy: bool,
     /// One can draw on the picture without opening the editor.
     pub quick_draw: bool,
     pub fullscreen: bool,
@@ -338,6 +361,11 @@ pub struct Input {
     pub gallery: bool,
     /// The gallery is ordered by time.
     pub timeline: bool,
+    /// Only pictures that are like others are shown: they have an order of their own.
+    pub alike: bool,
+    /// Widths of the tabs above a gallery, and of the button beside them.
+    pub tabs_w: [f32; 2],
+    pub spare_w: Option<f32>,
     /// Width of the "With subfolders" switch with its label, if there is one.
     pub subfolders_w: Option<f32>,
     /// Something is, or is about to be, searched for.
@@ -409,6 +437,8 @@ pub struct Layout {
     /// The same for the buttons above a gallery, and for its search field.
     pub header_compact: bool,
     pub search_compact: bool,
+    /// And for the tabs.
+    pub tabs_compact: bool,
     /// Holds the search field and the button beside it.
     pub search_plate: Rect,
     pub dialog: Option<Dialog>,
@@ -611,7 +641,7 @@ fn is_setting(id: Id) -> bool {
         || matches!(id, Id::Autoplay | Id::DefaultVolume | Id::Include(_) | Id::Exclude)
         || matches!(id, Id::AskDelete | Id::Credit | Id::Choice(_) | Id::Language(_))
         || matches!(id, Id::UiScale(_) | Id::TextScale(_) | Id::QuickDraw | Id::Stored)
-        || matches!(id, Id::Even | Id::SiteIcons | Id::Model(_) | Id::Scan(_))
+        || matches!(id, Id::Even | Id::SiteIcons | Id::Model(_) | Id::Scan(_) | Id::FindText)
 }
 
 pub fn layout(i: &Input) -> Layout {
@@ -681,6 +711,10 @@ pub fn layout(i: &Input) -> Layout {
             parts.drain(..2);
         }
         right = l.island(right - APART - width_of(&parts), top, &parts).x;
+        if i.busy && i.w >= 760.0 {
+            right -= 4.0 + BTN_H;
+            l.items.push((Id::Busy, Rect::new(right, top + PLATE, BTN_H, BTN_H)));
+        }
     }
     if i.unsaved && !i.gallery {
         l.keep_label = !l.compact;
@@ -806,8 +840,8 @@ pub fn layout(i: &Input) -> Layout {
             content.x = RAIL_W;
         }
         header(&mut l, i, Rect::new(content.x + PAD, content.y, content.w - 2.0 * PAD, HEADER_H));
-        content.y += HEADER_H;
-        content.h -= HEADER_H;
+        content.y += HEADER_H + TABS_H;
+        content.h -= HEADER_H + TABS_H;
     }
     l.canvas = content;
     l.items.push((Id::Canvas, content));
@@ -1010,6 +1044,7 @@ fn settings(l: &mut Layout, panel: Rect, i: &Input) {
     hidden.push((Id::Exclude, 38.0));
     let models = 0..crate::fetch::Brain::ALL.len();
     let mut models: Vec<_> = models.map(|n| (Id::Model(n as u8), LOW)).collect();
+    models.push((Id::FindText, LOW));
     if i.scan {
         models.push((Id::Choice(Choice::Scan), 68.0));
     }
@@ -1136,7 +1171,9 @@ fn header(l: &mut Layout, i: &Input, head: Rect) {
     const H: f32 = PLATE_H;
     let tight = head.w < 430.0;
     let button = if tight { BTN_H } else { HEADER_BTN };
-    let menus = [Id::Formats, Id::Sort, Id::Group, Id::Look].map(|id| Part::Button(id, button));
+    let menus = [Id::Formats, Id::Sort, Id::Group, Id::Look].into_iter();
+    let menus = menus.filter(|id| !(i.alike && matches!(id, Id::Sort | Id::Group)));
+    let menus: Vec<_> = menus.map(|id| Part::Button(id, button)).collect();
     let menus_w = width_of(&menus) + APART;
     let small = if i.subfolders_w.is_some() { H + APART } else { 0.0 };
     // At its end is a square button, behind a line.
@@ -1171,6 +1208,16 @@ fn header(l: &mut Layout, i: &Input, head: Rect) {
         l.items.push((Id::Subfolders, Rect::new(x, y, w, H)));
     }
     l.header = Rect { w: (x - 12.0 - head.x).max(0.0), ..head };
+
+    let y = head.y + HEADER_H - 2.0;
+    let beside = i.spare_w.map_or(0.0, |w| w + APART);
+    l.tabs_compact = i.tabs_w.iter().sum::<f32>() + 2.0 * PLATE + beside > head.w;
+    let wide = |n: usize| if l.tabs_compact { HEADER_BTN } else { i.tabs_w[n] };
+    let tabs = Tab::ALL.map(|t| Part::Button(Id::Tab(t), wide(t as usize)));
+    let end = l.island(head.x, y, &tabs).right() + APART;
+    if let Some(w) = i.spare_w {
+        l.items.push((Id::Spare, Rect::new(end, y, w.min(head.right() - end), H)));
+    }
 }
 
 /// How close to the left or right edge the pointer has to be for the button
@@ -1296,12 +1343,16 @@ mod tests {
             stored: true,
             scan: true,
             panel_text: false,
+            busy: true,
             quick_draw: true,
             fullscreen: false,
             floating: false,
             tray_hidden: false,
             gallery: false,
             timeline: false,
+            alike: false,
+            tabs_w: [90.0, 120.0],
+            spare_w: None,
             subfolders_w: None,
             searching: false,
             search_text: false,
@@ -1385,7 +1436,8 @@ mod tests {
                 let i = input(w, 700.0);
                 let i = Input { gallery: true, timeline: true, has_image: false, panel, ..i };
                 for searching in [false, true] {
-                    let l = layout(&Input { searching, subfolders_w: Some(150.0), ..i });
+                    let (subfolders_w, spare_w) = (Some(150.0), Some(190.0));
+                    let l = layout(&Input { searching, subfolders_w, spare_w, ..i });
                     for (n, a) in l.items.iter().enumerate().filter(|(_, i)| i.0 != Id::Panel) {
                         assert!(a.1.x >= 0.0 && a.1.right() <= w, "{:?} leaves {w}", a.0);
                         for b in l.items[n + 1..].iter().filter(|i| i.0 != Id::Panel) {

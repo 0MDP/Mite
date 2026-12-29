@@ -9,7 +9,8 @@
 - **Text and codes.** Select text right on the picture, in many languages and at
   any angle; formulas become LaTeX, and QR codes show where they lead.
 - **Gallery.** All pictures by date or a single folder, in rows that keep the
-  shape of every picture or in squares; sorting, grouping, filters and search.
+  shape of every picture or in squares; sorting, grouping and filters. Search by what
+  pictures show and by the text on them, and find similar ones, all offline.
 - **Editor.** Crop, light, colour, looks and drawing; hide faces and texts, erase
   objects and change the background, all on your computer. Every step can be taken
   back, and so can a saved picture.

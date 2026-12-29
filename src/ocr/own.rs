@@ -2,7 +2,7 @@
 //! angle; one for each kind of writing says what is in them.
 
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use windows::AI::MachineLearning::LearningModelDeviceKind;
 use windows::Win32::Foundation::E_FAIL;
@@ -35,11 +35,21 @@ static LETTERS: LazyLock<[Vec<&str>; 3]> = LazyLock::new(|| {
     .map(|t| t.split('\n').collect())
 });
 
-/// The networks, opened when they are first needed.
+/// The longest side of pictures that are only skimmed, and of the first glance at
+/// them, which tells whether there is any text at all.
+pub const SKIMMED: u32 = 1600;
+const GLANCE: f32 = 960.0;
+/// Nobody searches for what is in the last lines of a full page of tiny text.
+const SKIMMED_LINES: usize = 160;
+
+/// The networks, opened when they are first needed. Several threads can read with
+/// the same ones.
 #[derive(Default)]
 pub struct Reader {
-    finder: Option<Network>,
-    writings: [Option<Network>; 3],
+    finder: OnceLock<Network>,
+    writings: [OnceLock<Network>; 3],
+    /// For work in the background: every thread that asks does its own work.
+    gentle: bool,
 }
 
 /// What one of them has read, and how sure it is.
@@ -72,14 +82,29 @@ impl Guess {
 }
 
 impl Reader {
-    /// The files are in `dir`.
-    pub fn read(&mut self, dir: &Path, p: &Pixels) -> Result<Vec<Line>> {
-        let found = self.find(dir, p)?;
-        // Which kind of writing it is can be seen from a few long lines.
+    pub fn gentle() -> Self {
+        Self { gentle: true, ..Self::default() }
+    }
+
+    fn network<'a>(&self, cell: &'a OnceLock<Network>, file: &Path) -> Result<&'a Network> {
+        if let Some(network) = cell.get() {
+            return Ok(network);
+        }
+        let network = match self.gentle {
+            true => Network::gentle(file, 1)?,
+            false => Network::open(file, LearningModelDeviceKind::Cpu)?,
+        };
+        // Another thread may have been quicker.
+        Ok(cell.get_or_init(|| network))
+    }
+
+    /// The kinds of writing, beginning with the one these lines are most likely in.
+    fn order(&self, dir: &Path, p: &Pixels, found: &[Slab], some: usize) -> Result<[usize; 3]> {
+        // It can be seen from a few long lines.
         let mut long: Vec<&Slab> = found.iter().collect();
         long.sort_by(|a, b| (b.w / b.h).total_cmp(&(a.w / a.h)));
         let mut points = [0.0f32; 3];
-        for at in long.into_iter().take(4) {
+        for at in long.into_iter().take(some) {
             for (n, points) in points.iter_mut().enumerate() {
                 // Many letters are the same; then the first one is as good.
                 *points += self.guess(dir, n, p, at)?.worth(at) - n as f32 * 0.004;
@@ -87,7 +112,55 @@ impl Reader {
         }
         let mut order = [0, 1, 2];
         order.sort_by(|a, b| points[*b].total_cmp(&points[*a]));
+        Ok(order)
+    }
 
+    /// Only what somebody might search for: quicker, without small or upside down
+    /// writing, and with some mistakes.
+    pub fn skim(&self, dir: &Path, p: &Pixels) -> Result<Vec<Line>> {
+        let mut found = self.find(dir, p, GLANCE, GLANCE)?;
+        if found.is_empty() {
+            return Ok(Vec::new());
+        }
+        if p.w.max(p.h) as f32 > 1.15 * GLANCE {
+            found = self.find(dir, p, SKIMMED as f32, GLANCE)?;
+        }
+        let order = self.order(dir, p, &found, 2)?;
+        found.truncate(SKIMMED_LINES);
+        let mut lines = Vec::new();
+        for at in found {
+            let quarter = std::f32::consts::FRAC_PI_2;
+            let ways = if at.h > 1.6 * at.w {
+                let tall = |by| Slab { w: at.h, h: at.w, angle: at.angle + by, ..at };
+                vec![tall(-quarter), tall(quarter)]
+            } else {
+                vec![at]
+            };
+            let (mut best, mut place) = (Guess::default(), at);
+            'all: for n in order {
+                for way in &ways {
+                    let guess = self.guess(dir, n, p, way)?;
+                    if guess.beats(&best, 0.05) {
+                        (best, place) = (guess, *way);
+                    }
+                    if best.sure > 0.85 {
+                        break 'all;
+                    }
+                }
+            }
+            let least = if best.letters() > 3 { 0.7 } else { 0.93 };
+            if best.letters() > 1 && best.sure > least {
+                let Guess { text, stops, .. } = best;
+                lines.push(Line { text, at: place, stops, ..Line::default() });
+            }
+        }
+        Ok(lines)
+    }
+
+    /// The files are in `dir`.
+    pub fn read(&self, dir: &Path, p: &Pixels) -> Result<Vec<Line>> {
+        let found = self.find(dir, p, LARGE, SMALL)?;
+        let order = self.order(dir, p, &found, 4)?;
         let mut lines = Vec::new();
         for at in found {
             let (mut best, mut place) = (Guess::default(), at);
@@ -138,7 +211,7 @@ impl Reader {
 
     /// Small signs of a window look like single letters: an arrow, a switch, a cross.
     /// What is a letter is one to more than one of the networks, though.
-    fn is_text(&mut self, dir: &Path, p: &Pixels, at: &Slab, best: &Guess) -> Result<bool> {
+    fn is_text(&self, dir: &Path, p: &Pixels, at: &Slab, best: &Guess) -> Result<bool> {
         let text = best.text.trim();
         let count = best.letters();
         if !text.contains(|c: char| c.is_alphanumeric() || matches!(c, '?' | '!')) {
@@ -162,23 +235,20 @@ impl Reader {
         Ok(!is_dot(p, at) && (same > 1 && best.sure > 0.925 || own && best.sure > 0.97))
     }
 
-    fn guess(&mut self, dir: &Path, n: usize, p: &Pixels, at: &Slab) -> Result<Guess> {
-        if self.writings[n].is_none() {
-            let file = dir.join(WRITINGS[n]);
-            self.writings[n] = Some(Network::open(&file, LearningModelDeviceKind::Cpu)?);
-        }
-        let net = self.writings[n].as_ref().ok_or(E_FAIL)?;
+    fn guess(&self, dir: &Path, n: usize, p: &Pixels, at: &Slab) -> Result<Guess> {
+        let net = self.network(&self.writings[n], &dir.join(WRITINGS[n]))?;
         let (data, wide, all) = strip(p, at);
         let out = net.run(&[(&[1, 3, TALL as i64, all as i64], &data)])?;
         Ok(spell(&out, &LETTERS[n], all as f32 / wide as f32))
     }
 
-    /// Where the lines are.
-    fn find(&mut self, dir: &Path, p: &Pixels) -> Result<Vec<Slab>> {
+    /// Where the lines are, in a picture no larger than this, and a small one enlarged
+    /// to `least`.
+    fn find(&self, dir: &Path, p: &Pixels, most: f32, least: f32) -> Result<Vec<Slab>> {
         const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
         const SPREAD: [f32; 3] = [0.229, 0.224, 0.225];
         let longest = p.w.max(p.h) as f32;
-        let k = (LARGE / longest).min((SMALL / longest).clamp(1.0, 2.0));
+        let k = (most / longest).min((least / longest).clamp(1.0, 2.0));
         let side = |v: u32| ((v as f32 * k / 32.0).round() as u32).max(1) * 32;
         let (w, h) = (side(p.w), side(p.h));
         let f = decode::factory()?;
@@ -187,11 +257,7 @@ impl Reader {
         let one =
             |c: usize| pixels.iter().map(move |p| (f32::from(p[c]) / 255.0 - MEAN[c]) / SPREAD[c]);
         let data: Vec<f32> = (0..3).flat_map(one).collect();
-        if self.finder.is_none() {
-            let file = dir.join(FINDER);
-            self.finder = Some(Network::open(&file, LearningModelDeviceKind::Cpu)?);
-        }
-        let net = self.finder.as_ref().ok_or(E_FAIL)?;
+        let net = self.network(&self.finder, &dir.join(FINDER))?;
         let map = net.run(&[(&[1, 3, i64::from(h), i64::from(w)], &data)])?;
         if map.len() != (w * h) as usize {
             return Err(E_FAIL.into());

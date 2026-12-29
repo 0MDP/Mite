@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::{Action, App, Crumb, Effect, MenuItem, Timer};
 use crate::catalog::{Place, within};
-use crate::field::Edit;
+use crate::field::{Edit, Step};
 use crate::gfx::{Font, Icon, Symbol};
 use crate::loader::Job;
 use crate::ui::{Id, Rect};
@@ -114,16 +114,13 @@ impl App {
         if !self.path.active {
             return self.start_path();
         }
-        let (area, moved) = self.path_area();
-        let count = self.characters_before(&self.path, x - area.x + moved);
-        self.path.place(count);
-        self.show_caret();
+        self.click_typed(Id::Path, x);
         self.offer();
     }
 
     /// Lists the folders that may be meant.
     pub(super) fn offer(&mut self) {
-        let typed = if self.path.all { "" } else { typed(self.path.text()) };
+        let typed = if self.path.is_all() { "" } else { typed(self.path.text()) };
         let offers = match typed.rfind(['\\', '/']) {
             Some(i) => {
                 let (dir, start) = (PathBuf::from(&typed[..=i]), typed[i + 1..].to_lowercase());
@@ -211,7 +208,7 @@ impl App {
     /// The folders inside another one have been found.
     pub(super) fn on_inside(&mut self, dir: PathBuf, folders: Vec<PathBuf>) {
         self.inside = Some((dir, folders));
-        if self.path.active && !self.path.all {
+        if self.path.active && !self.path.is_all() {
             self.offer();
         }
     }
@@ -219,9 +216,9 @@ impl App {
     /// Puts the selected folder, or else the first one, into the field.
     pub fn complete_path(&mut self) {
         let at = self.menu.as_ref().and_then(|m| m.selected).unwrap_or(0);
-        if self.path.all {
+        if self.path.is_all() {
             // Nothing was typed yet: goes on inside the folder that is shown.
-            self.path.edit(Edit::End);
+            self.path.edit(Edit::Go(Step::End, false));
         } else if let Some(dir) = self.offers.get(at).filter(|_| self.menu.is_some()) {
             let text = dir.display().to_string();
             self.path.clear();
@@ -261,13 +258,6 @@ impl App {
         }
         self.stop_typing();
         self.open_gallery(Place::Folder(dir));
-    }
-
-    /// The path as text, for the clipboard.
-    pub fn copy_typed_path(&mut self) {
-        if self.path.all {
-            self.effects.push(Effect::CopyText(self.path.text().to_owned(), self.s.path_copied));
-        }
     }
 
     pub(super) fn end_path(&mut self) {

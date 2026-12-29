@@ -486,6 +486,9 @@ impl App {
         if brain == Brain::Search {
             return self.forget_looks();
         }
+        if brain == Brain::Text {
+            self.forget_texts(true);
+        }
         self.loader.studio().ask(Task::Forget(brain));
         if let Some(e) = self.editor.as_mut().filter(|_| brain == Brain::Eraser) {
             e.warm = false;

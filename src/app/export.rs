@@ -397,7 +397,10 @@ impl App {
     pub(super) fn leave_sides(&mut self) {
         let Some(e) = &mut self.export else { return };
         if e.typing() {
-            e.sides.iter_mut().for_each(|f| (f.active, f.all) = (false, false));
+            e.sides.iter_mut().for_each(|f| {
+                f.active = false;
+                f.unselect();
+            });
             e.write_sides(None);
             self.effects.push(Effect::StopTimer(super::Timer::Caret));
         }
@@ -408,12 +411,7 @@ impl App {
         if !e.sides[side].active {
             return self.type_side(side);
         }
-        let Some((area, moved)) = self.side_area(side) else { return };
-        let count = self.characters_before(&e.sides[side], x - area.x + moved);
-        if let Some(e) = &mut self.export {
-            e.sides[side].place(count);
-        }
-        self.show_caret();
+        self.click_typed(Id::Side(side as u8), x);
     }
 
     /// To the other one.
@@ -429,7 +427,8 @@ impl App {
         let field = &mut e.sides[side];
         match what {
             Ok(s) => {
-                let left = if field.all { 5 } else { 5usize.saturating_sub(field.text().len()) };
+                let stays = field.text().len() - field.selected().len();
+                let left = 5usize.saturating_sub(stays);
                 let digits: String = s.chars().filter(char::is_ascii_digit).take(left).collect();
                 if digits.is_empty() {
                     return;

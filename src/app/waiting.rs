@@ -15,6 +15,7 @@ use crate::fetch::{Brain, Progress};
 use crate::folder;
 use crate::gfx::Symbol;
 use crate::loader::Job;
+use crate::seeker::Task as Look;
 use crate::shell;
 
 /// How long the end of something is told.
@@ -108,7 +109,7 @@ impl App {
         if progress == Progress::Finished && matches!(brain, Brain::Text | Brain::Formulas) {
             self.on_reader();
         }
-        if progress == Progress::Finished && brain == Brain::Search {
+        if progress == Progress::Finished && matches!(brain, Brain::Search | Brain::Text) {
             self.look_at_pictures();
             self.search_anew();
         }
@@ -153,13 +154,17 @@ impl App {
             return Some(Notice { title, detail, ..*n });
         }
         let Some(f) = &self.fetching else {
-            let (done, all) = self.scan_progress()?;
+            let (task, done, all) = self.scan_progress()?;
+            let (title, symbol) = match task {
+                Look::See => (s.scanning, Symbol::Sparkles),
+                Look::Read => (s.reading_all, Symbol::Letters),
+            };
             return Some(Notice {
-                title: s.scanning.to_owned(),
+                title: title.to_owned(),
                 detail: format!("{done} {} {}", s.of, s.count(all, s.files)),
                 part: Some(done as f32 / all as f32),
                 ended: None,
-                symbol: Symbol::Sparkles,
+                symbol,
                 goes_on: true,
             });
         };

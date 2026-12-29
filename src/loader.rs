@@ -1,7 +1,7 @@
 //! Background work. The UI thread never touches the disk or decodes anything:
 //! it queues jobs here and gets a window message when results are ready.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -14,17 +14,18 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::cast::{self, Caster, Device, News};
-use crate::catalog::{self, Known, Listing, Place, Query};
+use crate::catalog::{self, Found, Hits, Known, Listing, Only, Place, Query, SMALL};
 use crate::codes::{self, Code};
 use crate::decode::{self, Decoded, Exif, Frame, Orientation, Pixels};
 use crate::export::{self, Plan, Ready, Sample};
 use crate::fetch::{self, Brain, Progress};
 use crate::folder::{self, Entry};
 use crate::loudness;
-use crate::meaning::{self, Pace, Seeker};
+use crate::meaning::Pace;
 use crate::remembered;
 use crate::rescue::{self, Rescued};
 use crate::search::{self, Engine};
+use crate::seeker::{self, Scan, Seeker, Senses};
 use crate::shell;
 use crate::sizes::{self, Sizes};
 use crate::studio::{Made, Studio};
@@ -101,20 +102,23 @@ pub enum Job {
     Folder(PathBuf),
     /// List the folders inside this one.
     Inside(PathBuf),
+    /// How many of the pictures are icons.
+    Small(Query),
     /// List what a gallery shows.
     Gallery(Query),
     /// The same from what was found the last time, if that is known.
     Remembered(Query),
     /// Keep what was found for the next time.
     Remember(Known),
-    /// Find out what can be seen on all pictures of a gallery.
-    Look(Query, Pace),
+    /// Find out what can be seen and read on all pictures of a gallery.
+    /// Not if there are this many new ones.
+    Look(Query, Pace, usize),
     /// Do not go on with that.
     StopLooking,
-    /// Get ready to find pictures by what they show.
-    WarmWords,
-    /// Delete what is needed for that.
-    ForgetLooks,
+    /// Get ready to find pictures by that.
+    WarmWords(Senses),
+    /// Delete what was found out with a network, and maybe the network itself.
+    ForgetLooks(Brain, bool),
     /// Find out the proportions of these files, for the list with this number.
     Sizes(u64, Vec<(usize, Entry)>),
     /// With the length of its longer side.
@@ -150,6 +154,7 @@ pub enum Done {
     /// With the proportions of the files.
     Folder(PathBuf, Vec<Entry>, Vec<f32>),
     Inside(PathBuf, Vec<PathBuf>),
+    Small(Query, usize),
     Gallery {
         query: Query,
         known: Known,
@@ -160,7 +165,7 @@ pub enum Done {
     },
     Sizes(u64, Vec<(usize, f32)>),
     /// How many pictures have not been looked at yet, and how many there are.
-    Seen(usize, usize),
+    Seen(Scan),
     /// Videos come with their length in seconds.
     Thumb {
         path: PathBuf,
@@ -217,6 +222,8 @@ struct Shared {
     /// What has to do with what pictures show.
     looks: Queue,
     sizes: Mutex<Option<Sizes>>,
+    /// The longer sides of pictures, in pixels.
+    sides: Mutex<Option<Sizes>>,
     /// Started when a picture is edited for the first time.
     studio: OnceLock<Studio>,
     done: Mutex<Vec<Done>>,
@@ -233,8 +240,9 @@ impl Shared {
             Job::Moving(..) => &self.moving,
             Job::Sizes(..) | Job::Remember(_) => &self.slow,
             Job::Loudness(_) => &self.sound,
-            Job::Gallery(query) if query.meaning => &self.looks,
-            Job::Look(..) | Job::StopLooking | Job::WarmWords | Job::ForgetLooks => &self.looks,
+            Job::Gallery(query) if query.by.any() || query.only != Only::Everything => &self.looks,
+            Job::Look(..) | Job::StopLooking => &self.looks,
+            Job::WarmWords(_) | Job::ForgetLooks(..) => &self.looks,
             _ => &self.work,
         }
     }
@@ -286,6 +294,7 @@ impl Loader {
             sound: Queue::default(),
             looks: Queue::default(),
             sizes: Mutex::default(),
+            sides: Mutex::default(),
             studio: OnceLock::new(),
             done: Mutex::default(),
             hwnd: AtomicIsize::new(0),
@@ -427,13 +436,14 @@ impl Loader {
                     | Job::Find(..)
                     | Job::Folder(_)
                     | Job::Inside(_)
+                    | Job::Small(_)
                     | Job::Gallery(_)
                     | Job::Remembered(_)
                     | Job::Remember(_)
                     | Job::Look(..)
                     | Job::StopLooking
-                    | Job::WarmWords
-                    | Job::ForgetLooks
+                    | Job::WarmWords(_)
+                    | Job::ForgetLooks(..)
                     | Job::WarmUp => true,
                 };
                 if !stay {
@@ -571,13 +581,18 @@ fn run(wic: &IWICImagingFactory, job: Job, shared: &Shared) -> Option<Done> {
             let folders = folder::subfolders(&dir).into_iter().map(|e| e.path).collect();
             Done::Inside(dir, folders)
         }
+        Job::Small(query) => {
+            let known = known(shared, &query);
+            let count = small(shared, &query, &known.0).len();
+            Done::Small(query, count)
+        }
         Job::Gallery(query) => {
             let known = known(shared, &query);
-            gallery(shared, query, known, &[], false)
+            gallery(shared, query, known, Hits::default(), false)
         }
         Job::Remembered(query) => {
             let known = Known(Arc::new(remembered::load()?));
-            gallery(shared, query, known, &[], true)
+            gallery(shared, query, known, Hits::default(), true)
         }
         Job::Moving(path, side) => {
             // Not worth a download.
@@ -590,7 +605,7 @@ fn run(wic: &IWICImagingFactory, job: Job, shared: &Shared) -> Option<Done> {
         Job::Sizes(list, files) => Done::Sizes(list, measure(shared, &files)),
         Job::Thumb(path, side) => Done::Thumb { path, side, pixels: None, edge: 0.0, length: None },
         Job::Remember(_) | Job::WarmUp => return None,
-        Job::Look(..) | Job::StopLooking | Job::WarmWords | Job::ForgetLooks => return None,
+        Job::Look(..) | Job::StopLooking | Job::WarmWords(_) | Job::ForgetLooks(..) => return None,
     })
 }
 
@@ -600,38 +615,36 @@ fn seek(shared: &Shared) {
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let mut seeker = Seeker::default();
     let mut told = Instant::now();
-    let tell = |seeker: &Seeker| {
-        let (left, all) = seeker.left();
-        shared.finish(Done::Seen(left, all));
-    };
+    let tell = |seeker: &Seeker| shared.finish(Done::Seen(seeker.scan()));
     loop {
-        let idle = seeker.left().0 == 0;
-        match shared.looks.within(if idle { meaning::REST } else { Duration::ZERO }) {
+        let idle = seeker.scan().left == 0;
+        match shared.looks.within(if idle { seeker::REST } else { Duration::ZERO }) {
             Some(Job::Gallery(query)) => {
                 let known = known(shared, &query);
                 let hits = seeker.hits(&query, &known.0);
-                shared.finish(gallery(shared, query, known, &hits, false));
+                shared.finish(gallery(shared, query, known, hits, false));
             }
-            Some(Job::Look(query, pace)) => {
+            Some(Job::Look(query, pace, limit)) => {
                 let known = known(shared, &query);
-                seeker.look_at(&query, &known.0, pace);
+                seeker.look_at(&query, &known.0, pace, limit);
                 tell(&seeker);
             }
             Some(Job::StopLooking) => {
                 seeker.stop();
                 tell(&seeker);
             }
-            Some(Job::WarmWords) => seeker.warm_up(),
-            Some(Job::ForgetLooks) => {
-                seeker.forget();
+            Some(Job::WarmWords(by)) => seeker.warm_up(by),
+            Some(Job::ForgetLooks(brain, networks)) => {
+                seeker.forget(brain, networks);
                 shared.finish(Done::Studio(Made::Forgotten));
+                tell(&seeker);
             }
             Some(_) => {}
             None if idle => seeker.rest(),
             None => {
                 // The thumbnails of the gallery come first.
                 seeker.look(Duration::from_millis(20), shared.thumbs.is_empty());
-                if seeker.left().0 == 0 || told.elapsed() > Duration::from_millis(250) {
+                if seeker.scan().left == 0 || told.elapsed() > Duration::from_millis(250) {
                     told = Instant::now();
                     tell(&seeker);
                 }
@@ -652,10 +665,39 @@ fn known(shared: &Shared, query: &Query) -> Known {
     known
 }
 
-fn gallery(shared: &Shared, query: Query, known: Known, hits: &[PathBuf], old: bool) -> Done {
-    let list = query.arrange(&known.0, hits);
+fn gallery(shared: &Shared, query: Query, known: Known, mut hits: Hits, old: bool) -> Done {
+    if !query.how.shows(SMALL) {
+        hits.small = small(shared, &query, &known.0);
+    }
+    let list = query.arrange(&known.0, &hits);
     let aspects = proportions(shared, &list.files, 0..MEASURED_FIRST);
     Done::Gallery { query, known, list, aspects, old }
+}
+
+/// Those of the pictures that are only icons.
+fn small(shared: &Shared, query: &Query, found: &Found) -> HashSet<PathBuf> {
+    let most = query.how.small_side;
+    // Larger than such a picture could be even without being packed.
+    let large = u64::from(most) * u64::from(most) * 4 + (256 << 10);
+    let could =
+        |e: &&Entry| e.bytes <= large && !e.is_video() && !folder::is_icon_ext(&e.extension());
+    let files: Vec<&Entry> = query.files(found).filter(could).collect();
+    let mut sides = shared.sides.lock().unwrap();
+    let sides = sides.get_or_insert_with(|| Sizes::open("sides.bin"));
+    let new: Vec<&Entry> =
+        files.iter().copied().filter(|e| sides.get(e) == sizes::UNKNOWN).collect();
+    let part = new.len().div_ceil(std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let read = |some: &[&Entry]| some.iter().map(|e| sizes::side(e)).collect::<Vec<f32>>();
+    let read: Vec<f32> = std::thread::scope(|scope| {
+        let all: Vec<_> =
+            new.chunks(part.max(1)).map(|some| scope.spawn(move || read(some))).collect();
+        all.into_iter().flat_map(|t| t.join().unwrap_or_default()).collect()
+    });
+    if read.len() == new.len() {
+        sides.add(&new.into_iter().zip(read).collect::<Vec<_>>());
+    }
+    let is_small = |e: &&Entry| (1.0..=most as f32).contains(&sides.get(e));
+    files.into_iter().filter(is_small).map(|e| e.path.to_path_buf()).collect()
 }
 
 /// What is known about the proportions of files, after looking at some of them.

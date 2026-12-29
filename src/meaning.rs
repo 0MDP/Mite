@@ -1,40 +1,26 @@
 //! Finds pictures by what can be seen on them, described in one's own words and
 //! in nearly any language. Two networks that belong together (SigLIP 2) turn
 //! pictures and words into directions in the same space, and what means the same
-//! points the same way. Every picture is looked at once, in the background;
-//! what came of it is kept in a file, so that a search takes no time.
+//! points the same way. Every picture is looked at once, in the background
+//! (see `seeker`); what came of it is kept in a file, so that a search takes no time.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Graphics::Imaging::IWICImagingFactory;
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
-use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-};
 use windows::core::Result;
 
-use crate::catalog::{Found, Query, within};
 use crate::decode::{self, Pixels};
-use crate::fetch::{self, Brain};
-use crate::folder::Entry;
-use crate::loader::THUMBS;
 use crate::model::Network;
-use crate::shell;
-use crate::sizes;
 
 /// What looks at pictures, what reads words, and the parts words are made of.
 pub const FILES: [&str; 3] = ["search-eye.onnx", "search-words.onnx", "search-words.model"];
 
 /// Numbers in a direction.
-const WAY: usize = 768;
+pub const WAY: usize = 768;
 /// Side of the pictures the network looks at.
 const SIDE: usize = 256;
 /// Parts of words it reads at once; there is padding after them.
@@ -45,8 +31,6 @@ const LEAST: f32 = 0.02;
 /// Nor what has much less than the best one.
 const BESIDE_BEST: f32 = 0.5;
 const MOST: usize = 300;
-/// After so long, the network that reads words is not needed for now.
-pub const REST: Duration = Duration::from_secs(60);
 
 /// Where words point on average, as `f32`. Some pictures, such as empty ones, have
 /// something in common with anything one may ask for; without this, only what they
@@ -174,13 +158,13 @@ fn of_length_one(mut way: Vec<f32>) -> Option<Vec<f32>> {
 }
 
 /// Knows where words point.
-struct Reader {
+pub struct Reader {
     words: Words,
     network: Network,
 }
 
 impl Reader {
-    fn open(dir: &Path) -> Option<Self> {
+    pub fn open(dir: &Path) -> Option<Self> {
         let words = Words::open(&dir.join(FILES[2]))?;
         Some(Self {
             words,
@@ -193,7 +177,7 @@ impl Reader {
         of_length_one(self.network.told(&numbers, "pooler_output").ok()?)
     }
 
-    fn way(&self, text: &str) -> Option<Vec<f32>> {
+    pub fn way(&self, text: &str) -> Option<Vec<f32>> {
         let usual = USUAL.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b));
         Some(self.plain_way(text)?.into_iter().zip(usual).map(|(v, u)| v - u).collect())
     }
@@ -202,7 +186,7 @@ impl Reader {
 // ---- Pictures ----
 
 /// Where a picture points.
-fn look(wic: &IWICImagingFactory, eye: &Network, p: &Pixels) -> Result<Vec<f32>> {
+pub fn look(wic: &IWICImagingFactory, eye: &Network, p: &Pixels) -> Result<Vec<f32>> {
     let small = decode::resized(wic, &decode::source(wic, p)?, (SIDE as u32, SIDE as u32))?;
     let pixels = small.data.as_chunks::<4>().0;
     // What is transparent becomes white.
@@ -221,7 +205,7 @@ const MAX_BYTES: u64 = 250 << 20;
 
 /// Where all pictures point that have been looked at.
 #[derive(Default)]
-struct Shelf {
+pub struct Shelf {
     places: HashMap<u64, usize>,
     records: Vec<u8>,
     file: Option<File>,
@@ -229,12 +213,12 @@ struct Shelf {
 
 impl Shelf {
     /// Tests have none of their own unless they say where.
-    fn place() -> Option<PathBuf> {
+    pub fn place() -> Option<PathBuf> {
         let base = std::env::var_os("LOCALAPPDATA").filter(|_| !cfg!(test))?;
         Some(PathBuf::from(base).join(crate::APP_ID).join("looks.bin"))
     }
 
-    fn open(path: Option<&Path>) -> Self {
+    pub fn open(path: Option<&Path>) -> Self {
         let Some(path) = path else { return Self::default() };
         let _ = path.parent().map(std::fs::create_dir_all);
         let length = std::fs::metadata(path).map_or(0, |m| m.len());
@@ -253,12 +237,12 @@ impl Shelf {
         Self { places, records, file }
     }
 
-    fn has(&self, key: u64) -> bool {
+    pub fn has(&self, key: u64) -> bool {
         self.places.contains_key(&key)
     }
 
     /// Without a direction if there is nothing to be seen.
-    fn add(&mut self, key: u64, way: Option<&[f32]>) {
+    pub fn add(&mut self, key: u64, way: Option<&[f32]>) {
         let most = way.map_or(0.0, |w| w.iter().fold(0.0f32, |m, v| m.max(v.abs())));
         let scale = most / 127.0;
         let mut record = Vec::with_capacity(RECORD);
@@ -277,18 +261,29 @@ impl Shelf {
         }
     }
 
-    /// How much a picture has in common with what points this way.
-    fn common(&self, key: u64, way: &[f32]) -> Option<f32> {
+    /// What was kept, to be multiplied with the first number.
+    pub fn numbers(&self, key: u64) -> Option<(f32, &[u8; WAY])> {
         let record = &self.records.as_chunks::<RECORD>().0[*self.places.get(&key)?];
         let (head, numbers) = record.split_at(12);
         let scale = f32::from_le_bytes(*head.last_chunk()?);
+        (scale > 0.0).then_some((scale, numbers.first_chunk()?))
+    }
+
+    pub fn way(&self, key: u64) -> Option<Vec<f32>> {
+        let (scale, numbers) = self.numbers(key)?;
+        Some(numbers.iter().map(|v| f32::from(*v as i8) * scale).collect())
+    }
+
+    /// How much a picture has in common with what points this way.
+    pub fn common(&self, key: u64, way: &[f32]) -> Option<f32> {
+        let (scale, numbers) = self.numbers(key)?;
         let sum: f32 = numbers.iter().zip(way).map(|(a, b)| f32::from(*a as i8) * b).sum();
-        (scale > 0.0).then_some(sum * scale)
+        Some(sum * scale)
     }
 }
 
 /// Which of them are worth showing, the best ones first.
-fn worth(mut all: Vec<(f32, &Path)>) -> Vec<PathBuf> {
+pub fn worth(mut all: Vec<(f32, &Path)>) -> Vec<PathBuf> {
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
     let least = all.first().map_or(LEAST, |best| (best.0 * BESIDE_BEST).max(LEAST));
     let good = all.into_iter().take_while(|(v, _)| *v >= least).take(MOST);
@@ -311,7 +306,7 @@ impl Pace {
         std::thread::available_parallelism().map_or(4, |n| n.get())
     }
 
-    fn threads(self) -> usize {
+    pub fn threads(self) -> usize {
         match self {
             Self::Slow => (Self::cores() / 4).max(1),
             Self::Fast => Self::cores(),
@@ -324,210 +319,10 @@ impl Pace {
     }
 }
 
-/// What came of one picture.
-struct Seen {
-    key: u64,
-    /// It could not be looked at now, but maybe the next time.
-    later: bool,
-    way: Option<Vec<f32>>,
-}
-
-/// Threads that look at pictures, each at one of its own.
-struct Crew {
-    pace: Pace,
-    todo: Sender<Entry>,
-    seen: Receiver<Seen>,
-    /// Those that are looked at right now, or are next.
-    busy: HashSet<u64>,
-    threads: Vec<JoinHandle<()>>,
-}
-
-impl Crew {
-    fn new(dir: &Path, pace: Pace) -> Option<Self> {
-        let eye = Arc::new(Network::gentle(&dir.join(FILES[0]), 1).ok()?);
-        let (todo, work) = channel::<Entry>();
-        let (tell, seen) = channel();
-        let work = Arc::new(Mutex::new(work));
-        let one = |_| {
-            let (eye, work, tell) = (eye.clone(), work.clone(), tell.clone());
-            std::thread::spawn(move || {
-                // SAFETY: the thread keeps COM for its whole life. Thumbnails need
-                // this kind of it. What it does can wait for everything else.
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
-                let Ok(wic) = decode::factory() else { return };
-                loop {
-                    // Ends when nobody can ask any more.
-                    let next = work.lock().unwrap().recv();
-                    let Ok(e) = next else { return };
-                    if tell.send(look_at(&wic, &eye, &e)).is_err() {
-                        return;
-                    }
-                }
-            })
-        };
-        let threads = (0..pace.threads()).map(one).collect();
-        Some(Self { pace, todo, seen, busy: HashSet::new(), threads })
-    }
-
-    /// Waits until none of them needs the network any more.
-    fn end(self) {
-        drop((self.todo, self.seen));
-        for thread in self.threads {
-            let _ = thread.join();
-        }
-    }
-}
-
-fn look_at(wic: &IWICImagingFactory, eye: &Network, e: &Entry) -> Seen {
-    let pixels = shell::thumbnail(&e.path, THUMBS[0]);
-    // It may only be gone for the moment.
-    let later = pixels.is_none() && !e.path.exists();
-    let way = pixels.and_then(|p| look(wic, eye, &p).ok());
-    Seen { key: sizes::key(e), later, way }
-}
-
-/// Has pictures looked at, and finds them again. For one thread of its own.
-#[derive(Default)]
-pub struct Seeker {
-    reader: Option<Reader>,
-    crew: Option<Crew>,
-    pace: Option<Pace>,
-    shelf: Option<Shelf>,
-    todo: VecDeque<Entry>,
-    /// Since there was nothing to do.
-    done: usize,
-    asked: Option<Instant>,
-}
-
-impl Seeker {
-    fn dir() -> Option<PathBuf> {
-        fetch::folder().filter(|dir| Brain::Search.is_here(dir))
-    }
-
-    fn shelf(&mut self) -> &mut Shelf {
-        self.shelf.get_or_insert_with(|| Shelf::open(Shelf::place().as_deref()))
-    }
-
-    /// Gets ready to read words: that takes a moment.
-    pub fn warm_up(&mut self) {
-        self.asked = Some(Instant::now());
-        if self.reader.is_none() {
-            self.reader = Self::dir().and_then(|dir| Reader::open(&dir));
-        }
-        self.shelf();
-    }
-
-    /// The pictures that show what is searched for, the best ones first.
-    pub fn hits(&mut self, query: &Query, found: &Found) -> Vec<PathBuf> {
-        self.warm_up();
-        let way = self.reader.as_ref().and_then(|r| r.way(&query.how.search));
-        let Some(way) = way else { return Vec::new() };
-        let shelf = self.shelf();
-        let there = query.files(found).filter(|e| query.how.shows(&e.extension()));
-        let all = there.filter_map(|e| Some((shelf.common(sizes::key(e), &way)?, &*e.path)));
-        worth(all.collect())
-    }
-
-    /// From now on, these pictures are looked at, and then what is left of others.
-    pub fn look_at(&mut self, query: &Query, found: &Found, pace: Pace) {
-        if self.left().0 == 0 {
-            self.done = 0;
-        }
-        if Self::dir().is_none() {
-            return self.stop();
-        }
-        self.pace = Some(pace);
-        // Others go on with it.
-        self.crew.take_if(|c| c.pace != pace);
-        let before = std::mem::take(&mut self.todo);
-        let mut seen = self.crew.as_ref().map(|c| c.busy.clone()).unwrap_or_default();
-        let shelf = self.shelf();
-        let mut new = |e: &Entry| {
-            let key = sizes::key(e);
-            // Nothing is downloaded only for this.
-            !shelf.has(key) && !seen.contains(&key) && !e.is_in_cloud() && seen.insert(key)
-        };
-        let mut files: Vec<Entry> = query.files(found).filter(|e| new(e)).cloned().collect();
-        files.sort_by_key(|e| {
-            (!query.how.shows(&e.extension()), std::cmp::Reverse(e.modified.max(e.created)))
-        });
-        let hidden = |e: &Entry| query.excluded.iter().any(|dir| within(&e.path, dir));
-        files.extend(before.into_iter().filter(|e| !hidden(e) && new(e)));
-        self.todo = files.into();
-    }
-
-    /// Nothing is looked at any more.
-    pub fn stop(&mut self) {
-        (self.crew, self.pace, self.done) = Default::default();
-        self.todo.clear();
-    }
-
-    /// How many are left, and how many there were in the beginning.
-    pub fn left(&self) -> (usize, usize) {
-        let left = self.todo.len() + self.crew.as_ref().map_or(0, |c| c.busy.len());
-        (left, self.done + left)
-    }
-
-    /// Goes on for up to `time`, with more pictures unless something else needs the
-    /// computer.
-    pub fn look(&mut self, time: Duration, more: bool) {
-        if self.asked.is_none_or(|a| a.elapsed() > REST) {
-            self.reader = None;
-        }
-        if self.crew.is_none() {
-            let pace = self.pace.unwrap_or(Pace::Slow);
-            self.crew = Self::dir().and_then(|dir| Crew::new(&dir, pace));
-        }
-        let Some(crew) = &mut self.crew else { return self.stop() };
-        while more && crew.busy.len() < 2 * crew.pace.threads() {
-            let Some(e) = self.todo.pop_front() else { break };
-            let key = sizes::key(&e);
-            if crew.todo.send(e).is_err() {
-                return self.stop();
-            }
-            crew.busy.insert(key);
-        }
-        let shelf = self.shelf.get_or_insert_with(|| Shelf::open(Shelf::place().as_deref()));
-        let mut next = crew.seen.recv_timeout(time);
-        // Nobody is there who could.
-        if matches!(next, Err(RecvTimeoutError::Disconnected)) {
-            return self.stop();
-        }
-        while let Ok(seen) = next {
-            crew.busy.remove(&seen.key);
-            self.done += 1;
-            if !seen.later {
-                shelf.add(seen.key, seen.way.as_deref());
-            }
-            next = crew.seen.try_recv().map_err(|_| RecvTimeoutError::Timeout);
-        }
-    }
-
-    /// Frees the memory.
-    pub fn rest(&mut self) {
-        *self = Self { done: self.done, ..Self::default() };
-    }
-
-    /// Deletes the networks and everything they have found out.
-    pub fn forget(&mut self) {
-        self.crew.take().into_iter().for_each(Crew::end);
-        *self = Self::default();
-        if let Some(dir) = fetch::folder() {
-            Brain::Search.delete(&dir);
-        }
-        if let Some(path) = Shelf::place() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::System::Com::COINIT_MULTITHREADED;
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
     /// A file with these parts, the later ones less preferred.
     fn words(parts: &[&str]) -> Words {
@@ -608,7 +403,7 @@ mod tests {
     fn reader() -> Reader {
         // SAFETY: first COM call of this thread.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        Reader::open(&Seeker::dir().expect("no networks in MITE_MODELS")).unwrap()
+        Reader::open(&crate::fetch::folder().expect("no MITE_MODELS")).unwrap()
     }
 
     /// The same numbers as those of the library the network was trained with.

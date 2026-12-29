@@ -100,6 +100,21 @@ pub fn aspect(e: &Entry) -> f32 {
     }
 }
 
+/// Its longer side in pixels, or `NONE`.
+pub fn side(e: &Entry) -> f32 {
+    if e.is_video() || e.is_in_cloud() {
+        return NONE;
+    }
+    let size = File::open(&e.path).ok().and_then(|f| read(&mut BufReader::with_capacity(4096, f)));
+    size.map_or(NONE, |(w, h)| w.max(h) as f32)
+}
+
+/// How many pixels it has, 0 if the file does not tell.
+pub fn pixels(e: &Entry) -> u64 {
+    let size = File::open(&e.path).ok().and_then(|f| read(&mut BufReader::with_capacity(4096, f)));
+    size.map_or(0, |(w, h)| u64::from(w) * u64::from(h))
+}
+
 fn read<R: Read + Seek>(f: &mut R) -> Option<(u32, u32)> {
     let mut b = [0u8; 30];
     f.read_exact(&mut b).ok()?;

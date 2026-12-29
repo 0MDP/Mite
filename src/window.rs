@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
 
 use crate::app::{Action, App, EditCursor, Effect, Step, Timer};
-use crate::field::Edit;
+use crate::field::{Edit, Step as Caret};
 use crate::gfx::{self, Composition, Fonts, Gfx, Kind};
 use crate::loader::WM_LOADED;
 use crate::settings::{Backdrop, Settings};
@@ -574,7 +574,15 @@ fn save_settings(hwnd: HWND) {
 
 /// Folders that were hidden or shown again in another window are so here, too.
 fn learn_hidden(hwnd: HWND) {
-    let Some(there) = Settings::read().map(|s| s.excluded) else { return };
+    let Some(there) = Settings::read() else { return };
+    // It is enough to be asked in one window how pictures are to be scanned.
+    let learn = |s: &mut Settings| {
+        s.scan = s.scan.or(there.scan);
+        s.find_text = s.find_text.or(there.find_text);
+    };
+    SAVED.with(|s| s.borrow_mut().as_mut().map(learn));
+    with(hwnd, |a| a.learn_scan(there.scan, there.find_text));
+    let there = there.excluded;
     let ours = with(hwnd, |a| a.excluded.clone());
     let unchanged = SAVED.with(|s| s.borrow().as_ref().map(|s| s.excluded.clone())) == ours;
     if unchanged && ours.as_ref() != Some(&there) {
@@ -726,7 +734,7 @@ fn video_key(key: VIRTUAL_KEY, shift: bool) -> Option<Action> {
 }
 
 /// What a key does only while the path is typed. Returns whether it was used.
-fn path_key(a: &mut App, key: VIRTUAL_KEY, ctrl: bool) -> bool {
+fn path_key(a: &mut App, key: VIRTUAL_KEY) -> bool {
     match key {
         VK_UP => drop(a.menu_key(-1, false)),
         VK_DOWN => drop(a.menu_key(1, false)),
@@ -736,7 +744,6 @@ fn path_key(a: &mut App, key: VIRTUAL_KEY, ctrl: bool) -> bool {
         VK_RETURN => a.enter_path(),
         VK_TAB => a.complete_path(),
         VK_ESCAPE => a.leave_search(false),
-        VK_C if ctrl => a.copy_typed_path(),
         _ => return false,
     }
     true
@@ -744,13 +751,25 @@ fn path_key(a: &mut App, key: VIRTUAL_KEY, ctrl: bool) -> bool {
 
 /// What a key does while something is typed. `None` if it
 /// means the same as always; otherwise whether Windows is to ignore it.
-fn search_key(a: &mut App, key: VIRTUAL_KEY, ctrl: bool, alt: bool) -> Option<bool> {
+fn search_key(
+    a: &mut App,
+    key: VIRTUAL_KEY,
+    (ctrl, shift, alt): (bool, bool, bool),
+) -> Option<bool> {
     let edit = match (key, ctrl) {
         _ if alt => return Some(false),
-        (VK_LEFT, _) => Edit::Left,
-        (VK_RIGHT, _) => Edit::Right,
-        (VK_HOME, _) => Edit::Start,
-        (VK_END, _) => Edit::End,
+        (VK_LEFT, false) => Edit::Go(Caret::Left, shift),
+        (VK_RIGHT, false) => Edit::Go(Caret::Right, shift),
+        (VK_LEFT, true) => Edit::Go(Caret::WordLeft, shift),
+        (VK_RIGHT, true) => Edit::Go(Caret::WordRight, shift),
+        (VK_HOME, _) => Edit::Go(Caret::Start, shift),
+        (VK_END, _) => Edit::Go(Caret::End, shift),
+        (VK_C | VK_X, true) if a.copy_typed() => {
+            if key == VK_X {
+                a.edit_text(Edit::Delete);
+            }
+            return Some(true);
+        }
         (VK_BACK, word) => Edit::Back { word },
         (VK_DELETE, _) => Edit::Delete,
         (VK_A, true) => Edit::SelectAll,
@@ -779,7 +798,7 @@ fn search_key(a: &mut App, key: VIRTUAL_KEY, ctrl: bool, alt: bool) -> Option<bo
 }
 
 /// What a key does while the window for saving is open.
-fn export_key(a: &mut App, key: VIRTUAL_KEY, ctrl: bool) {
+fn export_key(a: &mut App, key: VIRTUAL_KEY, ctrl: bool, shift: bool) {
     let step = match key {
         VK_UP => -1,
         VK_DOWN => 1,
@@ -791,7 +810,7 @@ fn export_key(a: &mut App, key: VIRTUAL_KEY, ctrl: bool) {
         VK_RETURN => a.act(Action::Export(Step::Save { copy: false })),
         VK_TAB => a.next_side(),
         VK_UP | VK_DOWN => {}
-        _ if a.typing() => drop(search_key(a, key, ctrl, false)),
+        _ if a.typing() => drop(search_key(a, key, (ctrl, shift, false))),
         _ => {}
     }
 }
@@ -844,13 +863,13 @@ fn on_key(hwnd: HWND, key: VIRTUAL_KEY) -> bool {
             return true;
         }
         if a.export.is_some() && !alt {
-            export_key(a, key, ctrl);
+            export_key(a, key, ctrl, shift);
             return true;
         }
         if a.editor.is_some() && !alt {
             return editor_key(a, key, ctrl, shift);
         }
-        if a.path.active && !alt && path_key(a, key, ctrl) {
+        if a.path.active && !alt && path_key(a, key) {
             return true;
         }
         if a.browsing && ctrl && key == VK_V && !a.typing() {
@@ -858,7 +877,7 @@ fn on_key(hwnd: HWND, key: VIRTUAL_KEY) -> bool {
             a.act(Action::EditPath);
         }
         if a.typing()
-            && let Some(used) = search_key(a, key, ctrl, alt)
+            && let Some(used) = search_key(a, key, (ctrl, shift, alt))
         {
             return used;
         }
@@ -1116,7 +1135,7 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         WM_SETCURSOR if l.0 as u32 & 0xffff == HTCLIENT => {
             let (hide, shape) = with(hwnd, |a| {
                 let shape = match a.hover {
-                    Some(Id::Search | Id::Path) => Some(IDC_IBEAM),
+                    Some(Id::Search | Id::Path | Id::Side(_)) => Some(IDC_IBEAM),
                     Some(Id::Credit | Id::CodeCard) => Some(IDC_HAND),
                     Some(Id::Canvas) if a.on_letters() => Some(IDC_IBEAM),
                     // The size of the pen is drawn instead.

@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use super::{App, Effect, Offered};
+use crate::catalog::Only;
 use crate::fetch::Brain;
 use crate::i18n::Strings;
 use crate::meaning::Pace;
@@ -14,12 +15,16 @@ const MOST: usize = 50;
 
 /// Those that read, in the order they are offered in.
 pub const NETWORKS: [Brain; 2] = [Brain::Text, Brain::Formulas];
+/// Those that find pictures.
+pub const FINDERS: [Brain; 2] = [Brain::Search, Brain::Text];
 
 /// What a question is about.
 #[derive(Clone, Debug, PartialEq)]
 pub enum About {
     /// Whether these files are to be deleted.
     Deleting(Vec<PathBuf>),
+    /// The same for files that were chosen because others are like them.
+    DeletingAlike(Vec<PathBuf>),
     /// Closing the window although something that was drawn has not been saved.
     Leaving,
     /// Forgetting what was drawn on the current picture, or how it was edited.
@@ -28,8 +33,15 @@ pub enum About {
     Applying(Vec<PathBuf>),
     /// Which networks to download before text is read for the first time.
     Networks,
-    /// Whether to download what finds pictures by what they show.
+    /// Which networks to download to find pictures by what they show, and by what is
+    /// written on them.
     Finding,
+    /// Only the first of them: to find pictures that are like others.
+    Likeness,
+    /// Whether pictures are to be read for that.
+    Texts,
+    /// Whether to forget what was read on them.
+    ForgettingTexts,
     /// Which folders to hide before pictures are looked at.
     Hiding(Vec<Offered>),
     /// Whether to look at them now, and how fast.
@@ -41,7 +53,7 @@ pub enum About {
 pub struct Question {
     pub about: About,
     pub not_again: bool,
-    /// Whether the networks for text and for formulas are wanted.
+    /// Which of the two networks that are offered are wanted.
     pub wants: [bool; 2],
 }
 
@@ -49,11 +61,14 @@ impl Question {
     /// No and yes, in words.
     pub fn answers(&self, s: &'static Strings) -> [&'static str; 2] {
         match self.about {
-            About::Deleting(_) => [s.cancel, s.delete_all],
+            About::Deleting(_) | About::DeletingAlike(_) => [s.cancel, s.delete_all],
             About::Leaving => [s.cancel, s.close],
             About::Applying(_) => [s.cancel, s.apply],
             About::Networks => [s.as_it_is, s.get],
             About::Finding => [s.names_only, s.get],
+            About::Likeness => [s.cancel, s.get],
+            About::Texts => [s.not_needed, s.turn_on],
+            About::ForgettingTexts => [s.cancel, s.turn_off],
             About::Hiding(_) => [s.skip, s.go_on],
             About::Scanning(_) => [s.later, s.scan_now],
             About::Forgetting(_) => [s.cancel, s.delete_all],
@@ -77,9 +92,16 @@ impl Question {
 
 impl App {
     pub(super) fn delete(&mut self, paths: Vec<PathBuf>) {
+        if paths.len() > 1 && self.browsing && self.only == Only::Alike {
+            return self.ask(About::DeletingAlike(paths));
+        }
         if paths.len() > 1 && self.ask_delete {
             return self.ask(About::Deleting(paths));
         }
+        self.delete_now(paths);
+    }
+
+    fn delete_now(&mut self, paths: Vec<PathBuf>) {
         // Lets go of the files.
         self.video = self.video.take().filter(|v| !paths.contains(&v.path));
         self.prepared.retain(|p| !paths.contains(&p.path));
@@ -90,7 +112,8 @@ impl App {
     pub(super) fn ask(&mut self, about: About) {
         self.menu = None;
         self.stop_typing();
-        self.question = Some(Question { about, not_again: false, wants: [true, false] });
+        let wants = [true, about == About::Finding];
+        self.question = Some(Question { about, not_again: false, wants });
         self.set_hover(None);
         self.relayout();
     }
@@ -107,6 +130,7 @@ impl App {
                 (0..some).map(Id::Want).chain([Id::HideOther]).collect()
             }
             About::Scanning(_) => vec![Id::Want(0), Id::Want(1)],
+            About::Finding => vec![Id::Want(0), Id::Want(1)],
             About::Networks => [0, 1].into_iter().filter(missing).map(Id::Want).collect(),
             _ => Vec::new(),
         }
@@ -129,23 +153,15 @@ impl App {
                 // For now with what there is.
                 self.read_again();
             }
-            About::Finding => {
-                self.asked_search = true;
-                self.effects.push(Effect::SaveSettings);
-                if yes {
-                    self.get(Brain::Search);
-                    // All at once, so that nobody is asked again when it is there.
-                    let next = self.first_about_scan();
-                    return self.ask(next);
-                }
-                // Names can still be searched.
-                self.end_questions();
-            }
+            About::Finding => self.answer_finding(q.wants.map(|w| w && yes)),
+            About::Likeness => self.answer_likeness(yes),
+            About::Texts => self.answer_texts(yes),
             About::Hiding(folders) if yes => self.answer_hiding(folders),
             About::Hiding(_) => self.ask(About::Scanning(Pace::Slow)),
             About::Scanning(pace) => self.answer_scanning(yes.then_some(pace)),
             _ if !yes => {}
             About::Forgetting(brain) => self.forget_model(brain),
+            About::ForgettingTexts => self.forget_texts(false),
             About::Leaving => self.give_up_drawing(),
             About::Applying(files) => self.apply_to(files),
             About::Discarding if self.editor.is_some() => self.leave_editor(),
@@ -154,15 +170,13 @@ impl App {
                 // There may be others.
                 self.ask_to_discard();
             }
+            About::DeletingAlike(files) => self.delete_now(files),
             About::Deleting(files) => {
                 if q.not_again {
                     self.ask_delete = false;
                     self.effects.push(Effect::SaveSettings);
                 }
-                // Has been confirmed just now, whatever the settings say.
-                let ask = std::mem::replace(&mut self.ask_delete, false);
-                self.delete(files);
-                self.ask_delete = ask;
+                self.delete_now(files);
             }
         }
     }
@@ -173,6 +187,11 @@ impl App {
             self.recycled.push(files);
             let extra = self.recycled.len().saturating_sub(MOST);
             self.recycled.drain(..extra);
+            if self.browsing {
+                // They would come back with the next search.
+                self.forget_lists();
+                self.refresh();
+            }
         }
     }
 

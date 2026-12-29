@@ -10,6 +10,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod alike;
 mod app;
 mod cast;
 mod catalog;
@@ -36,6 +37,7 @@ mod rescue;
 #[cfg(test)]
 mod scenes;
 mod search;
+mod seeker;
 mod settings;
 mod shell;
 mod sizes;
@@ -48,6 +50,7 @@ mod video;
 mod view;
 mod web;
 mod window;
+mod written;
 
 use std::path::PathBuf;
 
@@ -95,7 +98,14 @@ fn run(path: Option<PathBuf>) -> Result<()> {
     let settings = settings::Settings::load();
     let gallery = |place| {
         let how = settings.how_at(&place);
-        Query { place, how, meaning: false, excluded: settings.excluded.clone(), known: None }
+        Query {
+            place,
+            how,
+            only: Default::default(),
+            by: Default::default(),
+            excluded: settings.excluded.clone(),
+            known: None,
+        }
     };
     let first = match &path {
         Some(p) if p.is_dir() => Job::Gallery(gallery(Place::Folder(p.clone()))),

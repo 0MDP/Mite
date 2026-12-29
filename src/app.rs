@@ -18,13 +18,17 @@ mod waiting;
 
 use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::UI::Shell::IAssocHandler;
 
-use crate::catalog::{Filters, Group, How, Known, Listing, Place, Query, Sort, within};
+use crate::catalog::{
+    Filters, Group, Heading, How, Known, Listing, Only, Place, Query, SMALL, SMALL_SIDES, Sort,
+    within,
+};
 use crate::codes::Code;
 use crate::decode::{Decoded, Exif, Frame, Orientation, Pixels, Tones};
 use crate::drawing::{Point, Tool};
@@ -40,17 +44,18 @@ use crate::meaning::Pace;
 use crate::ocr::Spot;
 use crate::paint::Theme;
 use crate::search::Engine;
+use crate::seeker::{Scan, Senses};
 use crate::settings::{Backdrop, Bars, Language, Repeat, Settings};
 use crate::shell::Locale;
 use crate::sound::{BANDS, Bands};
 use crate::strip::Strip;
-use crate::ui::{self, Extra, Id, Layout, Rect, Room};
+use crate::ui::{self, Extra, Id, Layout, Rect, Room, Tab};
 use crate::video::Player;
 use crate::view::{self, Stage, View};
 use crate::{shell, sizes};
 pub use address::{MAX_RECENT, shortened};
 pub use board::{Board, INKS, TRAIL, Trail, rainbow};
-pub use deletion::{About, NETWORKS, Question};
+pub use deletion::{About, FINDERS, NETWORKS, Question};
 pub use editor::{Aspect, Control, EditCursor, Editor, Hold};
 pub use export::{Export, PERCENTS, Step};
 #[cfg(test)]
@@ -131,10 +136,12 @@ pub enum Timer {
     Name,
     /// What has ended has been told for long enough.
     News,
+    /// The sign for work in the background turns.
+    Spin,
 }
 
 impl Timer {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Animation,
         Self::Slide,
         Self::Tip,
@@ -148,6 +155,7 @@ impl Timer {
         Self::Menu,
         Self::Name,
         Self::News,
+        Self::Spin,
     ];
 }
 
@@ -258,6 +266,16 @@ pub enum Action {
     /// looked at for that.
     Clever,
     Scan(Pace),
+    /// Whether they are also found by what is written on them.
+    FindText,
+    /// Shows pictures like the current one.
+    Alike,
+    /// Shows everything at a place, or what is nearly the same.
+    Tab(Tab),
+    /// Chooses what is there more than once, or deletes what is chosen.
+    Spare,
+    /// Tells how far the work in the background is.
+    Busy,
     /// Asks for one more folder to be hidden, in the question about that.
     HideOther,
     /// Turns the path into a field to type into.
@@ -275,6 +293,10 @@ pub enum Action {
     TrayToggle,
     /// In the menu of the zoom: the row with the slider.
     ZoomSlider,
+    /// Shows or hides pictures that are only icons.
+    Small,
+    /// Up to which size they are icons.
+    SmallSlider,
     /// Videos start as soon as they are opened, or wait.
     Autoplay,
     /// Whether deleting several files has to be confirmed.
@@ -439,6 +461,8 @@ pub enum Deed {
     Delete,
     /// Leaves a folder out of the gallery.
     Hide,
+    /// Shows pictures that are like this one.
+    Alike,
 }
 
 pub struct MenuItem {
@@ -530,6 +554,8 @@ enum Drag {
     },
     Thickness,
     Hue,
+    /// Selects in the field that has this name.
+    Typed(Id),
     /// Picks some of the text on the picture, beginning here.
     Text {
         from: Spot,
@@ -631,6 +657,8 @@ impl Default for Live {
 enum Item {
     Folder(usize),
     Picture(usize),
+    /// Keeps only the first of those from here on that are nearly the same.
+    KeepBest(usize),
 }
 
 pub struct App {
@@ -681,6 +709,8 @@ pub struct App {
     pub caret: bool,
     /// Numbers of photos, videos and hidden files in the gallery.
     pub counts: (usize, usize, usize),
+    /// How many of the pictures are icons, and what was asked for that.
+    small: Option<(Query, usize)>,
     /// Show the start of the next list that arrives.
     rewind: bool,
     /// Loading the gallery takes a while.
@@ -780,11 +810,18 @@ pub struct App {
     asked_search: bool,
     /// The pictures that are looked at to find them by what they show, how many of
     /// them are left and how many there are, and when a search has last used that.
-    looked_at: Option<(Known, Vec<PathBuf>)>,
-    pub unseen: (usize, usize),
+    looked_at: Option<(Known, Vec<PathBuf>, Senses)>,
+    pub unseen: Scan,
     sought: Instant,
     /// Whether that is wanted, how fast it may be done, and whether it was put off.
     clever: bool,
+    /// Whether they are also found by what is written on them, once that is known.
+    pub find_text: Option<bool>,
+    /// Which of the files at a place the gallery shows.
+    pub only: Only,
+    scan_on: Option<PathBuf>,
+    /// How far the sign for it has turned, 0 to 1.
+    pub spin: f32,
     pub scan: Option<Pace>,
     put_off: bool,
     /// A card tells how far it is.
@@ -892,6 +929,7 @@ impl App {
             usual: OnceCell::new(),
             caret: false,
             counts: (0, 0, 0),
+            small: None,
             rewind: false,
             slow: false,
             list_id: 0,
@@ -956,9 +994,13 @@ impl App {
             asked_text: settings.asked_text,
             asked_search: settings.asked_search,
             looked_at: None,
-            unseen: (0, 0),
+            unseen: Scan::default(),
             sought: Instant::now(),
             clever: settings.clever,
+            find_text: settings.find_text,
+            only: Only::Everything,
+            scan_on: settings.scan_on,
+            spin: 0.0,
             scan: settings.scan,
             put_off: settings.put_off,
             scan_card: false,
@@ -1040,8 +1082,11 @@ impl App {
             asked_text: self.asked_text,
             asked_search: self.asked_search,
             clever: self.clever,
+            find_text: self.find_text,
             scan: self.scan,
             put_off: self.put_off,
+            scan_on: self.scan_on.clone(),
+            others: Vec::new(),
             bars: self.bars,
             filters: self.filters.clone(),
             recent: self.recent.clone(),
@@ -1153,7 +1198,9 @@ impl App {
                 settings_scroll: self.settings_scroll,
                 excluded: self.excluded.len(),
                 stored: self.stored > 0,
-                scan: self.scan.is_some() && self.models[Brain::Search as usize],
+                scan: self.scan.is_some()
+                    && (self.models[Brain::Search as usize] || self.find_text == Some(true)),
+                busy: self.unseen.left > 0,
                 quick_draw: self.quick_draw,
                 fullscreen: self.fullscreen,
                 floating: self.bars == Bars::Floating,
@@ -1170,7 +1217,13 @@ impl App {
                     [s.rescue, s.rescuing].map(|l| label(l, 40.0)).into_iter().fold(0.0, f32::max)
                 }),
                 length: self.video.as_ref().map_or(0.0, |v| v.duration() as f32),
-                empty: self.gallery.loaded && self.gallery.is_empty() && self.how.search.is_empty(),
+                empty: self.gallery.loaded
+                    && self.gallery.is_empty()
+                    && self.how.search.is_empty()
+                    && self.only == Only::Everything,
+                alike: self.only != Only::Everything,
+                tabs_w: [self.s.tab_photos, self.s.tab_alike].map(|name| label(name, 50.0)),
+                spare_w: self.spare_label().map(|text| label(&text, 28.0)),
                 // As wide in every state, so that it stays under the pointer.
                 subfolders_w: self.gallery.place.dir().map(|_| {
                     let s = self.s;
@@ -1418,6 +1471,7 @@ impl App {
         self.aspects.clear();
         self.source = None;
         self.end_search();
+        self.only = Only::Everything;
         self.question = None;
         self.leave_gallery();
         self.queue(Job::Folder(path.clone()), false);
@@ -1451,6 +1505,7 @@ impl App {
         }
         if self.gallery.place.dir() != place.dir() {
             self.end_search();
+            self.only = Only::Everything;
         }
         let kept = self.gallery.place == place && self.gallery.loaded;
         if !kept {
@@ -1478,8 +1533,10 @@ impl App {
 
     fn gallery_job(&self, place: Place, known: Option<Known>) -> Job {
         let (how, excluded) = (self.how.clone(), self.excluded.clone());
-        let meaning = !how.search.trim().is_empty() && self.finds_by_content();
-        Job::Gallery(Query { place, how, meaning, excluded, known })
+        let only = self.only.clone();
+        let searching = only == Only::Everything && !how.search.trim().is_empty();
+        let by = if searching { self.senses() } else { Senses::default() };
+        Job::Gallery(Query { place, how, only, by, excluded, known })
     }
 
     #[cfg(test)]
@@ -1566,7 +1623,8 @@ impl App {
 
     fn on_gallery(&mut self, query: Query, known: Known, list: Listing, aspects: Vec<f32>) {
         // The order was changed again in the meantime: another answer will come.
-        let other = query.how != self.how || query.excluded != self.excluded;
+        let other =
+            query.how != self.how || query.excluded != self.excluded || query.only != self.only;
         if self.gallery.place == query.place {
             // Two questions may cross: one for what there is, one for its order.
             let newer = query.known.is_none() && self.gallery.known.as_ref() != Some(&known);
@@ -1752,8 +1810,9 @@ impl App {
     }
 
     fn type_search(&mut self) {
-        if self.finds_by_content() {
-            self.loader.urgent(Job::WarmWords);
+        let by = self.senses();
+        if by.any() {
+            self.loader.urgent(Job::WarmWords(by));
         }
         self.stop_typing();
         self.search.active = true;
@@ -1770,7 +1829,7 @@ impl App {
             }
         }
         if std::mem::take(&mut self.search.active) {
-            self.search.all = false;
+            self.search.unselect();
             self.effects.push(Effect::StopTimer(Timer::Caret));
             if self.browsing {
                 self.relayout();
@@ -1845,7 +1904,7 @@ impl App {
 
     /// How many characters have their middle to the left of `x`, which counts
     /// from the start of the text.
-    fn characters_before(&self, field: &Field, x: f32) -> usize {
+    fn characters_before(&self, text: &str, x: f32) -> usize {
         let Some(g) = &self.gfx else { return 0 };
         let mut start = 0.0;
         let before = |c: &char| {
@@ -1853,16 +1912,82 @@ impl App {
             start += w;
             start - w / 2.0 <= x
         };
-        field.text().chars().take_while(before).count()
+        text.chars().take_while(before).count()
     }
 
     fn click_search(&mut self, x: f32) {
         if !self.search.active {
             self.start_typing();
         }
+        self.click_typed(Id::Search, x);
+    }
+
+    /// The field something is typed into, and where its text is.
+    fn typed_field(&mut self, id: Id) -> Option<(&mut Field, Rect, f32)> {
+        let (area, moved) = match id {
+            Id::Search => self.search_area()?,
+            Id::Path => self.path_area(),
+            Id::Side(n) => self.side_area(n.into())?,
+            _ => return None,
+        };
+        let field = match id {
+            Id::Search => &mut self.search,
+            Id::Path => &mut self.path,
+            Id::Side(n) => self.export.as_mut()?.sides.get_mut(usize::from(n))?,
+            _ => return None,
+        };
+        field.active.then_some((field, area, moved))
+    }
+
+    /// How many of its characters are to the left of `x`.
+    fn typed_before(&mut self, id: Id, x: f32) -> Option<usize> {
+        let (field, area, moved) = self.typed_field(id)?;
+        let text = field.text().to_owned();
+        Some(self.characters_before(&text, x - area.x + moved))
+    }
+
+    /// Puts the caret there. Moving on with the button held selects.
+    fn click_typed(&mut self, id: Id, x: f32) {
+        let (Some(count), select) = (self.typed_before(id, x), self.shift) else { return };
+        if let Some((field, ..)) = self.typed_field(id) {
+            field.place(count, select);
+        }
+        self.drag = Some(Drag::Typed(id));
+        self.effects.push(Effect::Capture(true));
         self.show_caret();
-        let Some((area, moved)) = self.search_area() else { return };
-        self.search.place(self.characters_before(&self.search, x - area.x + moved));
+    }
+
+    fn select_typed(&mut self, id: Id, x: f32) {
+        let Some(count) = self.typed_before(id, x) else { return };
+        if let Some((field, ..)) = self.typed_field(id) {
+            field.place(count, true);
+        }
+        self.show_caret();
+    }
+
+    /// The whole word, if there is a field at this point that is typed in.
+    fn pick_typed_word(&mut self, x: f32, y: f32) -> bool {
+        let Some(id) = self.layout.hit(x, y) else { return false };
+        let Some(count) = self.typed_before(id, x) else { return false };
+        if let Some((field, ..)) = self.typed_field(id) {
+            field.pick_word(count);
+        }
+        self.show_caret();
+        true
+    }
+
+    /// Copies what is selected in the field. Returns whether there is something.
+    pub fn copy_typed(&mut self) -> bool {
+        let field = match &self.export {
+            Some(e) => e.sides.iter().find(|f| f.active),
+            None => [&self.path, &self.search].into_iter().find(|f| f.active),
+        };
+        let part = field.map_or("", |f| &f.text()[f.selected()]).to_owned();
+        let some = !part.is_empty();
+        if some {
+            self.effects.push(Effect::CopyText(part, self.s.text_copied));
+        }
+        some
     }
 
     fn scroll_gallery(&mut self, to: f32) {
@@ -2001,7 +2126,26 @@ impl App {
 
     fn item_at(&self, x: f32, y: f32) -> Option<Item> {
         let folder = self.gallery.folder_at(x, y).map(Item::Folder);
-        folder.or_else(|| self.gallery.picture_at(x, y).map(Item::Picture))
+        folder.or_else(|| self.gallery.picture_at(x, y).map(Item::Picture)).or_else(|| {
+            let mut headings = self.gallery.headings().filter(|(h, ..)| **h == Heading::Alike);
+            let at = headings.find(|(_, all, r)| self.best_button(all, *r).contains(x, y))?;
+            Some(Item::KeepBest(at.1.start))
+        })
+    }
+
+    /// The button beside the heading of pictures that are nearly the same, above the
+    /// last one of the first row.
+    pub fn best_button(&self, files: &Range<usize>, heading: Rect) -> Rect {
+        let text = self.gfx.as_ref().map_or(100.0, |g| g.text_width(self.s.keep_best, Font::Note));
+        let w = text + 24.0;
+        let right = files.clone().map(|i| self.gallery.cell(i).right()).fold(0.0, f32::max);
+        let right = right.max(heading.x + 200.0 + w).min(heading.right());
+        Rect::new(right - w, heading.y + 13.0, w, 28.0)
+    }
+
+    pub fn is_over_keep(&self, start: usize) -> bool {
+        let over = self.mouse.filter(|_| self.hover == Some(Id::Canvas));
+        over.and_then(|(x, y)| self.item_at(x, y)) == Some(Item::KeepBest(start))
     }
 
     /// Commands that mean something else while the gallery is shown.
@@ -2063,6 +2207,10 @@ impl App {
                     self.change_formats(|how| how.show(&ext, on));
                 }
             }
+            Action::Small => {
+                let on = !self.how.shows(SMALL);
+                self.change_formats(|how| how.show(SMALL, on));
+            }
             Action::Kind { videos } => {
                 let on = !self.shows_all(videos);
                 self.change_formats(|how| {
@@ -2071,6 +2219,7 @@ impl App {
             }
             Action::Subfolders => self.open_gallery(self.gallery.place.next_depth()),
             Action::Search => {
+                self.set_only(Only::Everything);
                 self.start_typing();
                 self.search.edit(Edit::SelectAll);
             }
@@ -2856,7 +3005,7 @@ impl App {
                     moving = true;
                 }
                 Done::Sizes(list, found) => sized |= self.on_sizes(list, found),
-                Done::Seen(left, all) => self.on_seen(left, all),
+                Done::Seen(scan) => self.on_seen(scan),
                 Done::Folder(file, list, aspects) => {
                     let wanted = !self.browsing
                         && self.source.is_none()
@@ -2879,6 +3028,13 @@ impl App {
                 Done::Inside(dir, folders) => {
                     self.pending.remove(&Job::Inside(dir.clone()));
                     self.on_inside(dir, folders);
+                }
+                Done::Small(query, count) => {
+                    self.pending.remove(&Job::Small(query.clone()));
+                    if query == self.small_query() {
+                        self.small = Some((query, count));
+                        self.format_menu_again();
+                    }
                 }
                 Done::Exif(path, exif) => {
                     self.pending.remove(&Job::Exif(path.clone()));
@@ -3222,6 +3378,7 @@ impl App {
                 self.relayout();
             }
             Timer::Moving => self.move_on(),
+            Timer::Spin => self.turn(),
             Timer::Caret if self.typing() => {
                 self.caret = !self.caret;
                 self.effects.push(Effect::SetTimer(Timer::Caret, BLINK));
@@ -3438,6 +3595,10 @@ impl App {
             Some(Drag::Timeline) => return self.drag_timeline(y),
             Some(Drag::Seek { .. }) => return self.seek_to(x),
             Some(Drag::Volume) => return self.volume_to(x),
+            Some(Drag::Typed(id)) => {
+                let id = *id;
+                return self.select_typed(id, x);
+            }
             Some(Drag::Text { from, moved }) => {
                 let (px, py) = self.pressed_at;
                 *moved |= (x - px).hypot(y - py) > DRAG_START;
@@ -3703,6 +3864,7 @@ impl App {
                     }
                     Some(Item::Picture(i)) if self.ctrl => self.choose_file(i),
                     Some(Item::Picture(i)) => self.open_from_gallery(i),
+                    Some(Item::KeepBest(first)) => self.keep_best(first),
                     None => self.chosen.clear(),
                 }
             }
@@ -3745,6 +3907,9 @@ impl App {
             if !self.double_click_in_editor(hit, (x, y)) {
                 self.on_mouse_down(x, y);
             }
+            return;
+        }
+        if self.pick_typed_word(x, y) {
             return;
         }
         // The second press of a quick series on a button is an ordinary press.
@@ -3854,7 +4019,42 @@ impl App {
         self.layout.rect(Id::Slider).or_else(|| row(self.menu.as_ref()?))
     }
 
+    /// The part of its row in the menu that a slider takes. What it is set to is
+    /// written beside it.
+    pub fn small_slider(row: Rect) -> Rect {
+        Rect { x: row.x + 31.0, w: row.w - 31.0 - 92.0, ..row }
+    }
+
+    fn slide_small(&mut self, x: f32) {
+        let row = self.menu.as_ref().and_then(|m| {
+            Some(m.row(m.items.iter().position(|i| i.action == Action::SmallSlider)?))
+        });
+        let Some(r) = row.map(Self::small_slider) else { return };
+        let side = small_side_at((x - r.x - 10.0) / (r.w - 20.0));
+        if side != self.how.small_side {
+            if self.how.shows(SMALL) {
+                self.how.small_side = side;
+            } else {
+                self.change_how(false, |how| how.small_side = side);
+            }
+            self.format_menu_again();
+        }
+    }
+
+    /// The numbers in it have changed.
+    fn format_menu_again(&mut self) {
+        let Some(m) = self.menu.take_if(|m| m.owner == Id::Formats) else { return };
+        self.format_menu();
+        if let Some(new) = &mut self.menu {
+            new.selected = m.selected.filter(|i| *i < new.items.len());
+            new.scroll_to(m.scroll);
+        }
+    }
+
     fn slide_to(&mut self, x: f32) {
+        if self.menu.as_ref().is_some_and(|m| m.owner == Id::Formats) {
+            return self.slide_small(x);
+        }
         let (Some(r), Some(stage)) = (self.slider(), self.stage()) else { return };
         let t = (x - r.x - 10.0) / (r.w - 20.0);
         let scale = view::scale_from_slider(stage.scale_range(), t);
@@ -4000,6 +4200,10 @@ impl App {
             Id::Subfolders => Action::Subfolders,
             Id::SearchClear => Action::ClearSearch,
             Id::Clever => Action::Clever,
+            Id::FindText => Action::FindText,
+            Id::Tab(tab) => Action::Tab(tab),
+            Id::Spare => Action::Spare,
+            Id::Busy => Action::Busy,
             Id::Scan(pace) => Action::Scan(pace),
             Id::HideOther => Action::HideOther,
             Id::Wheel => Action::Wheel,
@@ -4201,6 +4405,12 @@ impl App {
             Action::Undo => return self.undo(),
             Action::HideOther => return,
             Action::Clever => return self.switch_clever(),
+            Action::FindText => return self.switch_find_text(),
+            Action::Alike => return self.show_like(),
+            Action::Tab(Tab::Photos) => return self.set_only(Only::Everything),
+            Action::Tab(Tab::Alike) => return self.show_alike(Only::Alike),
+            Action::Spare => return self.choose_spare(),
+            Action::Busy => return self.show_scan(),
             Action::Scan(pace) => return self.set_pace(pace),
             Action::Exclude => return self.effects.push(Effect::AskFolder),
             Action::Include(n) => {
@@ -4219,7 +4429,11 @@ impl App {
                 self.forget_reading();
                 return self.relayout();
             }
-            Action::Home => return self.open_gallery(Place::Home),
+            Action::Home => {
+                // Also the way back to everything.
+                self.gallery.loaded &= std::mem::take(&mut self.only) == Only::Everything;
+                return self.open_gallery(Place::Home);
+            }
             Action::Crumb(n) => {
                 if let Some(c) = self.crumbs.get(usize::from(n)) {
                     let place = c.place.clone();
@@ -4279,7 +4493,7 @@ impl App {
             Action::SortBy(_) | Action::Descending(_) | Action::GroupBy(_) => {}
             Action::Subfolders | Action::Search | Action::ClearSearch => {}
             Action::EditPath | Action::Offer(_) => {}
-            Action::River(_) | Action::Format(_) | Action::Kind { .. } => {}
+            Action::River(_) | Action::Format(_) | Action::Kind { .. } | Action::Small => {}
             // Something of its own for videos is still to come.
             Action::Edit if video => self.effects.push(Effect::Edit(path)),
             Action::Edit => self.start_editor(),
@@ -4396,7 +4610,7 @@ impl App {
                 }
             }
             Action::ZoomMenu => self.zoom_menu(),
-            Action::ZoomSlider => {}
+            Action::ZoomSlider | Action::SmallSlider => {}
             Action::TrayToggle => {
                 if self.layout.tray.is_some() {
                     self.tray_hidden = !self.tray_hidden;
@@ -4436,6 +4650,11 @@ impl App {
             | Action::DeleteStored
             | Action::Model(_)
             | Action::Clever
+            | Action::FindText
+            | Action::Alike
+            | Action::Tab(_)
+            | Action::Spare
+            | Action::Busy
             | Action::Scan(_)
             | Action::HideOther
             | Action::OpenCode
@@ -4469,6 +4688,8 @@ impl App {
             self.chosen.clear();
         } else if self.panel.is_some() {
             self.act(Action::ClosePanel);
+        } else if self.browsing && self.only != Only::Everything {
+            self.set_only(Only::Everything);
         } else if self.browsing {
             self.back_to_picture();
         } else if !self.view.fit {
@@ -4600,7 +4821,7 @@ impl App {
                     Some(&self.gallery.folders()[i])
                 }
                 Some(Item::Picture(i)) => Some(&self.gallery.files()[i].path),
-                None => None,
+                _ => None,
             },
             _ => return,
         };
@@ -4634,6 +4855,7 @@ impl App {
             items.extend([
                 item(Symbol::Copy.into(), s.copy, Deed::Copy, true),
                 item(Symbol::Link.into(), s.copy_path, Deed::CopyPath, false),
+                item(Symbol::Similar.into(), s.find_alike, Deed::Alike, false),
                 item(Symbol::Info.into(), s.properties, Deed::Properties, false),
                 item(Symbol::Delete.into(), s.delete, Deed::Delete, true),
             ]);
@@ -4681,6 +4903,7 @@ impl App {
         items.push(item(Symbol::OpenWith, s.open_with, "", Action::OpenWithMenu, true));
         if self.can_search() {
             items.push(item(Symbol::VisualSearch, s.visual_search, "", Action::SearchMenu, false));
+            items.push(item(Symbol::Similar, s.find_alike, "", Action::Alike, false));
         }
         if photo {
             let action = Action::Wallpaper;
@@ -4758,6 +4981,7 @@ impl App {
                 self.open_gallery(self.gallery.place.same_depth(path));
             }
             Deed::Hide => self.exclude(path),
+            Deed::Alike => self.show_alike(Only::Like(path)),
             Deed::Open if self.browsing => {
                 if let Some(i) = self.gallery.files().iter().position(|e| e.path == path) {
                     self.open_from_gallery(i);
@@ -4809,6 +5033,9 @@ impl App {
             } else {
                 36.0
             };
+        // Room for the slider itself.
+        let slides = items.iter().any(|i| i.action == Action::SmallSlider);
+        let width = if slides { width.max(264.0) } else { width };
         let lines = items.iter().filter(|i| i.line_above).count() as f32;
         let all = items.len() as f32 * MENU_ROW + lines * MENU_LINE + 2.0 * MENU_PAD;
         let all = if buttons > 0 { all + MENU_BUTTON } else { all };
@@ -5014,6 +5241,19 @@ impl App {
         self.open_menu(Id::Look, items);
     }
 
+    /// Asks for the number of icons here. What is shown makes no difference to it.
+    fn small_query(&self) -> Query {
+        let how = How { small_side: self.how.small_side, ..How::default() };
+        Query {
+            place: self.gallery.place.clone(),
+            how,
+            only: Only::Everything,
+            by: Senses::default(),
+            excluded: self.excluded.clone(),
+            known: self.gallery.known.clone(),
+        }
+    }
+
     fn format_menu(&mut self) {
         let formats = &self.gallery.list.formats;
         let mut items = Vec::new();
@@ -5027,6 +5267,16 @@ impl App {
             }
         }
         let kinds = items.len();
+        if formats.iter().any(|f| Self::is_kind(&f.0, false)) {
+            let side = self.how.small_side;
+            let item = MenuItem::choice(self.s.icons, Action::Small, self.how.shows(SMALL));
+            let small = self.small.as_ref().filter(|(q, _)| *q == self.small_query());
+            let keys = small.map_or(String::new(), |(_, n)| n.to_string());
+            items.push(MenuItem { keys, ..item });
+            let item = MenuItem::choice("", Action::SmallSlider, false);
+            let keys = format!("{} {side} × {side}", self.s.up_to);
+            items.push(MenuItem { keys, checked: None, ..item });
+        }
         for (n, (ext, count)) in formats.iter().enumerate() {
             let label = if ext.is_empty() { "—".to_owned() } else { ext.to_uppercase() };
             let item = MenuItem::choice(&label, Action::Format(n), self.how.shows(ext));
@@ -5034,6 +5284,10 @@ impl App {
         }
         if kinds > 0 {
             self.open_menu(Id::Formats, items);
+            let query = self.small_query();
+            if self.small.as_ref().is_none_or(|(q, _)| *q != query) {
+                self.queue(Job::Small(query), true);
+            }
         }
     }
 
@@ -5049,7 +5303,10 @@ impl App {
             menu.parent.filter(|_| action == Action::LookAgain).map(|p| *p)
         };
         self.act(action);
-        if !matches!(action, Action::Format(_) | Action::Kind { .. } | Action::ZoomStep(_)) {
+        if !matches!(
+            action,
+            Action::Format(_) | Action::Kind { .. } | Action::Small | Action::ZoomStep(_)
+        ) {
             return;
         }
         self.act(match owner {
@@ -5133,6 +5390,9 @@ impl App {
             },
             Id::Search if self.layout.search_compact => (s.search, "Ctrl+F"),
             Id::SearchClear => (s.clear_search, "Esc"),
+            Id::Busy => (self.scan_title(), ""),
+            Id::Tab(Tab::Photos) if self.layout.tabs_compact => (s.tab_photos, ""),
+            Id::Tab(Tab::Alike) if self.layout.tabs_compact => (s.tab_alike, ""),
             Id::Clever if self.is_clever() => (s.clever_on, ""),
             Id::Clever => (s.clever_off, ""),
             Id::Formats => (s.formats, ""),
@@ -5190,7 +5450,21 @@ impl App {
 }
 
 fn is_slider(item: &MenuItem) -> bool {
-    item.action == Action::ZoomSlider
+    matches!(item.action, Action::ZoomSlider | Action::SmallSlider)
+}
+
+/// What belongs to a place on the slider for it, 0 to 1, and the other way round.
+fn small_side_at(t: f32) -> u32 {
+    let (least, most) = (*SMALL_SIDES.start() as f32, *SMALL_SIDES.end() as f32);
+    // Finer steps where they make a difference.
+    let side = least * (most / least).powf(t.clamp(0.0, 1.0));
+    let step = if side < 64.0 { 4.0 } else { 16.0 };
+    ((side / step).round() * step) as u32
+}
+
+pub fn small_side_part(side: u32) -> f32 {
+    let (least, most) = (*SMALL_SIDES.start() as f32, *SMALL_SIDES.end() as f32);
+    (side as f32 / least).ln() / (most / least).ln()
 }
 
 impl Action {
