@@ -3,6 +3,7 @@
 
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 
+use super::flow::TURN;
 use super::reading::wrap;
 use super::{About, Action, App, Effect};
 use crate::decode::Tones;
@@ -27,30 +28,40 @@ pub struct Welcome {
     pub opened: f32,
     /// Whether the last page came before this one.
     pub onward: bool,
-    pub photos: Vec<ID2D1Bitmap1>,
-    /// How bright the first of them is, for the chart beside it.
-    pub tones: Option<Tones>,
     /// How much larger than usual everything is.
     pub zoom: f32,
     /// The page before this one, which gives way to it.
     pub before: Page,
 }
 
-/// None of these belongs to anybody, and the first one is seen best.
-fn photos(g: &Gfx) -> (Vec<ID2D1Bitmap1>, Option<Tones>) {
-    let size = |n| if n == 0 { (1080, 720) } else { (330, 220) };
-    let made: Vec<_> = (0..PHOTOS).map(|n| scenery::landscape(n, size(n).0, size(n).1)).collect();
-    let tones = made[0].tones();
-    (made.iter().filter_map(|p| g.bitmap(p, None).ok()).collect(), tones)
+/// What windows in miniature show. None of it belongs to anybody.
+#[derive(Default)]
+pub struct Samples {
+    /// The first one is seen best.
+    pub photos: Vec<ID2D1Bitmap1>,
+    /// How bright it is, for the chart beside it.
+    pub tones: Option<Tones>,
+}
+
+impl Samples {
+    fn new(g: &Gfx) -> Self {
+        let size = |n| if n == 0 { (1080, 720) } else { (330, 220) };
+        let made = std::thread::scope(|s| {
+            let one = |n| s.spawn(move || scenery::landscape(n, size(n).0, size(n).1));
+            let all: Vec<_> = (0..PHOTOS).map(one).collect();
+            all.into_iter().filter_map(|t| t.join().ok()).collect::<Vec<_>>()
+        });
+        let tones = made.first().and_then(|p| p.tones());
+        Self { photos: made.iter().filter_map(|p| g.bitmap(p, None).ok()).collect(), tones }
+    }
 }
 
 impl App {
     pub fn start_welcome(&mut self) {
         self.stop_typing();
         (self.menu, self.panel) = (None, None);
-        self.settings_scroll = 0.0;
-        self.count_stored();
-        let (photos, tones) = self.gfx.as_ref().map(photos).unwrap_or_default();
+        self.unscroll();
+        self.make_samples();
         self.welcome = Some(Welcome {
             page: Page::Hello,
             short: false,
@@ -59,8 +70,6 @@ impl App {
             turned: 1.0,
             opened: 0.0,
             onward: true,
-            photos,
-            tones,
             zoom: 1.0,
             before: Page::Hello,
         });
@@ -68,9 +77,17 @@ impl App {
         self.relayout();
     }
 
-    pub(super) fn redo_welcome(&mut self) {
-        if let (Some(w), Some(g)) = (&mut self.welcome, &self.gfx) {
-            (w.photos, w.tones) = photos(g);
+    pub(super) fn make_samples(&mut self) {
+        if let Some(g) = self.gfx.as_ref().filter(|_| self.samples.photos.is_empty()) {
+            self.samples = Samples::new(g);
+        }
+    }
+
+    /// They belong to a renderer that is gone.
+    pub(super) fn redo_samples(&mut self) {
+        self.samples = Samples::default();
+        if self.welcome.is_some() || self.prefs.is_some() {
+            self.make_samples();
         }
     }
 
@@ -134,7 +151,7 @@ impl App {
         let Some(w) = &mut self.welcome else { return };
         w.onward = page as usize > w.page as usize;
         (w.before, w.page, w.turned) = (w.page, page, 0.0);
-        self.settings_scroll = 0.0;
+        self.unscroll();
         self.pressed = None;
         self.set_hover(None);
         self.relayout();
@@ -221,9 +238,11 @@ impl App {
     }
 
     fn close_welcome(&mut self) {
+        self.keep_view(TURN, None);
         self.welcome = None;
         self.rescale();
-        self.settings_scroll = 0.0;
+        self.unscroll();
+        self.samples = Samples::default();
         self.set_hover(None);
         self.effects.push(Effect::SaveSettings);
         self.relayout();

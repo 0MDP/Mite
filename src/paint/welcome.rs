@@ -57,12 +57,12 @@ impl App {
                 g.scaled(0.94 + 0.06 * k, stage.center(), || {
                     let turned = ease(w.turned);
                     if shows != before && turned < 1.0 {
-                        self.sample_window(g, w, stage, look, before);
+                        self.sample_window(g, stage, look, before);
                     }
                     if shows == before || turned >= 1.0 {
-                        return self.sample_window(g, w, stage, look, shows);
+                        return self.sample_window(g, stage, look, shows);
                     }
-                    seen(g, whole, turned, || self.sample_window(g, w, stage, look, shows));
+                    seen(g, whole, turned, || self.sample_window(g, stage, look, shows));
                 });
             });
         }
@@ -83,13 +83,7 @@ impl App {
             let aside = Matrix3x2::translation(from * (1.0 - k), 0.0);
             g.within(&aside, || self.welcome_page(g, w));
         });
-        let room = self.layout.settings_room;
-        if room > 0.0 {
-            let h = area.h * area.h / (area.h + room);
-            let y = area.y + (area.h - h) * self.settings_scroll / room;
-            let bar = Rect::new(area.right() - 6.0, y + 4.0, 3.0, h - 8.0);
-            g.fill(bar, 1.5, self.theme.ink(0.3));
-        }
+        self.settings_bar(g, area);
     }
 
     fn welcome_head(&self, g: &Gfx) {
@@ -102,7 +96,7 @@ impl App {
     }
 
     /// The icon, whose tiles come together, and the name in its colours.
-    fn logo(&self, g: &Gfx, r: Rect, part: f32) {
+    pub(super) fn logo(&self, g: &Gfx, r: Rect, part: f32) {
         let side = r.h - 8.0;
         let (x, y) = (r.x, r.center().1 - side / 2.0);
         for (n, ([tx, ty, tw, th], c)) in TILES.into_iter().enumerate() {
@@ -125,7 +119,7 @@ impl App {
         g.text_colored(crate::APP_NAME, Font::Logo, name, &NAME.map(|(at, c)| (at, hex(c, part))));
     }
 
-    fn welcome_text(&self, g: &Gfx, text: &str, r: Rect) {
+    pub(super) fn welcome_text(&self, g: &Gfx, text: &str, r: Rect) {
         let h = LINE_H * f32::from(self.text_scale) / 100.0;
         for (n, line) in Self::welcome_lines(Some(g), text, r.w).iter().enumerate() {
             let at = Rect { y: r.y + n as f32 * h, h, w: r.w + 4.0, ..r };
@@ -157,42 +151,10 @@ impl App {
         self.welcome_head(g);
         self.choice_rows(g);
         self.view_switches(g);
-        let look = self.sample_look();
+        self.look_choices(g);
         let labels = self.layout.welcome.as_ref().and_then(|l| l.labels);
         for (r, name) in labels.into_iter().flatten().zip([s.scheme, s.window_back]) {
             g.text(name, Font::Strong, r, Align::Left, t.text());
-        }
-        for scheme in Scheme::ALL {
-            let theme = Theme { dark: scheme.dark().unwrap_or(t.dark), ..*t };
-            let (id, look) = (Id::Scheme(scheme), Look { theme, ..look });
-            self.picture_choice(g, id, self.scheme == scheme, self.scheme_name(scheme), |r| {
-                if scheme == Scheme::System {
-                    self.both_miniatures(g, w, r, look);
-                } else {
-                    self.miniature(g, w, r, look);
-                }
-            });
-        }
-        for b in Backdrop::ALL {
-            let (name, note) = match b {
-                Backdrop::Plain => (s.plain, s.plain_short),
-                Backdrop::Mica => (s.mica, s.mica_short),
-                Backdrop::MicaAlt => (s.mica_alt, s.mica_alt_short),
-            };
-            let look = Look { backdrop: b, ..look };
-            self.picture_choice(g, Id::Backdrop(b), self.backdrop == b, (name, note), |r| {
-                self.miniature(g, w, r, look)
-            });
-        }
-        for b in Bars::ALL {
-            let texts = match b {
-                Bars::Islands => (s.islands, s.islands_note),
-                Bars::Floating => (s.floating, s.floating_note),
-            };
-            let look = Look { bars: b, ..look };
-            self.picture_choice(g, Id::Bars(b), self.bars == b, texts, |r| {
-                self.miniature(g, w, r, look)
-            });
         }
         for (n, (_, brain)) in model_rows().enumerate() {
             let id = Id::Ahead(n as u8);
@@ -217,6 +179,43 @@ impl App {
         }
         if w.page == Page::Icons {
             self.icons_page(g, w);
+        }
+    }
+
+    /// Windows in miniature to choose from.
+    pub(super) fn look_choices(&self, g: &Gfx) {
+        let (t, s, look) = (&self.theme, self.s, self.sample_look());
+        for scheme in Scheme::ALL {
+            let theme = Theme { dark: scheme.dark().unwrap_or(t.dark), ..*t };
+            let (id, look) = (Id::Scheme(scheme), Look { theme, ..look });
+            self.picture_choice(g, id, self.scheme == scheme, self.scheme_name(scheme), |r| {
+                if scheme == Scheme::System {
+                    self.both_miniatures(g, r, look);
+                } else {
+                    self.miniature(g, r, look);
+                }
+            });
+        }
+        for b in Backdrop::ALL {
+            let (name, note) = match b {
+                Backdrop::Plain => (s.plain, s.plain_short),
+                Backdrop::Mica => (s.mica, s.mica_short),
+                Backdrop::MicaAlt => (s.mica_alt, s.mica_alt_short),
+            };
+            let look = Look { backdrop: b, ..look };
+            self.picture_choice(g, Id::Backdrop(b), self.backdrop == b, (name, note), |r| {
+                self.miniature(g, r, look)
+            });
+        }
+        for b in Bars::ALL {
+            let texts = match b {
+                Bars::Islands => (s.islands, s.islands_note),
+                Bars::Floating => (s.floating, s.floating_note),
+            };
+            let look = Look { bars: b, ..look };
+            self.picture_choice(g, Id::Bars(b), self.bars == b, texts, |r| {
+                self.miniature(g, r, look)
+            });
         }
     }
 
@@ -293,8 +292,14 @@ impl App {
     }
 }
 
+/// What lies below something that can be set.
+pub(super) mod at_rest {
+    pub const RADIUS: f32 = 9.0;
+    pub const INK: f32 = 0.035;
+}
+
 /// Draws something that is only partly there yet.
-fn seen(g: &Gfx, r: Rect, part: f32, draw: impl FnOnce()) {
+pub(super) fn seen(g: &Gfx, r: Rect, part: f32, draw: impl FnOnce()) {
     if part >= 1.0 {
         g.clipped(r, 0.0, draw);
     } else {

@@ -134,6 +134,9 @@ pub struct Step {
     recipe: Recipe,
 }
 
+/// Until a picture that has been changed has given way to the new one, in seconds.
+const FADING: f32 = 0.2;
+
 pub struct Editor {
     pub path: PathBuf,
     /// Upright, at full size; nothing is known about it before it is loaded.
@@ -144,6 +147,15 @@ pub struct Editor {
     /// The picture as it was, and as it is now.
     pub before: Option<Texture>,
     pub now: Option<Texture>,
+    /// What gives way to that, and how much of it has.
+    pub fading: Option<(Texture, f32)>,
+    /// The part of the frame one saw, how large the frame was, and what of the window it
+    /// was in.
+    laid: Option<(Rect, (f32, f32), Rect)>,
+    /// The place for the picture.
+    middle: Option<Rect>,
+    /// Into which direction one has gone from one room to the next.
+    pub way: f32,
     pub tones: Option<Box<Tones>>,
     pub recipe: Recipe,
     pub steps: Vec<Step>,
@@ -310,6 +322,10 @@ impl App {
             asked_full: false,
             before: None,
             now: None,
+            fading: None,
+            laid: None,
+            middle: None,
+            way: 1.0,
             tones: None,
             recipe: Recipe::default(),
             steps: vec![first],
@@ -346,10 +362,12 @@ impl App {
         }
         e.recipe = recipe;
         e.commit_as(Room::Draw, s.room_draw, "", None);
+        let flight = self.photo_place().filter(|_| !self.fullscreen);
         if self.fullscreen {
             self.slideshow = false;
             self.effects.push(Effect::ToggleFullscreen);
         }
+        self.keep_for_editor(flight);
         self.forget_text();
         self.board.open = false;
         self.board.extra = None;
@@ -366,14 +384,22 @@ impl App {
 
     /// Back to the picture, whatever has not been saved.
     pub(super) fn leave_editor(&mut self) {
-        if self.editor.take().is_none() {
-            return;
-        }
+        let Some(e) = &self.editor else { return };
+        // What was changed looks different there.
+        let same = !e.is_unsaved() && e.room != Room::Crop && e.curtain.is_none();
+        let from = self.edit_stage().filter(|_| same).map(|s| e.view.image_rect(&s));
+        self.keep_for_editor(from);
+        self.editor = None;
         (self.drag, self.menu, self.pressed) = (None, None, None);
         self.set_hover(None);
         self.view = View::default();
         self.relayout();
         self.load();
+    }
+
+    #[cfg(test)]
+    pub fn leave_editor_for_test(&mut self) {
+        self.leave_editor();
     }
 
     /// Returns whether one has to answer first.
@@ -382,6 +408,7 @@ impl App {
         let unsaved = self.editor.as_ref().is_some_and(|e| e.is_unsaved());
         if unsaved {
             self.end_export();
+            self.end_printing();
             self.ask(about);
         }
         unsaved
@@ -497,7 +524,11 @@ impl App {
                 e.made = e.asked.take();
                 let base = e.full.as_ref().or(e.draft.as_ref());
                 let profile = base.and_then(|b| b.profile.clone());
-                e.now = self.gfx.as_ref().and_then(|g| g.upload(pixels, profile).ok());
+                let now = self.gfx.as_ref().and_then(|g| g.upload(pixels, profile).ok());
+                let old = std::mem::replace(&mut e.now, now);
+                // What follows the pointer has no time for that.
+                let slow = self.drag.is_none() && !self.flow.motion.is_still();
+                e.fading = old.filter(|_| slow).map(|old| (old, 0.0));
                 e.tones = tones;
                 self.render();
             }
@@ -586,6 +617,7 @@ impl App {
         if e.cropping() != (room == Room::Crop) {
             e.view.fit = true;
         }
+        e.way = if (room as u8) < e.room as u8 { -1.0 } else { 1.0 };
         e.room = room;
         (e.stroke, self.menu) = (None, None);
         self.warm_up_eraser();
@@ -805,6 +837,7 @@ impl App {
             Action::Escape if self.export.is_some() => self.end_export(),
             Action::Escape | Action::EditClose | Action::Edit => self.close_editor(),
             Action::NoticeStop => self.stop_waiting(),
+            Action::Print => self.start_printing(),
             Action::Compare => {
                 if let Some(e) = &mut self.editor {
                     e.curtain = if e.curtain.is_some() { None } else { Some(0.5) };
@@ -928,10 +961,12 @@ impl App {
             _ => {}
         }
         let studio = self.loader.studio();
+        let was = self.edit_stage().zip(self.editor.as_ref()).map(|(s, e)| e.view.image_rect(&s));
         let Some(e) = &mut self.editor else { return };
-        let by = Some(c);
+        let (by, mut spin) = (Some(c), None);
         match c {
             Control::Turn => {
+                spin = Some(was);
                 e.recipe.geometry = e.recipe.geometry.turned(true);
                 if let Aspect::Fixed(w, h) = e.aspect {
                     e.aspect = Aspect::Fixed(h, w);
@@ -940,6 +975,7 @@ impl App {
                 e.commit(s.rotate, None);
             }
             Control::Flip => {
+                spin = Some(None);
                 e.recipe.geometry = e.recipe.geometry.flipped();
                 e.commit(&name, None);
             }
@@ -984,6 +1020,12 @@ impl App {
             _ => {}
         }
         self.after_step();
+        if let Some(was) = spin {
+            if let Some(e) = &mut self.editor {
+                e.view.arrive();
+            }
+            self.spin(was);
+        }
     }
 
     fn want_behind(&mut self, behind: Behind) {
@@ -1318,12 +1360,11 @@ impl App {
         let r = e.view.image_rect(&stage);
         let snap = |v: f32| (v * self.scale).round() / self.scale;
         let ((w, h), seen, k) = (e.recipe.geometry.frame(e.size), e.seen(), e.view.scale());
-        Some(
-            e.recipe.geometry.matrix(e.size)
-                * Matrix3x2::translation(-seen.x * w, -seen.y * h)
-                * Matrix3x2::scale(k, k)
-                * Matrix3x2::translation(snap(r.x), snap(r.y)),
-        )
+        let place = e.recipe.geometry.matrix(e.size)
+            * Matrix3x2::translation(-seen.x * w, -seen.y * h)
+            * Matrix3x2::scale(k, k)
+            * Matrix3x2::translation(snap(r.x), snap(r.y));
+        Some(self.spun(r.center()).map_or(place, |spun| place * spun))
     }
 
     /// Diameter of what one draws or erases with, on the screen.
@@ -1337,8 +1378,21 @@ impl App {
     }
 
     pub(super) fn fit_editor(&mut self) {
-        if let (Some(stage), Some(e)) = (self.edit_stage(), &mut self.editor) {
-            e.view.relayout(&stage);
+        let glides = self.drag.is_none() && !self.is_still();
+        let window = Rect::new(0.0, 0.0, self.width(), self.height());
+        let Some(stage) = self.edit_stage() else { return };
+        let Some(e) = &mut self.editor else { return };
+        let (seen, frame) = (e.seen(), e.recipe.geometry.frame(e.size));
+        let before = e.laid.replace((seen, frame, window)).zip(e.middle.replace(stage.viewport));
+        match before.filter(|((_, f, w), _)| glides && *f == frame && *w == window) {
+            Some(((was, ..), place)) => {
+                // Every part of it goes on from where it was, whatever else there is to see.
+                e.view.glide(&stage, place.center());
+                let ((x, y), (from_x, from_y)) = (seen.center(), was.center());
+                let k = e.view.scale();
+                e.view.shift((x - from_x) * frame.0 * k, (y - from_y) * frame.1 * k);
+            }
+            None => e.view.relayout(&stage),
         }
     }
 
@@ -1712,7 +1766,12 @@ impl App {
 
     /// Something moves as long as the editor is busy.
     pub(super) fn step_editor(&mut self, dt: f32) -> bool {
-        self.editor.as_mut().is_some_and(|e| e.view.step(dt) || e.busy.is_some())
+        let Some(e) = &mut self.editor else { return false };
+        if let Some((_, t)) = &mut e.fading {
+            *t += dt / FADING;
+        }
+        e.fading.take_if(|(_, t)| *t >= 1.0);
+        e.view.step(dt) || e.busy.is_some() || e.fading.is_some()
     }
 
     // ---- Settings ----

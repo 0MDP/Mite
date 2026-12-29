@@ -1,15 +1,21 @@
 //! Window layout and hit testing. Pure code: no Win32, no drawing.
 
 mod editor;
+mod prefs;
+mod printing;
 mod welcome;
 
 use crate::drawing::Tool;
 use crate::export::Format;
 use crate::gallery::PAD;
 use crate::meaning::Pace;
-use crate::settings::{Backdrop, Bars, FACES, Language, SCALES, Scheme, TEXT_SCALES};
+use crate::settings::{
+    Backdrop, Bars, FACES, Language, Motion, SCALES, SLIDES, Scheme, TEXT_SCALES,
+};
 
 pub use editor::*;
+pub use prefs::*;
+pub use printing::*;
 pub use welcome::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -214,6 +220,8 @@ pub enum Id {
     KeepExif,
     Save,
     SaveMenu,
+    /// In the window for printing.
+    Printing(Press),
     Cancel,
     /// Whether to delete several files, and to ask that again.
     Yes,
@@ -240,6 +248,18 @@ pub enum Id {
     /// Tells how far something is that takes its time, and stops it.
     Notice,
     NoticeStop,
+    /// What the settings on a page are about, and the way out of them.
+    Topic(Topic),
+    PrefsBack,
+    Motion(Motion),
+    Slide(u8),
+    Enlarge,
+    Endless,
+    /// Everything is to be as it was at first.
+    Reset,
+    /// A short message, and the cross that sends it away.
+    Toast,
+    ToastClose,
     /// Whether one can draw on a picture without opening the editor.
     QuickDraw,
     /// Something that takes up room on the disk, and deletes it.
@@ -287,8 +307,9 @@ pub enum Choice {
     Face,
     UiScale,
     TextScale,
-    Scheme,
     Scan,
+    Motion,
+    Slide,
 }
 
 impl Choice {
@@ -304,8 +325,9 @@ impl Choice {
             Self::Language => Language::ALL.map(Id::Language).to_vec(),
             Self::UiScale => SCALES.map(Id::UiScale).to_vec(),
             Self::TextScale => TEXT_SCALES.map(Id::TextScale).to_vec(),
-            Self::Scheme => Scheme::ALL.map(Id::Scheme).to_vec(),
             Self::Scan => Pace::ALL.map(Id::Scan).to_vec(),
+            Self::Motion => Motion::ALL.map(Id::Motion).to_vec(),
+            Self::Slide => SLIDES.map(Id::Slide).to_vec(),
         }
     }
 }
@@ -372,8 +394,6 @@ pub struct Input {
     pub count: usize,
     /// There is something a slideshow could show.
     pub slides: bool,
-    /// How large texts are, 1 being usual.
-    pub text: f32,
     pub filmstrip: bool,
     /// Its height, and the width of everything in it.
     pub film_h: f32,
@@ -384,16 +404,6 @@ pub struct Input {
     pub panel_copy: bool,
     /// The panel shows text, which can be copied in two ways.
     pub panel_text: bool,
-    /// The panel shows the settings.
-    pub settings: bool,
-    /// How far the settings are scrolled.
-    pub settings_scroll: f32,
-    /// Number of folders that are left out of the gallery.
-    pub excluded: usize,
-    /// There are originals that can be deleted from the disk.
-    pub stored: bool,
-    /// Pictures may be looked at to find them by what they show.
-    pub scan: bool,
     /// They are looked at right now.
     pub busy: bool,
     /// One can draw on the picture without opening the editor.
@@ -444,8 +454,6 @@ pub struct Input {
     /// The same for the one that saves a drawing.
     pub keep_w: f32,
     pub open_file_w: f32,
-    /// Which fonts there are, a bit for each.
-    pub faces: u8,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -485,9 +493,8 @@ pub struct Layout {
     /// the lines between them.
     pub video_plate: Option<Rect>,
     pub video_lines: Vec<Rect>,
-    /// The part of the panel the settings scroll in, and how far they can.
+    /// The part of the window the settings scroll in, and how far they can.
     pub settings: Option<Rect>,
-    pub sections: Vec<(Section, Rect)>,
     pub settings_room: f32,
     /// Too narrow for button labels.
     pub compact: bool,
@@ -499,10 +506,12 @@ pub struct Layout {
     /// Holds the search field and the button beside it.
     pub search_plate: Rect,
     pub dialog: Option<Dialog>,
+    pub printing: Option<PrintLayout>,
     /// The card with a question on it.
     pub question: Option<Rect>,
     pub edit: Option<EditLayout>,
     pub welcome: Option<WelcomeLayout>,
+    pub prefs: Option<PrefsLayout>,
 }
 
 /// The window for saving a picture in another format or size.
@@ -525,7 +534,7 @@ impl Layout {
     /// A button together with the plate it lies on.
     /// Only a window on top of everything else can be used.
     pub fn blocked(&self) -> bool {
-        self.dialog.is_some() || self.question.is_some()
+        self.dialog.is_some() || self.printing.is_some() || self.question.is_some()
     }
 
     pub fn plate(&self, id: Id) -> Option<Rect> {
@@ -597,7 +606,7 @@ fn in_dialog(id: Id) -> bool {
             id,
             Id::Preview | Id::PreviewFit | Id::Yes | Id::No | Id::NotAgain | Id::Want(_)
         )
-        || id == Id::HideOther
+        || matches!(id, Id::HideOther | Id::Printing(_))
 }
 
 /// Puts a question in the middle of everything else, with what can be ticked below it.
@@ -726,6 +735,10 @@ fn is_setting(id: Id) -> bool {
                 | Id::Language(_)
         )
         || matches!(id, Id::UiScale(_) | Id::TextScale(_) | Id::QuickDraw | Id::Stored)
+        || matches!(
+            id,
+            Id::Enlarge | Id::Endless | Id::Motion(_) | Id::Slide(_) | Id::Reset | Id::Bug
+        )
         || matches!(
             id,
             Id::Even | Id::SiteIcons | Id::MapOn | Id::Model(_) | Id::Scan(_) | Id::FindText
@@ -882,8 +895,7 @@ pub fn layout(i: &Input) -> Layout {
     let start = if i.gallery { TITLE_H } else { (TITLE_H + PLATE_H) / 2.0 + GAP };
     let mut content = Rect::new(EDGE, start, i.w - 2.0 * EDGE, bottom - start);
     if i.panel {
-        let w = if i.settings { PANEL_W * i.text.max(1.0) } else { i.panel_w };
-        let w = w.min(panel_most(i.w));
+        let w = i.panel_w.min(panel_most(i.w));
         let p = Rect::new(content.right() - w, content.y, w, content.h);
         content.w -= w + GAP;
         l.panel = Some(p);
@@ -894,11 +906,7 @@ pub fn layout(i: &Input) -> Layout {
             _ => &[],
         };
         panel_buttons(&mut l, p, copies);
-        if i.settings {
-            settings(&mut l, p, i);
-        } else {
-            l.items.push((Id::PanelEdge, Rect::new(p.x - GAP, p.y, GAP + 3.0, p.h)));
-        }
+        l.items.push((Id::PanelEdge, Rect::new(p.x - GAP, p.y, GAP + 3.0, p.h)));
     }
     if i.has_image && i.filmstrip {
         let scrolls = i.film_length > content.w - 2.0 * GAP;
@@ -1128,101 +1136,6 @@ fn panel_buttons(l: &mut Layout, panel: Rect, copies: &[Id]) {
     l.panel_plate = (plate, lines);
 }
 
-/// The settings by what they are about.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Section {
-    Interface,
-    Icons,
-    Backdrop,
-    Bars,
-    Viewing,
-    Video,
-    Deleting,
-    Hidden,
-    Models,
-    Stored,
-}
-
-/// Everything that can be set, one below the other.
-fn settings(l: &mut Layout, panel: Rect, i: &Input) {
-    const TALL: f32 = 56.0;
-    const LOW: f32 = 50.0;
-    const SPACE: f32 = 6.0;
-    let mut hidden: Vec<_> =
-        (0..i.excluded.min(255)).map(|n| (Id::Include(n as u8), LOW)).collect();
-    hidden.push((Id::Exclude, 38.0));
-    let models = 0..crate::fetch::Brain::ALL.len();
-    let mut models: Vec<_> = models.map(|n| (Id::Model(n as u8), MODEL_H)).collect();
-    models.push((Id::FindText, LOW));
-    if i.scan {
-        models.push((Id::Choice(Choice::Scan), 68.0));
-    }
-    let mut looks: Vec<_> =
-        Choice::ALL.iter().map(|c| (Id::Choice(*c), choice_h(*c, i.faces, 26.0))).collect();
-    looks.push((Id::Welcome, 38.0));
-    let mut backdrops = vec![(Id::Choice(Choice::Scheme), choice_h(Choice::Scheme, i.faces, 26.0))];
-    backdrops.extend(Backdrop::ALL.map(|b| (Id::Backdrop(b), TALL)));
-    let mut sections = vec![
-        (Section::Interface, looks),
-        (Section::Icons, vec![(Id::Consent, LOW)]),
-        (Section::Backdrop, backdrops),
-        (Section::Bars, Bars::ALL.map(|b| (Id::Bars(b), TALL)).to_vec()),
-        (
-            Section::Viewing,
-            vec![
-                (Id::Wheel, LOW),
-                (Id::Shades, LOW),
-                (Id::Rounded, LOW),
-                (Id::QuickDraw, LOW),
-                (Id::SiteIcons, LOW),
-                (Id::MapOn, LOW),
-                (Id::FaceNames, LOW),
-                (Id::IconSide, 62.0),
-            ],
-        ),
-        (Section::Video, vec![(Id::Autoplay, LOW), (Id::DefaultVolume, 62.0), (Id::Even, LOW)]),
-        (Section::Deleting, vec![(Id::AskDelete, LOW), (Id::ForGood, LOW)]),
-        (Section::Hidden, hidden),
-        (Section::Models, models),
-    ];
-    if i.stored {
-        sections.push((Section::Stored, vec![(Id::Stored, LOW)]));
-    }
-    let head = SPACE + SETTINGS_HEAD;
-    let rows = sections.iter().flat_map(|(_, rows)| rows).map(|(_, h)| h + SPACE);
-    // The last line stays at the bottom if there is more room than needed.
-    let all = rows.sum::<f32>() + sections.len() as f32 * head + 30.0;
-    let area = Rect::new(panel.x, panel.y + 46.0, panel.w, panel.h - 47.0);
-    l.settings_room = (all - area.h).max(0.0);
-    let top = area.y - i.settings_scroll.clamp(0.0, l.settings_room);
-    let mut y = top - SPACE;
-    for (section, rows) in sections {
-        let line = Rect::new(panel.x + 18.0, y + SPACE + 4.0, panel.w - 36.0, SETTINGS_HEAD - 6.0);
-        l.sections.push((section, line));
-        y += head;
-        for (id, h) in rows {
-            let row = Rect::new(panel.x + 14.0, y, panel.w - 28.0, h);
-            l.items.push(match id {
-                // Only its button reacts: nobody should bring a folder back by accident.
-                Id::Include(_) | Id::Stored => {
-                    (id, Rect::new(row.right() - 40.0, y + (h - 32.0) / 2.0, 32.0, 32.0))
-                }
-                _ => (id, row),
-            });
-            if let Id::Choice(choice) = id {
-                choices(l, choice, row, i.faces, 26.0);
-            }
-            y += h + SPACE;
-        }
-    }
-    let y = top + all.max(area.h) - 30.0;
-    l.items.push((Id::Credit, Rect::new(panel.right() - 144.0, y, 130.0, 24.0)));
-    l.settings = Some(area);
-}
-
-/// Height of a row about a network. Its name needs the whole width.
-const MODEL_H: f32 = 58.0;
-
 /// How many values of a choice are next to each other.
 const FACES_BESIDE: usize = 3;
 
@@ -1248,9 +1161,6 @@ fn choices(l: &mut Layout, choice: Choice, row: Rect, faces: u8, h: f32) {
 pub fn volume_track(row: Rect) -> Rect {
     Rect::new(row.x + 18.0, row.y + 30.0, row.w - 36.0, 26.0)
 }
-
-/// Height of a heading in the settings.
-const SETTINGS_HEAD: f32 = 28.0;
 
 /// All buttons on one bar on the picture, ending at `bottom`. What there is no
 /// room for can be found in the menu. The controls of a video are on the same
@@ -1481,18 +1391,12 @@ mod tests {
             has_image: true,
             count: 40,
             slides: true,
-            text: 1.0,
             filmstrip: true,
             film_h: FILM_H,
             film_length: Strip::even(40, FILM_H).length(),
             panel: true,
             panel_w: PANEL_W,
             panel_copy: true,
-            settings: false,
-            settings_scroll: 0.0,
-            excluded: 2,
-            stored: true,
-            scan: true,
             panel_text: false,
             busy: true,
             quick_draw: true,
@@ -1522,7 +1426,6 @@ mod tests {
             edit_w: 110.0,
             keep_w: 124.0,
             open_file_w: 160.0,
-            faces: 0b111111,
         }
     }
 
@@ -1603,26 +1506,6 @@ mod tests {
                     assert!(l.canvas.w > 200.0 && l.canvas.bottom() == 700.0);
                 }
             }
-        }
-    }
-
-    #[test]
-    fn settings_can_all_be_reached() {
-        for h in [MIN_H, 600.0, 2900.0] {
-            let i = Input { settings: true, ..input(1000.0, h) };
-            let l = layout(&i);
-            let area = l.settings.unwrap();
-            assert_eq!(l.settings_room == 0.0, h == 2900.0);
-            // What is scrolled away does not take clicks.
-            let single = |id| is_setting(id) && !matches!(id, Id::Choice(_));
-            for (id, r) in l.items.iter().filter(|(id, _)| single(*id)) {
-                let (x, y) = r.center();
-                assert_eq!(l.hit(x, y) == Some(*id), area.contains(x, y), "{id:?} in {h}");
-            }
-            let end = layout(&Input { settings_scroll: 9999.0, ..i });
-            let last = end.rect(Id::Credit).unwrap();
-            assert!(end.rect(Id::Exclude).unwrap().bottom() < last.y);
-            assert!(last.bottom() < end.panel.unwrap().bottom() - 2.0, "{last:?} in {h}");
         }
     }
 
@@ -1849,21 +1732,6 @@ mod tests {
             // These light up as a whole.
             let plate = *l.islands.iter().find(|i| i.right() == 1500.0 - EDGE).unwrap();
             assert_eq!(edge(plate, Id::Minimize), gap(Id::Minimize, Id::Maximize));
-        }
-    }
-
-    #[test]
-    fn choices_fit_into_their_row() {
-        for text in [0.9, 1.0, 1.3] {
-            let l = layout(&Input { settings: true, text, ..input(MIN_W, 1500.0) });
-            for choice in Choice::ALL {
-                let row = l.rect(Id::Choice(choice)).unwrap();
-                for id in choice.values(0b111111) {
-                    let r = l.rect(id).unwrap();
-                    assert!(r.x > row.x && r.right() < row.right() && r.bottom() < row.bottom());
-                    assert_eq!(l.hit(r.center().0, r.center().1), Some(id));
-                }
-            }
         }
     }
 

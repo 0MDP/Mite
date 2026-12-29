@@ -186,7 +186,7 @@ pub fn welcome(i: &WelcomeInput) -> Layout {
 }
 
 /// Large buttons next to each other. Returns where they end.
-fn tiles(l: &mut Layout, ids: &[Id], all: Rect) -> f32 {
+pub(super) fn tiles(l: &mut Layout, ids: &[Id], all: Rect) -> f32 {
     const APART: f32 = 10.0;
     let one = (all.w + APART) / ids.len() as f32;
     for (n, id) in ids.iter().enumerate() {

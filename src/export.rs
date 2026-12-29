@@ -203,6 +203,14 @@ pub fn flat(f: &IWICImagingFactory, plan: &Plan) -> Result<Pixels> {
     load(f, plan).map(|from| from.pixels)
 }
 
+/// The same, not larger than [`SHOWN`], and with the profile its colours need.
+pub fn proof(f: &IWICImagingFactory, plan: &Plan) -> Result<(Pixels, Option<Vec<u8>>)> {
+    let (w, h) = plan.size;
+    let side = usize::from(h > w);
+    let size = if w.max(h) > SHOWN { sized(plan.size, side, SHOWN) } else { plan.size };
+    load(f, &Plan { size, ..plan.clone() }).map(|from| (from.pixels, from.profile))
+}
+
 /// Pixels as a JPEG, for somebody who does not get the file itself.
 pub fn jpeg(
     f: &IWICImagingFactory,

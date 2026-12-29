@@ -52,6 +52,8 @@ pub enum About {
     Scanning(Pace),
     /// Whether to do without the icons by Icons8, and to delete them.
     NoIcons,
+    /// Whether everything in the settings is to be as it was at first.
+    Resetting,
     /// Whether to delete a network.
     Forgetting(Brain),
 }
@@ -81,6 +83,7 @@ impl Question {
             About::Scanning(_) => [s.later, s.scan_now],
             About::NoIcons => [s.go_back, s.without_them],
             About::Forgetting(_) => [s.cancel, s.delete_all],
+            About::Resetting => [s.cancel, s.reset_it],
             // "Cancel" could mean either of the two here.
             About::Discarding => [s.go_back, s.discard],
         }
@@ -179,6 +182,7 @@ impl App {
             About::Scanning(pace) => self.answer_scanning(yes.then_some(pace)),
             _ if !yes => {}
             About::NoIcons => self.answer_no_icons(),
+            About::Resetting => self.reset(),
             About::Forgetting(brain) => self.forget_model(brain),
             About::ForgettingTexts => self.forget_texts(false),
             About::Leaving => self.give_up_drawing(),

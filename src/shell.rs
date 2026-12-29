@@ -39,7 +39,10 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Shell::Common::{COMDLG_FILTERSPEC, ITEMIDLIST};
 use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, HICON, SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+};
 use windows::core::{
     GUID, HRESULT, HSTRING, Interface, PCWSTR, PWSTR, Ref, Result, factory, implement, w,
 };
@@ -482,10 +485,6 @@ pub fn edit(owner: HWND, path: &Path) -> bool {
 /// Only for addresses made here, never for something read from a file.
 pub fn open_link(owner: HWND, url: &str) -> bool {
     execute(owner, w!("open"), &HSTRING::from(url), &HSTRING::new())
-}
-
-pub fn print(owner: HWND, path: &Path) -> bool {
-    execute(owner, w!("print"), &hs(path), &HSTRING::new())
 }
 
 pub fn properties(owner: HWND, path: &Path) -> bool {
@@ -952,6 +951,17 @@ pub fn local_time(t: SystemTime) -> Option<[u16; 5]> {
         SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
     }
     Some([local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute])
+}
+
+/// Whether Windows is to animate what is inside of windows.
+pub fn wants_animations() -> bool {
+    let mut on = windows::core::BOOL::from(true);
+    let none = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
+    // SAFETY: the pointer is valid for the size this value has.
+    let known = unsafe {
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&raw mut on).cast()), none)
+    };
+    known.is_err() || on.as_bool()
 }
 
 #[cfg(test)]

@@ -117,6 +117,30 @@ impl Bars {
     }
 }
 
+/// Whether things move on the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Motion {
+    /// What Windows says.
+    System,
+    On,
+    Off,
+}
+
+impl Motion {
+    pub const ALL: [Self; 3] = [Self::System, Self::On, Self::Off];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// How many seconds a slideshow can stay at a picture.
+pub const SLIDES: [u8; 4] = [3, 5, 10, 20];
+
 /// Fonts to choose from. The first one is that of Windows; the others are there
 /// unless somebody has removed them.
 pub const FACES: [&str; 6] =
@@ -189,6 +213,13 @@ pub struct Settings {
     /// One can draw on a picture without opening the editor.
     pub quick_draw: bool,
     pub bars: Bars,
+    pub motion: Motion,
+    /// Seconds for each picture of a slideshow, one of `SLIDES`.
+    pub slide: u8,
+    /// Small pictures are enlarged until they fill the window.
+    pub enlarge: bool,
+    /// After the last picture of a folder comes the first one again.
+    pub endless: bool,
     pub filters: Filters,
     /// Folders whose path was typed, the last one first.
     pub recent: Vec<PathBuf>,
@@ -273,6 +304,10 @@ impl Default for Settings {
             rounded: true,
             quick_draw: false,
             bars: Bars::Islands,
+            motion: Motion::System,
+            slide: 5,
+            enlarge: true,
+            endless: false,
             filters: Filters::new(),
             recent: Vec::new(),
             excluded: Vec::new(),
@@ -364,6 +399,7 @@ impl Settings {
         take!(scheme, film_h, panel_w);
         take!(ask_delete, volume, autoplay, repeat, muted, wheel_leafs, glow, rounded);
         take!(quick_draw, bars, even, site_icons, face_names, for_good, asked_text, asked_search);
+        take!(motion, slide, enlarge, endless);
         take!(clever, find_text, scan, put_off, scan_on);
         // The window that is closed last decides where the next one opens.
         (all.window, all.maximized) = (self.window, self.maximized);
@@ -478,6 +514,16 @@ impl Settings {
                     let known = Bars::ALL.into_iter().find(|b| b.name() == value);
                     s.bars = known.unwrap_or(s.bars);
                 }
+                "animations" => {
+                    let known = Motion::ALL.into_iter().find(|m| m.name() == value);
+                    s.motion = known.unwrap_or(s.motion);
+                }
+                "slideshow" => {
+                    let known = value.parse().ok().filter(|v| SLIDES.contains(v));
+                    s.slide = known.unwrap_or(s.slide);
+                }
+                "enlarge" => s.enlarge = value == "1",
+                "endless" => s.endless = value == "1",
                 "wheel-leafs" => s.wheel_leafs = value == "1",
                 "exclude" | "recent" | "volume-of" => {}
                 _ if !key.is_empty() => s.others.push(format!("{key}={value}")),
@@ -544,6 +590,10 @@ impl Settings {
         out += &format!("rounded={}\n", u8::from(self.rounded));
         out += &format!("quick-draw={}\n", u8::from(self.quick_draw));
         out += &format!("bars={}\n", self.bars.name());
+        out += &format!("animations={}\n", self.motion.name());
+        out += &format!("slideshow={}\n", self.slide);
+        out += &format!("enlarge={}\n", u8::from(self.enlarge));
+        out += &format!("endless={}\n", u8::from(self.endless));
         out += &format!("wheel-leafs={}\n", u8::from(self.wheel_leafs));
         out += &format!("even-volume={}\n", u8::from(self.even));
         out += &format!("site-icons={}\n", u8::from(self.site_icons));
@@ -621,6 +671,10 @@ mod tests {
                 repeat: Repeat::All,
                 muted: true,
                 wheel_leafs: true,
+                motion: Motion::Off,
+                slide: 10,
+                enlarge: false,
+                endless: true,
                 glow: false,
                 rounded: false,
                 quick_draw: true,

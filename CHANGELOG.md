@@ -284,3 +284,27 @@
 - The button for quick drawing is off unless one switches it on.
 - The models have names that say what they are for.
 - Accent colours that could hardly be read on a light or a dark window are adjusted.
+- The settings take up the whole window. What they are about is on the left, and a
+  window in miniature shows at once what comes of a choice. `Ctrl+,` opens them, the
+  arrow keys lead from one topic to the next, `Esc` closes them.
+- New settings: animations (like Windows, on or off), how long a slideshow shows each
+  photo, whether small pictures are enlarged, whether the first photo follows the last
+  one, and a reset of all settings.
+- Animations: a photo grows out of its place in the gallery and goes back there, the
+  gallery fills up row by row, and photos slide to their new places when it is zoomed.
+  The way back to the top and to another date is a quick ride. Menus unfold, buttons and
+  switches light up and give way, sliders glide, the drawing tools slide out.
+- Messages drop in from above, show how long they are going to stay, and leave to the
+  right. The pointer keeps them there; the cross sends them away.
+- Photos are printed from a window of Mite's own. It shows the sheet as it will come
+  out, and has printer, paper, quality, orientation, copies, size and margins. Several
+  small photos share a sheet, and drawings are printed as well.
+- Going from the photos to people, look-alikes or the map moves the page over instead of
+  dissolving it. Opening a photo is quicker and livelier, and its shadow goes with it.
+- The gallery does not build itself up again when one comes back from a photo.
+- The back button of the mouse returns to the gallery one has come from, not always to
+  the folder above. The forward button goes the same way again.
+- Full screen and slideshows begin without a jump, while the background turns black.
+- The panel with recognised text looks like the information about a file: paragraphs on
+  plates, a tick on what was copied, and a light that runs over the photo meanwhile.
+- The editor moves, too: tools, cropping, turning, the history and before/after.

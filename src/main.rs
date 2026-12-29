@@ -31,11 +31,13 @@ mod loudness;
 mod map;
 mod meaning;
 mod model;
+mod motion;
 mod ocr;
 mod originals;
 mod paint;
 mod people;
 mod places;
+mod printing;
 mod remembered;
 mod rescue;
 mod scenery;
@@ -137,7 +139,9 @@ fn run(path: Option<PathBuf>, welcome: bool) -> Result<()> {
     let maximized = settings.maximized;
     // Until somebody has answered.
     let welcome = welcome || settings.icons.is_none() && !trace::enabled();
+    let motion = settings.motion;
     let mut app = app::App::new(loader, i18n::strings(settings.language), theme, settings);
+    app.set_motion(motion);
     app.expect(first);
     if welcome {
         app.start_welcome();

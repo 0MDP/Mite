@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use super::info::INFO_TOP;
 use super::{About, Action, App, Drag, Effect, Panel};
 use crate::codes::Code;
 use crate::fetch::Brain;
@@ -14,10 +15,13 @@ use crate::ocr::{Block, Reading, Slab, Spot};
 use crate::studio::{Page, Task};
 use crate::ui::{self, Id, Rect};
 
-/// Where the paragraphs begin in the panel, and what is between them.
-const TOP: f32 = 76.0;
-const BETWEEN: f32 = 14.0;
+/// What is between the paragraphs in the panel, which are on plates like the details of
+/// a file, and what is inside of a plate around the text.
+const BETWEEN: f32 = 8.0;
+const PAD: (f32, f32) = (13.0, 10.0);
 const LINE: f32 = 20.0;
+/// The line above a formula that tells what it is.
+const KIND: f32 = 18.0;
 /// How far the pointer may be from a code.
 const NEAR: f32 = 12.0;
 /// The card that tells where a code leads.
@@ -39,6 +43,8 @@ pub struct Passage {
     /// From the top of the first one.
     y: f32,
     pub lines: Vec<String>,
+    pub heading: bool,
+    pub formula: bool,
 }
 
 /// Breaks a text into lines of at most this width.
@@ -147,6 +153,12 @@ impl App {
         }
         self.text = read.map_or(TextScan::Failed, TextScan::Done);
         // The panel has buttons to copy it now.
+        self.relayout();
+    }
+
+    #[cfg(test)]
+    pub fn start_reading_for_test(&mut self) {
+        (self.panel, self.text) = (Some(Panel::Text), TextScan::Running);
         self.relayout();
     }
 
@@ -305,48 +317,83 @@ impl App {
         LINE * f32::from(self.text_scale) / 100.0
     }
 
+    /// What tells how much was found, above the paragraphs.
+    pub fn text_summary(&self) -> Rect {
+        let p = self.layout.panel.unwrap_or_default();
+        let h = 30.0 + 36.0 * f32::from(self.text_scale) / 100.0;
+        Rect::new(p.x + 14.0, p.y + INFO_TOP, p.w - 28.0, h)
+    }
+
+    /// Where the paragraphs are, and the lower end of which they are scrolled out of.
+    pub fn text_area(&self) -> Rect {
+        let p = self.layout.panel.unwrap_or_default();
+        let y = self.text_summary().bottom() + BETWEEN / 2.0;
+        Rect::new(p.x, y, p.w, (p.bottom() - y).max(0.0))
+    }
+
     /// Breaks the paragraphs into lines. `App::relayout` calls this.
     pub(super) fn arrange_passages(&mut self) {
-        let line = self.text_line();
         let (Some(p), Some(r)) = (self.layout.panel, self.reading()) else { return };
         if self.panel != Some(Panel::Text) {
             return;
         }
-        let measure = |s: &str| match &self.gfx {
-            Some(g) => g.text_width(s, Font::Body),
+        let measure = |s: &str, font: Font| match &self.gfx {
+            Some(g) => g.text_width(s, font),
             None => s.chars().count() as f32 * 7.0,
         };
         let mut y = 0.0;
         let one = |b: &Block| {
-            let lines = wrap(&b.text, p.w - 36.0, measure);
-            let passage = Passage { y, lines };
-            y += passage.lines.len() as f32 * line + BETWEEN;
+            let font = if b.rank > 0 { Font::Strong } else { Font::Body };
+            let lines = wrap(&b.text, p.w - 28.0 - 2.0 * PAD.0, |s| measure(s, font));
+            let passage = Passage { y, lines, heading: b.rank > 0, formula: b.formula };
+            y += self.passage_height(&passage) + BETWEEN;
             passage
         };
         self.passages = r.blocks.iter().map(one).collect();
         self.text_scroll = self.text_scroll.min(self.text_room());
     }
 
-    /// Where a paragraph is in the panel, and how high its lines are.
+    fn passage_height(&self, p: &Passage) -> f32 {
+        let kind = if p.formula { KIND } else { 0.0 };
+        kind + p.lines.len() as f32 * self.text_line() + 2.0 * PAD.1
+    }
+
+    /// The plate of a paragraph in the panel, and how high its lines are.
     pub fn passage_rect(&self, index: usize) -> (Rect, f32) {
-        let (p, line) = (self.layout.panel.unwrap_or_default(), self.text_line());
-        let (y, n) = self.passages.get(index).map_or((0.0, 0), |p| (p.y, p.lines.len()));
-        let y = p.y + TOP + BETWEEN / 2.0 + y - self.text_scroll;
-        (Rect::new(p.x + 10.0, y - 5.0, p.w - 20.0, n as f32 * line + 10.0), line)
+        let area = self.text_area();
+        let (y, h) = self.passages.get(index).map_or((0.0, 0.0), |p| (p.y, self.passage_height(p)));
+        let y = area.y + BETWEEN / 2.0 + y - self.text_scroll;
+        (Rect::new(area.x + 14.0, y, area.w - 28.0, h), self.text_line())
+    }
+
+    /// Where the lines of it begin.
+    pub fn passage_text(&self, index: usize) -> Rect {
+        let (r, _) = self.passage_rect(index);
+        let kind = if self.passages.get(index).is_some_and(|p| p.formula) { KIND } else { 0.0 };
+        let r = r.inset_xy(PAD.0, PAD.1);
+        Rect { y: r.y + kind, h: r.h - kind, ..r }
     }
 
     pub(super) fn block_in_panel(&self, x: f32, y: f32) -> Option<usize> {
-        if self.panel != Some(Panel::Text) || y < self.layout.panel?.y + TOP {
+        self.layout.panel?;
+        if self.panel != Some(Panel::Text) || y < self.text_area().y {
             return None;
         }
         (0..self.passages.len()).find(|i| self.passage_rect(*i).0.contains(x, y))
     }
 
+    /// Whether it is what one has picked, so that it was copied.
+    pub fn is_block_picked(&self, index: usize) -> bool {
+        let Some(r) = self.reading().filter(|_| self.picked.is_some()) else { return false };
+        r.blocks.get(index).is_some_and(|b| r.all_of(b.lines.clone()) == self.picked)
+    }
+
     /// How far the text in the panel can be scrolled.
     pub(super) fn passages_room(&self, h: f32) -> f32 {
         let last = self.passages.last();
-        let all = last.map_or(0.0, |p| p.y + p.lines.len() as f32 * self.text_line());
-        (all + TOP + BETWEEN + 12.0 - h).max(0.0)
+        let all = last.map_or(0.0, |p| p.y + self.passage_height(p));
+        let above = h - self.text_area().h;
+        (above + BETWEEN / 2.0 + all + 14.0 - h).max(0.0)
     }
 
     // ---- Codes ----
@@ -379,7 +426,7 @@ impl App {
     /// Those that are to be seen now.
     pub fn codes(&self) -> &[Code] {
         let busy = self.browsing || self.slideshow || self.board.open || self.editor.is_some();
-        if busy || self.export.is_some() {
+        if busy || self.export.is_some() || self.printing.is_some() {
             return &[];
         }
         match (self.reading(), &self.codes) {

@@ -433,6 +433,11 @@ impl Gallery {
         self.on_screen(self.cells[index])
     }
 
+    /// The same if there may be none: on a map, pictures have no cells.
+    pub fn cell_of(&self, index: usize) -> Option<Rect> {
+        self.cells.get(index).map(|r| self.on_screen(*r))
+    }
+
     pub fn folder(&self, index: usize) -> Rect {
         self.on_screen(self.folder_cells[index])
     }
@@ -447,19 +452,20 @@ impl Gallery {
         self.folder_heads.iter().map(head)
     }
 
+    /// All headings, with the files below them, and where they are.
+    pub fn all_headings(&self) -> impl Iterator<Item = (&Heading, Range<usize>, Rect)> + '_ {
+        let mut end = 0;
+        self.heads.iter().zip(&self.list.groups).map(move |(y, (h, n))| {
+            end += n;
+            let r = self.on_screen(Rect::new(PAD, *y, self.area.w - 2.0 * PAD, HEADING));
+            (h, end - n..end, r)
+        })
+    }
+
     /// Visible headings, with the files below them, and where they are on screen.
     pub fn headings(&self) -> impl Iterator<Item = (&Heading, Range<usize>, Rect)> + '_ {
         let a = self.area;
-        let mut end = 0;
-        self.heads
-            .iter()
-            .zip(&self.list.groups)
-            .map(move |(y, (h, n))| {
-                end += n;
-                let r = self.on_screen(Rect::new(PAD, *y, a.w - 2.0 * PAD, HEADING));
-                (h, end - n..end, r)
-            })
-            .filter(move |(_, _, r)| r.bottom() > a.y && r.y < a.bottom())
+        self.all_headings().filter(move |(_, _, r)| r.bottom() > a.y && r.y < a.bottom())
     }
 
     /// The heading of what fills the screen once it has left it, with the files below

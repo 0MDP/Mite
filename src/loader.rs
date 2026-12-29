@@ -25,6 +25,7 @@ use crate::map::source::{Got, Tiles};
 use crate::meaning::Pace;
 use crate::people;
 use crate::places::Places;
+use crate::printing;
 use crate::remembered;
 use crate::rescue::{self, Rescued};
 use crate::search::{self, Engine};
@@ -168,6 +169,7 @@ pub enum Done {
     Looked,
     /// From the connection with this number.
     Cast(u64, News),
+    Printing(printing::News),
     /// With the proportions of the files.
     Folder(PathBuf, Vec<Entry>, Vec<f32>),
     Inside(PathBuf, Vec<PathBuf>),
@@ -496,6 +498,16 @@ impl Loader {
             let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             cast::look(|device| s.finish(Done::Device(device)));
             s.finish(Done::Looked);
+        });
+    }
+
+    /// Asks the printers something, or prints. Some of them take their time.
+    pub fn printing(&self, task: printing::Task) {
+        let s = self.0.clone();
+        std::thread::spawn(move || {
+            // SAFETY: the thread keeps COM for its whole life.
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            s.finish(Done::Printing(printing::run(task)));
         });
     }
 

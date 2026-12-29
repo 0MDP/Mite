@@ -655,6 +655,15 @@ impl Gfx {
         }
     }
 
+    /// Ends a frame that nobody is to see: the next one takes its place.
+    pub fn discard(&self) {
+        // SAFETY: matches `begin`.
+        unsafe {
+            let _ = self.ctx.EndDraw(None, None);
+            self.ctx.SetTarget(None::<&ID2D1Image>);
+        }
+    }
+
     // The drawing methods below may only be called between `begin` and `end`.
 
     pub fn clear(&self, c: Color) {
@@ -994,6 +1003,29 @@ impl Gfx {
         }
     }
 
+    /// Draws something that is only partly there; what it consists of does not show
+    /// through each other. Must not contain frosted glass.
+    pub fn faint(&self, r: Rect, opacity: f32, draw: impl FnOnce()) {
+        if opacity >= 1.0 {
+            return draw();
+        }
+        let params = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: rect_f(r),
+            geometricMask: ManuallyDrop::new(None),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: opacity.max(0.0),
+            opacityBrush: ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        // SAFETY: push and pop are balanced.
+        unsafe {
+            self.ctx.PushLayer(&params, None::<&ID2D1Layer>);
+            draw();
+            self.ctx.PopLayer();
+        }
+    }
+
     fn gradient(
         &self,
         from: (f32, f32),
@@ -1073,6 +1105,68 @@ impl Gfx {
                 self.ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
             }
         }
+    }
+
+    /// Something in between of two states of the same part of the frame: `part` of
+    /// the way from the first one to the second one.
+    pub fn mix(&self, from: &(Rect, ID2D1Bitmap1), to: &(Rect, ID2D1Bitmap1), part: f32) {
+        self.mix_moved(from, to, (0.0, 0.0), part);
+    }
+
+    /// The same if the second one has yet to move by this much to its place.
+    pub fn mix_moved(
+        &self,
+        from: &(Rect, ID2D1Bitmap1),
+        to: &(Rect, ID2D1Bitmap1),
+        (dx, dy): (f32, f32),
+        part: f32,
+    ) {
+        let moved = (dx, dy) != (0.0, 0.0);
+        if moved {
+            self.put_back(from);
+        }
+        let at = Rect { x: to.0.x + dx, y: to.0.y + dy, ..to.0 };
+        // SAFETY: plain COM calls on live objects; the clip is popped, the blend mode
+        // is set back.
+        unsafe {
+            let near = D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+            let (Ok(a), Ok(b)) = (from.1.cast::<ID2D1Bitmap>(), to.1.cast::<ID2D1Bitmap>()) else {
+                return;
+            };
+            self.ctx.PushAxisAlignedClip(&rect_f(at.meet(from.0)), D2D1_ANTIALIAS_MODE_ALIASED);
+            self.ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+            self.ctx.DrawBitmap(&a, Some(&rect_f(from.0)), 1.0 - part, near, None, None);
+            self.ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
+            let how = if moved { D2D1_INTERPOLATION_MODE_LINEAR } else { near };
+            self.ctx.DrawBitmap(&b, Some(&rect_f(at)), part, how, None, None);
+            self.ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+            self.ctx.PopAxisAlignedClip();
+        }
+    }
+
+    /// Replaces what is in `area` by two views, each moved in its own way: `part` of the
+    /// second one, and the rest of the first.
+    pub fn cross(
+        &self,
+        area: Rect,
+        from: (&ID2D1Bitmap1, Rect),
+        to: (&ID2D1Bitmap1, Rect),
+        part: f32,
+    ) {
+        self.clipped(area, 0.0, || {
+            self.clear(rgba(0.0, 0.0, 0.0, 0.0));
+            // SAFETY: plain COM calls on live objects; the blend mode is set back.
+            unsafe {
+                self.ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
+                for ((bitmap, r), part) in [(from, 1.0 - part), (to, part)] {
+                    if part > 0.0 {
+                        let how = D2D1_INTERPOLATION_MODE_LINEAR;
+                        self.ctx.DrawBitmap(bitmap, Some(&rect_f(r)), part, how, None, None);
+                    }
+                }
+                self.ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+            }
+        });
     }
 
     /// A brush with the blurred contents of the frame in `r`, in place. Goes on
@@ -1261,6 +1355,11 @@ impl Gfx {
 
     /// Draws a bitmap into a rounded rectangle, cropped to fill it.
     pub fn picture_tile(&self, bitmap: &ID2D1Bitmap1, r: Rect, radius: f32) {
+        self.faint_tile(bitmap, r, radius, 1.0);
+    }
+
+    /// The same with an opacity.
+    pub fn faint_tile(&self, bitmap: &ID2D1Bitmap1, r: Rect, radius: f32, opacity: f32) {
         // SAFETY: plain COM calls on live objects.
         unsafe {
             let s = bitmap.GetSize();
@@ -1281,6 +1380,7 @@ impl Gfx {
             };
             if let Ok(brush) = self.ctx.CreateBitmapBrush(bitmap, Some(&props), None) {
                 brush.SetTransform(&matrix);
+                brush.SetOpacity(opacity);
                 self.ctx.FillRoundedRectangle(&rounded(r, radius), &brush);
             }
         }

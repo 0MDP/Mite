@@ -184,7 +184,8 @@ impl App {
         let snap = |v: f32| (v * self.scale).round() / self.scale;
         let center = (snap(r.x) + r.w / 2.0, snap(r.y) + r.h / 2.0);
         let size = (p.size.0 as f32, p.size.1 as f32);
-        Some(drawing::placement(size, self.orientation(), self.view.scale(), center))
+        let place = drawing::placement(size, self.orientation(), self.view.scale(), center);
+        Some(self.spun(center).map_or(place, |spun| place * spun))
     }
 
     /// What was drawn on the current picture.
@@ -409,6 +410,7 @@ impl App {
     /// Goes to such a picture, so that one sees what the question is about.
     fn show_drawing(&mut self, path: PathBuf) {
         self.end_export();
+        self.end_printing();
         if self.current.as_ref() == Some(&path) {
             if self.browsing {
                 self.back_to_picture();

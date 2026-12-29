@@ -508,6 +508,9 @@ impl App {
         if self.only == only || !self.browsing {
             return;
         }
+        self.keep_view(super::flow::TURN, None);
+        self.end_shift();
+        self.start_wave();
         let before = std::mem::replace(&mut self.only, only);
         if self.only.is_above(&before) {
             self.ahead.push(before);
@@ -515,6 +518,7 @@ impl App {
             self.ahead.pop();
         } else {
             self.ahead.clear();
+            self.onward.clear();
         }
         self.end_search();
         self.person = None;

@@ -1,8 +1,8 @@
 //! Windows in miniature, which show what comes of the choices in the window that
-//! welcomes people. The large one has the layout of a real window.
+//! welcomes people and in the settings. The large one has the layout of a real window.
 
 use super::*;
-use crate::app::{SAMPLE_BYTES, SAMPLE_SIZE, Welcome};
+use crate::app::{SAMPLE_BYTES, SAMPLE_SIZE};
 use crate::ui::{Layout, PLATE_H};
 
 /// What a window in miniature looks like.
@@ -49,32 +49,33 @@ impl App {
     }
 
     /// The large one.
-    pub(super) fn sample_window(&self, g: &Gfx, w: &Welcome, r: Rect, look: Look, shows: Shows) {
-        let wide = if shows == Shows::Facts { (r.w * w.zoom).max(620.0) } else { WIDE };
+    pub(super) fn sample_window(&self, g: &Gfx, r: Rect, look: Look, shows: Shows) {
+        let zoom = self.welcome.as_ref().map_or(1.0, |w| w.zoom);
+        let wide = if shows == Shows::Facts { (r.w * zoom).max(620.0) } else { WIDE };
         self.shrunk(g, r, wide, 12.0, look, |v| {
             let l = ui::layout(&self.sample_input(g, v, look.bars, shows));
             if shows == Shows::Gallery {
-                self.gallery_sample(g, w, &l);
+                self.gallery_sample(g, &l);
             } else {
-                self.photo_sample(g, w, &l);
+                self.photo_sample(g, &l);
             }
             self.sample_buttons(g, &l, look);
         });
     }
 
     /// A small one.
-    pub(super) fn miniature(&self, g: &Gfx, w: &Welcome, r: Rect, look: Look) {
-        self.shrunk(g, r, NARROW, 18.0, look, |v| self.simple_sample(g, w, v, look));
+    pub(super) fn miniature(&self, g: &Gfx, r: Rect, look: Look) {
+        self.shrunk(g, r, NARROW, 18.0, look, |v| self.simple_sample(g, v, look));
     }
 
     /// The left half of it is light, the other one dark.
-    pub(super) fn both_miniatures(&self, g: &Gfx, w: &Welcome, r: Rect, look: Look) {
+    pub(super) fn both_miniatures(&self, g: &Gfx, r: Rect, look: Look) {
         for (n, dark) in [false, true].into_iter().enumerate() {
             let half = Rect { x: r.x + n as f32 * r.w / 2.0, w: r.w / 2.0, ..r };
             // What is around it belongs to it, too.
             let around = Rect { y: r.y - 8.0, h: r.h + 16.0, ..half };
             let look = Look { theme: Theme { dark, ..look.theme }, ..look };
-            g.clipped(around, 0.0, || self.miniature(g, w, r, look));
+            g.clipped(around, 0.0, || self.miniature(g, r, look));
         }
     }
 
@@ -109,7 +110,6 @@ impl App {
             has_image: !gallery,
             count: 40,
             slides: true,
-            text: f32::from(self.text_scale) / 100.0,
             filmstrip: true,
             film_h: ui::FILM_H,
             film_length: 0.0,
@@ -117,11 +117,6 @@ impl App {
             panel_w: ui::PANEL_W,
             panel_copy: true,
             panel_text: false,
-            settings: false,
-            settings_scroll: 0.0,
-            excluded: 0,
-            stored: false,
-            scan: false,
             busy: false,
             quick_draw: self.quick_draw,
             fullscreen: false,
@@ -150,7 +145,6 @@ impl App {
             edit_w: label(s.edit, 48.0),
             keep_w: 0.0,
             open_file_w: 0.0,
-            faces: self.faces,
         }
     }
 
@@ -261,9 +255,9 @@ impl App {
     }
 
     /// An open picture, everything but the buttons.
-    fn photo_sample(&self, g: &Gfx, w: &Welcome, l: &Layout) {
+    fn photo_sample(&self, g: &Gfx, l: &Layout) {
         let (t, s) = (&self.theme, self.s);
-        let Some(first) = w.photos.first() else { return };
+        let Some(first) = self.samples.photos.first() else { return };
         let room = l.canvas;
         let wide = room.w.min(room.h * 1.5);
         let ((cx, cy), high) = (room.center(), wide / 1.5);
@@ -306,7 +300,7 @@ impl App {
                 let open = n == count / 2;
                 // There are five that look different from the open one.
                 let i = if open { 0 } else { 1 + (n + 2) % 5 };
-                if let Some(photo) = w.photos.get(i) {
+                if let Some(photo) = self.samples.photos.get(i) {
                     g.picture_tile(photo, at, TILE_RADIUS);
                 }
                 if open {
@@ -333,12 +327,12 @@ impl App {
                 }
             }
             let info = Self::arrange_info(Some(g), self.sample_info(), panel, 0.0);
-            self.info_blocks(g, panel, &info, w.tones.as_ref(), None);
+            self.info_blocks(g, panel, &info, self.samples.tones.as_ref(), None);
         }
     }
 
     /// A gallery, everything but its buttons.
-    fn gallery_sample(&self, g: &Gfx, w: &Welcome, l: &Layout) {
+    fn gallery_sample(&self, g: &Gfx, l: &Layout) {
         let (t, s) = (&self.theme, self.s);
         self.plate(g, l.path, 0.0);
         let path = Rect { x: l.path.x + 14.0, w: l.path.w - 40.0, ..l.path };
@@ -362,7 +356,8 @@ impl App {
             }
         }
         // Lights up as soon as there is going to be a network for it.
-        let wanted = |b: Brain| self.models[b as usize] || w.ahead[b as usize];
+        let ahead = self.welcome.as_ref().map(|w| w.ahead).unwrap_or_default();
+        let wanted = |b: Brain| self.models[b as usize] || ahead[b as usize];
         if let Some(r) = l.rect(Id::Clever) {
             let on = wanted(Brain::Search);
             let c = if on { t.accent(1.0) } else { t.text() };
@@ -394,7 +389,7 @@ impl App {
         const SHAPES: [f32; 9] = [1.5, 0.75, 1.78, 1.33, 1.0, 1.5, 0.8, 1.6, 1.33];
         let area = Rect::new(l.canvas.x + PAD, l.canvas.y + 6.0, l.canvas.w - 2.0 * PAD, 0.0);
         let (mut y, mut next) = (area.y, 0);
-        while y < l.canvas.bottom() && w.photos.len() > 1 {
+        while y < l.canvas.bottom() && self.samples.photos.len() > 1 {
             let mut row = Vec::new();
             while row.iter().sum::<f32>() * HIGH < area.w - GAP * row.len() as f32 {
                 row.push(SHAPES[(next + row.len()) % SHAPES.len()]);
@@ -405,7 +400,11 @@ impl App {
             for shape in row {
                 let tile = Rect::new(x, y, shape * high, high);
                 // The first one is much larger than it would have to be here.
-                g.picture_tile(&w.photos[1 + next % (w.photos.len() - 1)], tile, TILE_RADIUS);
+                g.picture_tile(
+                    &self.samples.photos[1 + next % (self.samples.photos.len() - 1)],
+                    tile,
+                    TILE_RADIUS,
+                );
                 x = tile.right() + GAP;
                 next += 1;
             }
@@ -435,7 +434,7 @@ impl App {
     }
 
     /// Just enough to recognize a window with a picture in it.
-    fn simple_sample(&self, g: &Gfx, w: &Welcome, v: Rect, look: Look) {
+    fn simple_sample(&self, g: &Gfx, v: Rect, look: Look) {
         let t = &look.theme;
         let wide = |count: usize| count as f32 * 38.0 + 2.0;
         let icons = |x: f32, y: f32, all: &[Symbol]| {
@@ -477,7 +476,7 @@ impl App {
         if self.shades {
             g.shadow(photo, SHADOW, t.shadow(0.75));
         }
-        if let Some(first) = w.photos.first() {
+        if let Some(first) = self.samples.photos.first() {
             let radius = if self.rounded { 2.0 * PHOTO_RADIUS } else { 0.0 };
             g.picture_tile(first, photo, radius);
         }

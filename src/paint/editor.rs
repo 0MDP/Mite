@@ -3,10 +3,12 @@
 use std::f32::consts::{PI, TAU};
 
 use super::*;
+use crate::app::flow::{Card, Key, Marked};
 use crate::app::{Control, EditCursor, Editor, Hold, Notice};
 use crate::drawing::{self, Stroke};
 use crate::edit::{Cover, Look};
 use crate::fetch::Brain;
+use crate::motion::{SMOOTH, ease};
 use crate::studio::Subject;
 use crate::ui::{EditLayout, Room};
 
@@ -17,7 +19,7 @@ fn moved(m: &Matrix3x2, (x, y): Point) -> Point {
 }
 
 /// Lines of text no wider than this.
-fn wrapped(g: &Gfx, text: &str, font: Font, width: f32) -> Vec<String> {
+pub(super) fn wrapped(g: &Gfx, text: &str, font: Font, width: f32) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for word in text.split(' ') {
         if let Some(line) = lines.last_mut() {
@@ -35,7 +37,11 @@ fn wrapped(g: &Gfx, text: &str, font: Font, width: f32) -> Vec<String> {
 impl App {
     pub(super) fn editor(&self, g: &Gfx) {
         let Some(e) = &self.editor else { return };
+        // While it flies, its shadow is below it, and it turns without one.
+        let flies = self.flow.hidden.as_ref() == Some(&e.path);
         if self.shades
+            && !flies
+            && !self.is_spinning()
             && let Some(stage) = self.edit_stage()
         {
             let r = e.view.image_rect(&stage).meet(self.layout.canvas);
@@ -53,30 +59,50 @@ impl App {
         self.step_button(g, Id::EditRedo, Symbol::Redo, e.step + 1 < e.steps.len());
         self.icon_button(g, Id::EditPanel, Symbol::History, e.panel);
 
-        self.edited_picture(g, e);
-        self.rooms(g, e);
-        self.icon_button(g, Id::Compare, Symbol::Compare, e.curtain.is_some());
-        let Some(l) = &self.layout.edit else { return };
-        self.card(g, l.card);
-        if l.offer.is_some() {
-            self.offer_card(g);
-        } else {
-            self.sets(g, l);
-            for (n, c) in self.controls().into_iter().enumerate() {
-                self.control(g, e, Id::Cell(n as u8), c);
-            }
-            self.ruler(g);
-            if let Some(r) = l.note {
-                let c = self.theme.ink(if self.theme.dark { 0.45 } else { 0.5 });
-                g.text(self.scale_note(), Font::Caption, r, Align::Center, c);
-            }
+        if !flies {
+            self.edited_picture(g, e);
         }
+        let Some(l) = &self.layout.edit else { return };
+        // If there is more room or less, everything glides to its new middle.
+        let middle = l.rooms.center().0;
+        let by = self.flow.motion.follow(Key::Middle, middle, SMOOTH) - middle;
+        self.rooms(g, e, l.rooms, by);
+        let end = self.flow.motion.follow(Key::Width, l.card.right(), SMOOTH);
+        let card = Rect { w: end - l.card.x, ..l.card };
+        self.card(g, card);
+        let part = self.opened(Card::Room(e.room));
+        self.arriving(g, card.inset(1.0), (46.0 * e.way, 0.0), part, || {
+            g.within(&Matrix3x2::translation(by, 0.0), || self.room(g, e, l));
+        });
         if let Some(r) = l.panel {
-            self.card(g, r);
-            let head = Rect::new(r.x + 18.0, r.y + 6.0, r.w - 36.0, 36.0);
-            g.text(self.s.edits, Font::Title, head, Align::Left, self.theme.text());
-            self.histogram(g, e, l.histogram);
-            self.history(g, e, l);
+            let part = self.opened(Card::Steps);
+            self.blended(g, r.inset(-1.0), part, || {
+                let aside = Matrix3x2::translation(34.0 * (1.0 - part), 0.0);
+                g.within(&aside, || {
+                    self.card(g, r);
+                    let head = Rect::new(r.x + 18.0, r.y + 6.0, r.w - 36.0, 36.0);
+                    g.text(self.s.edits, Font::Title, head, Align::Left, self.theme.text());
+                    self.histogram(g, e, l.histogram);
+                    self.history(g, e, l);
+                });
+            });
+            self.keep_card(g, Card::Steps, r, CARD_RADIUS, None);
+        }
+    }
+
+    /// What can be changed in the current room.
+    fn room(&self, g: &Gfx, e: &Editor, l: &EditLayout) {
+        if l.offer.is_some() {
+            return self.offer_card(g);
+        }
+        self.sets(g, l);
+        for (n, c) in self.controls().into_iter().enumerate() {
+            self.control(g, e, Id::Cell(n as u8), c);
+        }
+        self.ruler(g, e);
+        if let Some(r) = l.note {
+            let c = self.theme.ink(if self.theme.dark { 0.45 } else { 0.5 });
+            g.text(self.scale_note(), Font::Caption, r, Align::Center, c);
         }
     }
 
@@ -130,13 +156,26 @@ impl App {
         if e.busy.is_some() {
             self.shimmer(g, shown, radius, e.busy_since.elapsed().as_secs_f32());
         }
+        let curtain = self.curtain_shown(e, shown);
         let original = e.held.then_some(e.before.as_ref()).flatten();
-        g.clipped(shown, radius, || {
-            if e.recipe.is_transparent() && original.is_none() {
+        // On its way around, it needs more room.
+        let (hole, radius) = if self.is_spinning() { (area, 0.0) } else { (shown, radius) };
+        g.clipped(hole, radius, || {
+            let clear = e.recipe.is_transparent() && original.is_none();
+            if clear && !self.is_spinning() {
                 self.squares(g, shown);
             }
             match original.or(e.now.as_ref()).or(e.before.as_ref()) {
-                Some(t) => self.texture(g, &t.bitmap, e.size, &place),
+                Some(t) => {
+                    // What it was like before gives way to it.
+                    let fading = e.fading.as_ref().filter(|_| original.is_none());
+                    let part = fading.map_or(1.0, |(_, t)| ease(*t));
+                    if let Some((old, _)) = fading {
+                        let left = if clear { 1.0 - part } else { 1.0 };
+                        self.texture(g, &old.bitmap, e.size, &place, left);
+                    }
+                    self.texture(g, &t.bitmap, e.size, &place, part);
+                }
                 None => self.not_yet(g, &place),
             }
             if !e.held {
@@ -150,9 +189,9 @@ impl App {
                 }
                 g.transform(&Matrix3x2::identity());
             }
-            if let (Some(x), Some(before)) = (self.curtain_at(), &e.before) {
+            if let (Some(x), Some(before)) = (curtain, &e.before) {
                 let left = Rect { w: (x - shown.x).max(0.0), ..shown };
-                g.clipped(left, 0.0, || self.texture(g, &before.bitmap, e.size, &place));
+                g.clipped(left, 0.0, || self.texture(g, &before.bitmap, e.size, &place, 1.0));
             }
         });
         match e.room {
@@ -161,9 +200,21 @@ impl App {
             Room::Hide => self.covers(g, e, &place, shown),
             _ => {}
         }
-        self.curtain(g, shown);
+        if let Some(x) = curtain {
+            self.curtain(g, shown, x);
+        }
         self.edit_pointer(g);
         self.hint(g, e);
+    }
+
+    /// Where before and after meet: comes in from the left, and goes back there.
+    fn curtain_shown(&self, e: &Editor, shown: Rect) -> Option<f32> {
+        let to = e.curtain.unwrap_or(0.0);
+        let at = match self.drag_of_editor() {
+            Some(Hold::Curtain) => self.flow.motion.set(Key::Curtain, to),
+            _ => self.flow.motion.follow(Key::Curtain, to, SMOOTH),
+        };
+        (e.curtain.is_some() || at > 0.004).then_some(shown.x + shown.w * at)
     }
 
     /// Light of changing colours that runs around the picture as long as something
@@ -234,7 +285,14 @@ impl App {
         }
     }
 
-    fn texture(&self, g: &Gfx, bitmap: &ID2D1Bitmap1, size: (u32, u32), m: &Matrix3x2) {
+    fn texture(
+        &self,
+        g: &Gfx,
+        bitmap: &ID2D1Bitmap1,
+        size: (u32, u32),
+        m: &Matrix3x2,
+        opacity: f32,
+    ) {
         let (w, h) = (size.0 as f32, size.1 as f32);
         let scale = (m.m11 * m.m22 - m.m12 * m.m21).abs().sqrt() * self.scale;
         // SAFETY: plain COM call on a live object.
@@ -251,7 +309,7 @@ impl App {
         if let Ok(bitmap) = bitmap.cast::<ID2D1Bitmap>() {
             let to = rect_f(Rect::new(0.0, 0.0, w, h));
             // SAFETY: plain COM call on live objects, inside a frame.
-            unsafe { g.ctx.DrawBitmap(&bitmap, Some(&to), 1.0, mode, None, None) };
+            unsafe { g.ctx.DrawBitmap(&bitmap, Some(&to), opacity, mode, None, None) };
         }
         g.transform(&Matrix3x2::identity());
     }
@@ -262,7 +320,7 @@ impl App {
         let size = (p.size.0 as f32, p.size.1 as f32);
         let middle = (e.size.0 as f32 / 2.0, e.size.1 as f32 / 2.0);
         let upright = drawing::placement(size, p.orientation, 1.0, middle);
-        self.texture(g, &p.texture.bitmap, p.size, &(upright * *place));
+        self.texture(g, &p.texture.bitmap, p.size, &(upright * *place), 1.0);
     }
 
     /// Stands for nothing being there.
@@ -280,8 +338,25 @@ impl App {
     }
 
     fn crop(&self, g: &Gfx, e: &Editor, all: Rect) {
-        let Some(c) = self.crop_on_screen() else { return };
-        let shade = rgba(0.0, 0.0, 0.0, 0.58);
+        let Some(stage) = self.edit_stage() else { return };
+        // The frame is there once the picture has been turned, and glides to where it
+        // belongs unless one holds it.
+        let there = self.near(Id::Ruler, !self.is_spinning());
+        let k = if self.is_spinning() { 0.0 } else { there.min(self.opened(Card::Room(e.room))) };
+        let c = e.recipe.geometry.crop;
+        let still = self.is_spinning() || self.drag_of_editor().is_some();
+        let side = |n: u8, to: f32| match still {
+            true => self.flow.motion.set(Key::Frame(n), to),
+            false => self.flow.motion.follow(Key::Frame(n), to, SMOOTH),
+        };
+        let (x, y) = (side(0, c.x), side(1, c.y));
+        let (right, bottom) = (side(2, c.right()), side(3, c.bottom()));
+        let r = e.view.image_rect(&stage);
+        let c = Rect::new(r.x + x * r.w, r.y + y * r.h, (right - x) * r.w, (bottom - y) * r.h);
+        if k <= 0.0 {
+            return;
+        }
+        let shade = rgba(0.0, 0.0, 0.0, 0.58 * k);
         let inside = c.meet(all);
         g.clipped(all, 0.0, || {
             g.fill(Rect::new(all.x, all.y, all.w, inside.y - all.y), 0.0, shade);
@@ -291,7 +366,7 @@ impl App {
             let right = all.right() - inside.right();
             g.fill(Rect::new(inside.right(), inside.y, right, inside.h), 0.0, shade);
         });
-        let white = |a| rgba(1.0, 1.0, 1.0, a);
+        let white = |a| rgba(1.0, 1.0, 1.0, a * k);
         let line = |r: Rect, a| g.fill(r, 0.0, white(a));
         let held = match self.drag_of_editor() {
             Some(Hold::Ruler { .. }) => 9,
@@ -311,7 +386,7 @@ impl App {
             for (y, sy) in [(c.y, 1.0), (c.bottom(), -1.0)] {
                 let (x, y) = (x - 1.5 * sx, y - 1.5 * sy);
                 let corner = [(x + long * sx, y), (x, y), (x, y + long * sy)];
-                g.lines(&corner, 5.0, rgba(0.0, 0.0, 0.0, 0.35));
+                g.lines(&corner, 5.0, rgba(0.0, 0.0, 0.0, 0.35 * k));
                 g.lines(&corner, 3.4, white(1.0));
             }
         }
@@ -364,8 +439,7 @@ impl App {
         });
     }
 
-    fn curtain(&self, g: &Gfx, shown: Rect) {
-        let Some(x) = self.curtain_at() else { return };
+    fn curtain(&self, g: &Gfx, shown: Rect, x: f32) {
         let white = rgba(1.0, 1.0, 1.0, 0.95);
         g.fill(Rect::new(x - 2.0, shown.y, 4.0, shown.h), 0.0, rgba(0.0, 0.0, 0.0, 0.22));
         g.fill(Rect::new(x - 1.0, shown.y, 2.0, shown.h), 0.0, white);
@@ -421,20 +495,45 @@ impl App {
 
     // ---- What one can do ----
 
-    fn rooms(&self, g: &Gfx, e: &Editor) {
+    /// The buttons make room for the name of the one that is on, whose mark glides from
+    /// one to the next. All of it moves by this much to its place.
+    fn rooms(&self, g: &Gfx, e: &Editor, plate: Rect, by: f32) {
+        let (t, motion) = (&self.theme, &self.flow.motion);
+        let (middle, y) = (plate.center().0, plate.center().1);
+        let w = motion.follow(Key::Wide(Id::Canvas), plate.w, SMOOTH);
+        let place = |id: Id, r: Rect| {
+            let x = motion.follow(Key::Place(id), r.x - middle, SMOOTH) + middle + by;
+            Rect { x, w: motion.follow(Key::Wide(id), r.w, SMOOTH), ..r }
+        };
+        self.plate(g, Rect { x: middle + by - w / 2.0, w, ..plate }, 0.0);
+        if let Some(r) = self.layout.rect(Id::Room(e.room)) {
+            let r = Rect { x: r.x + by, ..r }.inset(2.0);
+            self.mark(g, Marked::Room, r, false, middle + by);
+        }
         for room in Room::ALL {
             let id = Id::Room(room);
-            let Some(r) = self.layout.rect(id) else { continue };
-            let on = e.room == room;
-            let symbol = Self::room_symbol(room);
-            let c = self.button(g, id, r, on);
-            if on {
-                g.symbol(symbol, SYMBOL, Rect::new(r.x + 8.0, r.y, 24.0, r.h), c);
-                let label = Rect::new(r.x + 38.0, r.y, r.w - 42.0, r.h);
-                g.text(self.room_name(room), Font::Body, label, Align::Left, c);
-            } else {
-                g.symbol(symbol, SYMBOL, r, c);
+            let Some(r) = self.layout.rect(id).map(|r| place(id, r)) else { continue };
+            let part = self.near(id, e.room == room);
+            g.fill(r.inset(2.0), STATE_RADIUS, t.ink(0.08 * self.glow_of(id) * (1.0 - part)));
+            let c = blend(t.text(), t.accent(1.0), part);
+            let icon = Rect::new(r.x + 8.0, r.y, 24.0, r.h);
+            self.live(g, id, icon, || g.symbol(Self::room_symbol(room), SYMBOL, icon, c));
+            if part > 0.02 && r.w > 46.0 {
+                let label = Rect::new(r.x + 38.0, r.y, r.w - 38.0, r.h);
+                let name = Rect { w: label.w + 200.0, ..label };
+                let c = Color { a: c.a * part * part, ..c };
+                g.clipped(label, 0.0, || {
+                    g.text(self.room_name(room), Font::Body, name, Align::Left, c);
+                });
             }
+        }
+        let line = self.layout.lines.iter().find(|r| plate.contains(r.center().0, y));
+        if let Some(line) = line {
+            self.dividers(g, &[place(Id::Ruler, *line)]);
+        }
+        if let Some(r) = self.layout.rect(Id::Compare).map(|r| place(Id::Compare, r)) {
+            let c = self.button(g, Id::Compare, r, e.curtain.is_some());
+            self.live(g, Id::Compare, r, || g.symbol(Symbol::Compare, SYMBOL, r, c));
         }
     }
 
@@ -460,8 +559,9 @@ impl App {
             let (at, radius) = (r.center(), 9.5 + 1.2 * glow);
             g.circle(at, radius, t.ink(0.28));
             g.circle(at, radius - 1.0, rgba(red, green, blue, 1.0));
-            if chosen {
-                g.ring(at, 12.8, 1.8, t.accent(1.0));
+            let on = self.on_part(id, chosen);
+            if on > 0.0 {
+                g.ring(at, 10.0 + 2.8 * on, 1.8, t.accent(on));
             }
             return;
         }
@@ -495,6 +595,7 @@ impl App {
                 let track = Rect::new(r.center().0 - 15.0, r.bottom() - 10.0, 30.0, 2.0);
                 g.fill(track, 1.0, t.ink(0.12));
                 let from: f32 = if c == Control::Borrow { 0.0 } else { 0.5 };
+                let v = self.level(id, v);
                 let to = if from > 0.0 { 0.5 + v / 2.0 } else { v };
                 let (x, w) = (track.x + from.min(to) * track.w, (to - from).abs() * track.w);
                 g.fill(Rect { x, w, ..track }, 1.0, t.accent(1.0));
@@ -519,11 +620,19 @@ impl App {
                     Control::Find(Subject::Faces) => Symbol::Face,
                     _ => Symbol::ScanText,
                 };
-                g.symbol(symbol, 20.0, above, ink);
+                self.live(g, id, above, || g.symbol(symbol, 20.0, above, ink));
             }
         }
         let label = Rect::new(r.x + 2.0, r.y + 32.0, r.w - 4.0, 18.0);
         g.text(&name, Font::Caption, label, Align::Center, if chosen { ink } else { t.dim() });
+    }
+
+    /// Glides there, unless one holds the scale.
+    fn level(&self, id: Id, to: f32) -> f32 {
+        match self.drag_of_editor() {
+            Some(Hold::Ruler { .. }) => self.flow.motion.set(Key::Level(id), to),
+            _ => self.flow.motion.follow(Key::Level(id), to, SMOOTH),
+        }
     }
 
     /// Like the pictures of the filmstrip.
@@ -541,25 +650,28 @@ impl App {
         let t = &self.theme;
         let picture = Rect::new(r.x + 5.0, r.y + 2.0, r.w - 10.0, r.h - 22.0);
         let n = Look::ALL.iter().position(|l| *l == look).unwrap_or(0);
+        let on = self.on_part(id, chosen);
         g.fill(picture, 5.0, t.ink(0.07));
         if let Some(texture) = e.looks.get(n) {
             g.picture_tile(&texture.bitmap, picture, 5.0);
         }
         let glow = self.glow_of(id);
-        if chosen {
-            g.stroke(picture.inset(-2.5), 7.0, 2.0, t.accent(1.0));
-        } else if glow > 0.0 {
-            g.stroke(picture.inset(-2.5), 7.0, 2.0, t.ink(0.75 * glow));
-        }
+        let ring = picture.inset(-2.5 * on.max(glow));
+        g.stroke(ring, 7.0, 2.0, t.ink(0.75 * glow * (1.0 - on)));
+        g.stroke(ring, 7.0, 2.0, t.accent(on));
         let label = Rect::new(r.x, r.bottom() - 17.0, r.w, 17.0);
         let c = if chosen { t.accent(1.0) } else { t.dim() };
         g.text(name, Font::Caption, label, Align::Center, c);
     }
 
     /// The scale that is turned below a mark, like the ring of a lens.
-    fn ruler(&self, g: &Gfx) {
-        let (Some(r), Some(scale)) = (self.layout.rect(Id::Ruler), self.scale_now()) else {
+    fn ruler(&self, g: &Gfx, e: &Editor) {
+        let (Some(r), Some(mut scale)) = (self.layout.rect(Id::Ruler), self.scale_now()) else {
             return;
+        };
+        scale.value = match self.drag_of_editor() {
+            Some(Hold::Ruler { .. }) => self.flow.motion.set(Key::Scale(e.room), scale.value),
+            _ => self.flow.motion.follow(Key::Scale(e.room), scale.value, SMOOTH),
         };
         let t = &self.theme;
         let half = r.w / 2.0;
@@ -662,7 +774,12 @@ impl App {
         let t = &self.theme;
         let head = l.past_head.inset_xy(2.0, 0.0);
         g.text(self.s.history, Font::Caption, head, Align::Left, t.dim());
-        self.block(g, l.past);
+        let h = self.flow.motion.follow(Key::Wide(Id::EditPanel), l.past.h, SMOOTH);
+        self.block(g, Rect { h, ..l.past });
+        let current = self.layout.rect(Id::Past(e.step as u8));
+        if let Some(r) = current {
+            self.mark(g, Marked::Step, r.inset(3.0), true, l.past.y);
+        }
         for (n, step) in e.steps.iter().enumerate() {
             let id = Id::Past(n as u8);
             let Some(r) = self.layout.rect(id) else { continue };
@@ -670,12 +787,19 @@ impl App {
                 g.fill(Rect::new(r.x + 13.0, r.y, r.w - 26.0, 1.0), 0.0, t.faint());
             }
             let now = n == e.step;
-            let c = self.button_in(g, id, r.inset(3.0), now, inner(CARD_RADIUS, 3.0));
+            let shown = self.flow.motion.from(Key::Near(id), 0.0, 1.0, SMOOTH).clamp(0.0, 1.0);
+            let on = self.on_part(id, now);
+            let glow = self.glow_of(id) * (1.0 - on);
+            g.fill(r.inset(3.0), STATE_RADIUS, t.ink(0.08 * glow));
+            let c = blend(t.text(), t.accent(1.0), on);
+            // A new one comes in from the side.
+            let r = Rect { x: r.x + 18.0 * (1.0 - shown), ..r };
             // What was taken back can still be had again.
             let (c, dim) = match n > e.step {
                 true => (t.ink(0.36), t.ink(0.30)),
                 false => (c, if now { c } else { t.dim() }),
             };
+            let [c, dim] = [c, dim].map(|c| Color { a: c.a * shown, ..c });
             let symbol = step.room.map_or(Symbol::Filmstrip, Self::room_symbol);
             g.symbol(symbol, SYMBOL, Rect::new(r.x + 9.0, r.y, 28.0, r.h), c);
             let row = Rect::new(r.x + 46.0, r.y, r.w - 59.0, r.h);
@@ -689,7 +813,7 @@ impl App {
     }
 
     /// As much of a text as fits.
-    fn cut_to(&self, g: &Gfx, text: &str, font: Font, width: f32) -> String {
+    pub(super) fn cut_to(&self, g: &Gfx, text: &str, font: Font, width: f32) -> String {
         if g.text_width(text, font) <= width {
             return text.to_owned();
         }
@@ -708,6 +832,16 @@ impl App {
     /// Tells how far a download is, or how it ended.
     pub(super) fn notice_card(&self, g: &Gfx) {
         let (Some(r), Some(n)) = (self.layout.rect(Id::Notice), self.notice()) else { return };
+        let part = self.flow.motion.from(Key::Card(Card::Notice), 0.0, 1.0, LIVELY);
+        // From above, where all messages come from.
+        let down = Matrix3x2::translation(0.0, -46.0 * (1.0 - part));
+        self.blended(g, r.inset(-52.0), between(part, 0.0, 0.7), || {
+            g.within(&down, || self.notice_in(g, r, n));
+        });
+        self.keep_card(g, Card::Notice, r, BAR_RADIUS, None);
+    }
+
+    fn notice_in(&self, g: &Gfx, r: Rect, n: Notice) {
         let Notice { title, detail, part, ended, symbol, .. } = n;
         let t = &self.theme;
         g.halo(r, BAR_RADIUS, 22.0, if t.dark { 0.16 } else { 0.05 });
@@ -728,6 +862,9 @@ impl App {
             g.fill(bar, 2.0, t.ink(0.13));
             let w = (bar.w * part.clamp(0.0, 1.0)).max(4.0);
             g.fill(Rect { w, ..bar }, 2.0, t.accent(1.0));
+        }
+        if ended.is_some() {
+            self.countdown(g, r, BAR_RADIUS, self.news_left());
         }
         self.icon_button(g, Id::NoticeStop, Symbol::Close, false);
     }

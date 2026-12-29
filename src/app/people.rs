@@ -176,7 +176,7 @@ impl App {
     pub fn sights(&self) -> &[Sight] {
         let busy = self.browsing || self.slideshow || self.board.open || self.editor.is_some();
         // The text is there to be picked.
-        if busy || self.export.is_some() || self.reading().is_some() {
+        if busy || self.export.is_some() || self.printing.is_some() || self.reading().is_some() {
             return &[];
         }
         match &self.sights {

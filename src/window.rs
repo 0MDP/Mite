@@ -24,12 +24,12 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
 
-use crate::app::{Action, App, EditCursor, Effect, Step, Timer};
+use crate::app::{Action, App, EditCursor, Effect, PrintStep, Step, Timer};
 use crate::field::{Edit, Step as Caret};
 use crate::gfx::{self, Composition, Fonts, Gfx, Kind};
 use crate::loader::WM_LOADED;
 use crate::settings::{Backdrop, Settings};
-use crate::ui::{self, Id};
+use crate::ui::{self, Id, Press};
 use crate::video::{Player, WM_PREPARED, WM_VIDEO};
 use crate::{icons, shell, trace};
 
@@ -56,8 +56,8 @@ thread_local! {
     static DUE: RefCell<Vec<(Timer, Instant)>> = const { RefCell::new(Vec::new()) };
     /// The settings as they were when they were read or written last.
     static SAVED: RefCell<Option<Settings>> = const { RefCell::new(None) };
-    /// Style and placement to go back to from full screen.
-    static WINDOWED: RefCell<Option<(isize, WINDOWPLACEMENT)>> = const { RefCell::new(None) };
+    /// Style and placement to go back to from full screen, and where its contents were.
+    static WINDOWED: RefCell<Option<(isize, WINDOWPLACEMENT, POINT)>> = const { RefCell::new(None) };
 }
 
 /// Runs `f` on the state, then carries out the effects it asked for.
@@ -169,7 +169,14 @@ fn run(hwnd: HWND, effect: Effect) {
             Effect::Edit(p) => ok = shell::edit(hwnd, &p),
             Effect::OpenLink(url) => ok = shell::open_link(hwnd, &url),
             Effect::LookForDevices => drop(with(hwnd, |a| a.loader.look_for_devices())),
-            Effect::Print(p) => ok = shell::print(hwnd, &p),
+            Effect::AskDriver => {
+                // It is not held while the driver asks.
+                let ask = with(hwnd, |a| a.driver_question()).flatten();
+                if let Some(mode) = ask.and_then(|ask| ask(hwnd)) {
+                    with(hwnd, |a| a.on_driver_answer(mode));
+                }
+            }
+            Effect::PrinterSettings => ok = shell::open_link(hwnd, "ms-settings:printers"),
             Effect::Share(p) => ok = shell::share(hwnd, &p).is_ok(),
             Effect::Reveal(p) => ok = shell::reveal(&p),
             Effect::Properties(p) => ok = shell::properties(hwnd, &p),
@@ -276,13 +283,22 @@ unsafe fn toggle_fullscreen(hwnd: HWND) {
     unsafe {
         let back = WINDOWED.with(|w| w.borrow_mut().take());
         let on = back.is_none();
+        let screen = monitor(hwnd).rcMonitor;
+        let mut corner = back.map(|b| b.2).unwrap_or_default();
+        if on {
+            let _ = ClientToScreen(hwnd, &mut corner);
+        }
         with(hwnd, |a| {
+            // From one corner to the other, on the way there and back.
+            let k = if on { 1.0 } else { -1.0 } / a.scale;
+            let away = (corner.x - screen.left, corner.y - screen.top);
+            a.leap((away.0 as f32 * k, away.1 as f32 * k));
             a.fullscreen = on;
             a.menu = None;
             a.controls = false;
         });
         let flags = SWP_NOOWNERZORDER | SWP_FRAMECHANGED;
-        if let Some((style, place)) = back {
+        if let Some((style, place, _)) = back {
             SetWindowLongPtrW(hwnd, GWL_STYLE, style);
             let _ = SetWindowPlacement(hwnd, &place);
             let _ = SetWindowPos(
@@ -301,10 +317,10 @@ unsafe fn toggle_fullscreen(hwnd: HWND) {
                 ..Default::default()
             };
             let _ = GetWindowPlacement(hwnd, &mut place);
-            WINDOWED.with(|w| *w.borrow_mut() = Some((style, place)));
+            WINDOWED.with(|w| *w.borrow_mut() = Some((style, place, corner)));
             let frame = (WS_OVERLAPPEDWINDOW | WS_MAXIMIZE).0 as isize;
             SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
-            let r = monitor(hwnd).rcMonitor;
+            let r = screen;
             let (w, h) = (r.right - r.left, r.bottom - r.top);
             let _ = SetWindowPos(hwnd, Some(HWND_TOP), r.left, r.top, w, h, flags);
         }
@@ -517,15 +533,16 @@ fn render(hwnd: HWND) {
 /// Draws one frame. An error means the graphics device is lost.
 fn draw(hwnd: HWND) -> Result<()> {
     let drawn = with(hwnd, |a| {
-        let moving = a.step();
+        let mut moving = a.step();
         // Taken out so that painting can borrow the rest.
         let Some(mut g) = a.gfx.take() else { return Ok(()) };
         let drawn = g.begin(a.size, a.scale * 96.0).and_then(|()| {
             a.paint(&g);
+            moving |= a.flow.end_frame();
             g.end(moving)
         });
         a.gfx = Some(g);
-        a.dirty = moving;
+        a.dirty = moving || a.counts_down();
         if a.picture().is_some() {
             trace::first_picture();
         }
@@ -567,7 +584,7 @@ fn save_settings(hwnd: HWND) {
     let mut place =
         WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
     // Closed from full screen: remember the window it was before.
-    let known = WINDOWED.with(|w| w.borrow().as_ref().map(|(_, p)| *p));
+    let known = WINDOWED.with(|w| w.borrow().as_ref().map(|(_, p, _)| *p));
     // SAFETY: `place` is valid and carries its size.
     let known =
         known.or_else(|| unsafe { GetWindowPlacement(hwnd, &mut place).ok().map(|()| place) });
@@ -828,6 +845,25 @@ fn export_key(a: &mut App, key: VIRTUAL_KEY, ctrl: bool, shift: bool) {
     }
 }
 
+/// The same while one chooses how to print.
+fn printing_key(a: &mut App, key: VIRTUAL_KEY) {
+    let step = match key {
+        VK_UP => -1,
+        VK_DOWN => 1,
+        _ => 0,
+    };
+    match key {
+        VK_ESCAPE => a.act(Action::Escape),
+        VK_UP | VK_DOWN | VK_RETURN if a.menu_key(step, key == VK_RETURN) => {}
+        VK_RETURN => a.act(Action::Printing(PrintStep::Press(Press::Go))),
+        VK_ADD | VK_OEM_PLUS | VK_UP => a.act(Action::Printing(PrintStep::Press(Press::More))),
+        VK_SUBTRACT | VK_OEM_MINUS | VK_DOWN => {
+            a.act(Action::Printing(PrintStep::Press(Press::Fewer)));
+        }
+        _ => {}
+    }
+}
+
 /// What a key does while a picture is edited.
 fn editor_key(a: &mut App, key: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
     let (step, enter) = match key {
@@ -884,8 +920,26 @@ fn on_key(hwnd: HWND, key: VIRTUAL_KEY) -> bool {
             }
             return true;
         }
+        if a.prefs.is_some() && !alt {
+            match key {
+                VK_ESCAPE | VK_BACK => a.act(Action::Escape),
+                VK_OEM_COMMA if ctrl => a.act(Action::Settings),
+                VK_W if ctrl => a.act(Action::Close),
+                VK_UP => a.act(Action::Go(-1)),
+                VK_DOWN => a.act(Action::Go(1)),
+                VK_TAB => a.act(Action::Go(if shift { -1 } else { 1 })),
+                VK_PRIOR => a.scroll_settings(4.0),
+                VK_NEXT => a.scroll_settings(-4.0),
+                _ => {}
+            }
+            return true;
+        }
         if a.export.is_some() && !alt {
             export_key(a, key, ctrl, shift);
+            return true;
+        }
+        if a.printing.is_some() && !alt {
+            printing_key(a, key);
             return true;
         }
         if a.editor.is_some() && !alt {
@@ -1232,6 +1286,7 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
             if let Some(dark) = with(hwnd, |a| {
                 a.set_theme();
+                a.set_motion(a.motion);
                 a.theme.dark
             }) {
                 set_dark_frame(hwnd, dark);

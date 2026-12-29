@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{About, App, Effect, Timer};
 use crate::drawing::{Content, Layer};
@@ -19,7 +19,7 @@ use crate::seeker::Task as Look;
 use crate::shell;
 
 /// How long the end of something is told.
-const NEWS_TIME: Duration = Duration::from_secs(6);
+pub(super) const NEWS_TIME: Duration = Duration::from_secs(6);
 const QUALITY: u8 = 95;
 
 pub struct Fetching {
@@ -72,7 +72,7 @@ impl App {
         let stop = Arc::new(AtomicBool::new(false));
         self.loader.fetch(brain, stop.clone());
         self.fetching = Some(Fetching { brain, stop, progress: Progress::Looking, drop: false });
-        self.news = None;
+        (self.news, self.flow.news) = (None, None);
         self.relayout();
     }
 
@@ -149,6 +149,7 @@ impl App {
         let symbol = if well { Symbol::Done } else { Symbol::Info };
         let ended = Some(well);
         self.news = Some(Notice { title, detail, part: None, ended, symbol, goes_on: false });
+        self.flow.news = Some(Instant::now());
         self.effects.push(Effect::SetTimer(Timer::News, NEWS_TIME));
     }
 
@@ -217,6 +218,7 @@ impl App {
         if self.batch.is_some() {
             return self.end_batch();
         }
+        self.flow.news = None;
         if self.news.take().is_none() {
             match &self.fetching {
                 Some(f) => f.stop.store(true, Ordering::Relaxed),

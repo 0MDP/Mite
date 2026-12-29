@@ -11,9 +11,12 @@ mod board;
 mod deletion;
 mod editor;
 mod export;
+pub mod flow;
 mod info;
 mod outside;
 mod people;
+mod prefs;
+mod printing;
 mod reading;
 mod seeing;
 mod waiting;
@@ -52,11 +55,11 @@ use crate::people::Person;
 use crate::search::Engine;
 use crate::seeker::Sight;
 use crate::seeker::{Scan, Senses};
-use crate::settings::{Backdrop, Bars, Language, Repeat, Scheme, Settings};
+use crate::settings::{Backdrop, Bars, Language, Motion, Repeat, Scheme, Settings};
 use crate::shell::Locale;
 use crate::sound::{BANDS, Bands};
 use crate::strip::Strip;
-use crate::ui::{self, Extra, Id, Layout, Rect, Room, Tab};
+use crate::ui::{self, Extra, Id, Layout, Rect, Room, Tab, Topic};
 use crate::video::Player;
 use crate::view::{self, Stage, View};
 use crate::{shell, sizes};
@@ -66,6 +69,7 @@ pub use board::{Board, INKS, TRAIL, Trail, rainbow};
 pub use deletion::{About, FINDERS, NETWORKS, Question};
 pub use editor::{Aspect, Control, EditCursor, Editor, Hold};
 pub use export::{Export, PERCENTS, Step};
+use flow::{DISSOLVE, Flow, TURN};
 #[cfg(test)]
 pub use info::Does;
 pub use info::{Block, INFO_TOP, Info, SAMPLE_BYTES, SAMPLE_SIZE};
@@ -75,8 +79,10 @@ use waiting::{Batch, Fetching};
 pub use reading::{TextScan, model_rows};
 pub use seeing::Offered;
 
+pub use prefs::Prefs;
+pub use printing::{PrintStep, Printing};
 pub use waiting::Notice;
-pub use welcome::{ICONS8, Welcome};
+pub use welcome::{ICONS8, Samples, Welcome};
 
 /// Pictures decoded ahead on either side of the current one.
 const PREFETCH: usize = 2;
@@ -110,7 +116,6 @@ const SLOW: Duration = Duration::from_millis(300);
 const AWAKE: Duration = Duration::from_secs(20);
 /// Seconds until a press has spread over its button.
 const RIPPLE: f32 = 0.35;
-const SLIDE_TIME: Duration = Duration::from_secs(4);
 const TOAST_TIME: Duration = Duration::from_millis(1800);
 const TIP_DELAY: Duration = Duration::from_millis(550);
 /// The same until the name of a file in the gallery is shown.
@@ -202,7 +207,10 @@ pub enum Effect {
         tell: bool,
     },
     Edit(PathBuf),
-    Print(PathBuf),
+    /// The driver of a printer has questions of its own.
+    AskDriver,
+    /// Where printers are added.
+    PrinterSettings,
     Share(PathBuf),
     Reveal(PathBuf),
     Wallpaper(PathBuf),
@@ -266,6 +274,7 @@ pub enum Action {
     Resize,
     /// Something in that window.
     Export(Step),
+    Printing(PrintStep),
     /// Between the picture and the gallery it is in, both ways.
     Gallery,
     Home,
@@ -403,6 +412,14 @@ pub enum Action {
     Face(u8),
     /// The terms for the icons are accepted, or not any more.
     Consent,
+    /// Something else in the settings, and what is set there.
+    Topic(Topic),
+    Motion(Motion),
+    Slide(u8),
+    Enlarge,
+    Endless,
+    /// Everything is to be as it was at first.
+    Reset,
     /// Shows the window that welcomes people; what follows is only in there.
     Welcome,
     SetUp,
@@ -499,7 +516,6 @@ pub struct Picture {
 pub enum Panel {
     Info,
     Text,
-    Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -735,6 +751,15 @@ enum Item {
     KeepBest(usize),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct Laid {
+    size: (u32, u32),
+    scale: f32,
+    fullscreen: bool,
+    /// The middle of the picture, on the screen.
+    middle: (f32, f32),
+}
+
 pub struct App {
     pub gfx: Option<Gfx>,
     pub loader: Loader,
@@ -857,7 +882,9 @@ pub struct App {
     pub bars: Bars,
     /// Until it is brought back, or the program ends.
     pub tray_hidden: bool,
+    /// How far the settings are scrolled, and how far they are going to be.
     pub settings_scroll: f32,
+    settings_target: f32,
     filters: Filters,
     /// How strongly pictures in the gallery or the filmstrip are lit by the pointer.
     lit: HashMap<usize, f32>,
@@ -909,6 +936,14 @@ pub struct App {
     pub only: Only,
     /// What one has stepped back from, the last one first to be returned to.
     ahead: Vec<Only>,
+    /// Galleries one has come from, with how far down one was, and those one has stepped
+    /// back from.
+    trail: Vec<(Place, f32)>,
+    onward: Vec<(Place, f32)>,
+    /// Where to go on in the gallery that is about to be listed.
+    resume: Option<f32>,
+    /// There is a timeline beside the gallery.
+    railed: bool,
     scan_on: Option<PathBuf>,
     /// How far the sign for it has turned, 0 to 1.
     pub spin: f32,
@@ -940,6 +975,9 @@ pub struct App {
     pub live: Live,
     /// A picture is about to be saved in another format or size.
     pub export: Option<Export>,
+    /// The current picture is about to be printed.
+    pub printing: Option<Printing>,
+    printed: printing::Habits,
     /// Whether to delete several files, and whether that is asked at all.
     pub question: Option<Question>,
     pub editor: Option<Editor>,
@@ -952,6 +990,10 @@ pub struct App {
     pub quick_draw: bool,
     /// What is asked the first time.
     pub welcome: Option<Welcome>,
+    /// The settings are open, and what they were about the last time.
+    pub prefs: Option<Prefs>,
+    last_topic: Topic,
+    pub samples: Samples,
     /// Which font texts are in, and which there are, a bit for each.
     pub face: u8,
     pub faces: u8,
@@ -979,6 +1021,17 @@ pub struct App {
     pub tip: Option<Id>,
     drag: Option<Drag>,
     pub toast: Option<String>,
+    /// Whether things move, and what is moving.
+    pub motion: Motion,
+    pub flow: Flow,
+    /// What the place of the picture depended on when it got there.
+    laid: Option<Laid>,
+    /// Seconds a picture is shown in a slideshow.
+    pub slide: u8,
+    /// Small pictures are enlarged until they fill the window.
+    pub enlarge: bool,
+    /// After the last picture comes the first one.
+    pub endless: bool,
 
     pub fullscreen: bool,
     pub maximized: bool,
@@ -1009,6 +1062,9 @@ impl App {
             ui_scale: settings.ui_scale,
             text_scale: settings.text_scale,
             welcome: None,
+            prefs: None,
+            last_topic: Topic::Looks,
+            samples: Samples::default(),
             face: settings.face,
             faces: 1,
             icons: settings.icons,
@@ -1084,6 +1140,7 @@ impl App {
             bars: settings.bars,
             tray_hidden: false,
             settings_scroll: 0.0,
+            settings_target: 0.0,
             filters: settings.filters,
             lit: HashMap::new(),
             wheel_rest: 0.0,
@@ -1116,6 +1173,10 @@ impl App {
             find_text: settings.find_text,
             only: Only::Everything,
             ahead: Vec::new(),
+            trail: Vec::new(),
+            onward: Vec::new(),
+            resume: None,
+            railed: false,
             scan_on: settings.scan_on,
             spin: 0.0,
             scan: settings.scan,
@@ -1136,6 +1197,8 @@ impl App {
             basics: None,
             live: Live::default(),
             export: None,
+            printing: None,
+            printed: Default::default(),
             question: None,
             editor: None,
             copied: None,
@@ -1157,6 +1220,12 @@ impl App {
             tip: None,
             drag: None,
             toast: None,
+            motion: settings.motion,
+            flow: Flow::default(),
+            laid: None,
+            slide: settings.slide,
+            enlarge: settings.enlarge,
+            endless: settings.endless,
             fullscreen: false,
             maximized: false,
             minimized: false,
@@ -1213,6 +1282,10 @@ impl App {
             put_off: self.put_off,
             scan_on: self.scan_on.clone(),
             others: Vec::new(),
+            motion: self.motion,
+            slide: self.slide,
+            enlarge: self.enlarge,
+            endless: self.endless,
             bars: self.bars,
             filters: self.filters.clone(),
             recent: self.recent.clone(),
@@ -1232,6 +1305,7 @@ impl App {
 
     /// The window has got this size, in pixels, on a screen with this scale.
     pub fn resize(&mut self, size: (u32, u32), dpi: f32) {
+        self.flow.resized();
         (self.size, self.dpi) = (size, dpi);
         self.rescale();
         self.relayout();
@@ -1293,14 +1367,42 @@ impl App {
         self.relayout();
     }
 
+    /// Whether pictures may be looked at to find them by what they show.
+    fn has_scan(&self) -> bool {
+        self.scan.is_some()
+            && (self.models[Brain::Search as usize]
+                || self.models[Brain::People as usize]
+                || self.find_text == Some(true))
+    }
+
     /// Whether there is anything a slideshow could go through.
     fn has_slides(&self) -> bool {
         self.slideshow || (self.files.len() != 1 && !self.only_sound)
     }
 
     pub fn relayout(&mut self) {
+        if self.prefs.is_none() || self.welcome.is_some() {
+            return self.lay_out();
+        }
+        // What is behind the settings is kept in order, too.
+        let prefs = self.prefs.take();
+        self.lay_out();
+        self.prefs = prefs;
+        if let Some(l) = self.prefs_layout() {
+            self.layout = l;
+            self.lay_over();
+        }
+    }
+
+    fn lay_out(&mut self) {
         let film_before = self.layout.film;
         self.strip = self.fill_strip();
+        // Until it is known what there is, everything stays where it is.
+        self.railed = match (self.is_mapped(), self.gallery.loaded) {
+            (true, _) => false,
+            (_, true) => self.gallery.list.marks.len() > 1,
+            _ => self.railed && matches!(self.only, Only::Everything | Only::Person(_)),
+        };
         let editor = self.welcome_layout().or_else(|| self.editor_layout());
         let label = |text: &str, extra: f32| {
             self.gfx.as_ref().map_or(80.0, |g| g.text_width(text, Font::Body)) + extra
@@ -1314,7 +1416,6 @@ impl App {
                 has_image: self.current.is_some() && !self.browsing,
                 count: self.files.len(),
                 slides: self.has_slides(),
-                text: f32::from(self.text_scale) / 100.0,
                 filmstrip: self.filmstrip && self.files.len() > 1,
                 film_h: self.film_height(),
                 film_length: self.strip.length(),
@@ -1325,21 +1426,13 @@ impl App {
                     (panel, _) => panel == Some(Panel::Info),
                 },
                 panel_text: self.panel == Some(Panel::Text),
-                settings: self.panel == Some(Panel::Settings),
-                settings_scroll: self.settings_scroll,
-                excluded: self.excluded.len(),
-                stored: self.stored > 0,
-                scan: self.scan.is_some()
-                    && (self.models[Brain::Search as usize]
-                        || self.models[Brain::People as usize]
-                        || self.find_text == Some(true)),
                 busy: self.unseen.left > 0,
                 quick_draw: self.quick_draw,
                 fullscreen: self.fullscreen,
                 floating: self.bars == Bars::Floating,
                 tray_hidden: self.tray_hidden,
                 gallery: self.browsing,
-                timeline: self.gallery.list.marks.len() > 1 && !self.is_mapped(),
+                timeline: self.railed,
                 map: (self.is_mapped() && !self.gallery.is_empty())
                     .then(|| {
                         self.gfx.as_ref().map_or(240.0, |g| g.text_width(MAP_CREDIT, Font::Caption))
@@ -1377,17 +1470,63 @@ impl App {
                 edit_w: label(self.s.edit, 48.0),
                 keep_w: label(self.s.save, 48.0),
                 open_file_w: label(self.s.open_file, 56.0),
-                faces: self.faces,
             })
         };
-        if let Some(n) = self.notice().filter(|_| !self.fullscreen) {
+        self.lay_over();
+        self.fit_preview();
+        self.arrange_passages();
+        self.dirty = true;
+        let laid = self.laid.take();
+        if self.editor.is_some() && self.welcome.is_none() {
+            return self.fit_editor();
+        }
+        if self.browsing {
+            return self.arrange_gallery(None);
+        }
+        let middle = self.layout.canvas.center();
+        let (size, scale, fullscreen) = (self.size, self.scale, self.fullscreen);
+        let now = Laid { size, scale, fullscreen, middle };
+        if let Some(stage) = self.stage() {
+            match laid.filter(|l| Laid { middle, ..*l } == now) {
+                // Only what is around the picture has changed.
+                Some(before) if self.drag.is_none() && !self.is_still() => {
+                    self.view.glide(&stage, before.middle);
+                }
+                _ => self.view.relayout(&stage),
+            }
+        }
+        self.laid = Some(now);
+        if let Some(film) = self.layout.film {
+            let index = self.index().unwrap_or(0);
+            self.film_target = self.strip.center(film, index);
+            if film_before != Some(film) {
+                self.film_scroll = self.film_target;
+            }
+        }
+    }
+
+    /// What lies on top of everything else.
+    fn lay_over(&mut self) {
+        let label = |text: &str, extra: f32| {
+            self.gfx.as_ref().map_or(80.0, |g| g.text_width(text, Font::Body)) + extra
+        };
+        if self.notice().is_some() && !self.fullscreen {
             let text = f32::from(self.text_scale) / 100.0;
             let size = (self.width(), self.height());
-            ui::notice(&mut self.layout, size, text, n.ended.is_none());
+            ui::notice(&mut self.layout, size, text);
         }
         if let Some(e) = &self.export {
             let (w, h) = (self.width(), self.height());
             ui::dialog(&mut self.layout, w, h, e.format, &PERCENTS);
+        }
+        if let Some(p) = &self.printing {
+            let size = (self.width(), self.height());
+            let media = p.media().is_some();
+            let ready = match p.is_empty() {
+                true => Err(label(self.s.add_printer, 40.0)),
+                false => Ok(()),
+            };
+            ui::printing(&mut self.layout, size, media, ready);
         }
         if let Some(q) = &self.question {
             let (w, h) = (self.width(), self.height());
@@ -1396,25 +1535,10 @@ impl App {
             let text = f32::from(self.text_scale) / 100.0;
             ui::question(&mut self.layout, (w, h, text), buttons, &choices);
         }
-        self.fit_preview();
-        self.arrange_passages();
-        self.settings_scroll = self.settings_scroll.min(self.layout.settings_room);
-        self.dirty = true;
-        if self.editor.is_some() && self.welcome.is_none() {
-            return self.fit_editor();
-        }
-        if self.browsing {
-            return self.arrange_gallery(None);
-        }
-        if let Some(stage) = self.stage() {
-            self.view.relayout(&stage);
-        }
-        if let Some(film) = self.layout.film {
-            let index = self.index().unwrap_or(0);
-            self.film_target = self.strip.center(film, index);
-            if film_before != Some(film) {
-                self.film_scroll = self.film_target;
-            }
+        if self.layout.settings.is_some() {
+            let room = self.layout.settings_room;
+            self.settings_scroll = self.settings_scroll.min(room);
+            self.settings_target = self.settings_target.min(room);
         }
     }
 
@@ -1574,7 +1698,7 @@ impl App {
             image: (w as f32, h as f32),
             viewport: self.layout.canvas,
             dpi: self.scale,
-            max_fit: view::MAX_FIT_ZOOM,
+            max_fit: if self.enlarge { view::MAX_FIT_ZOOM } else { 1.0 },
         })
     }
 
@@ -1607,6 +1731,7 @@ impl App {
             return;
         }
         self.editor = None;
+        self.close_prefs();
         let path = std::path::absolute(&path).unwrap_or(path);
         if path.is_dir() {
             return self.open_gallery(Place::Folder(path));
@@ -1627,15 +1752,58 @@ impl App {
     // ---- Gallery ----
 
     pub fn open_gallery(&mut self, place: Place) {
+        // How far down the folders inside are shown makes no other gallery of it.
+        if self.gallery.place.dir() != place.dir() && (self.browsing || self.gallery.loaded) {
+            self.trail.push(self.stand());
+            self.onward.clear();
+        }
+        self.resume = None;
+        self.enter_gallery(place);
+    }
+
+    /// The gallery one is in, and how far down.
+    fn stand(&self) -> (Place, f32) {
+        (self.gallery.place.clone(), self.gallery.target)
+    }
+
+    /// Back to the gallery one has come from, or else one folder up.
+    fn step_home(&mut self) {
+        let up = || Some((self.crumbs.get(self.crumbs.len().checked_sub(2)?)?.place.clone(), 0.0));
+        let Some((place, down)) = self.trail.last().cloned().or_else(up) else { return };
+        self.trail.pop();
+        self.onward.push(self.stand());
+        self.enter_gallery(place);
+        self.resume = Some(down);
+    }
+
+    /// The same way in the other direction. Tells whether there was one.
+    fn step_onward(&mut self) -> bool {
+        let Some((place, down)) = self.onward.pop() else { return false };
+        self.trail.push(self.stand());
+        self.enter_gallery(place);
+        self.resume = Some(down);
+        true
+    }
+
+    fn enter_gallery(&mut self, place: Place) {
         if self.fullscreen {
             self.slideshow = false;
             self.effects.push(Effect::ToggleFullscreen);
         }
-        if self.panel != Some(Panel::Settings) {
-            self.panel = None;
+        let kept = self.gallery.place == place && self.gallery.loaded;
+        if !self.browsing {
+            self.keep_picture(kept);
+        } else if !kept {
+            self.keep_view(TURN, None);
         }
+        // Whoever comes back finds everything where it was.
+        if !kept {
+            self.start_wave();
+        }
+        self.panel = None;
         self.stop_typing();
         self.end_export();
+        self.end_printing();
         self.question = None;
         self.forget_reading();
         self.menu = None;
@@ -1652,7 +1820,6 @@ impl App {
             self.only = Only::Everything;
             self.ahead.clear();
         }
-        let kept = self.gallery.place == place && self.gallery.loaded;
         if !kept {
             self.gallery = Gallery::new(place.clone());
             self.chosen.clear();
@@ -1670,8 +1837,10 @@ impl App {
         if !self.pending.contains(&job) {
             self.queue(job, true);
         }
+        self.end_shift();
         self.relayout();
         self.find_current(kept);
+        self.land();
         self.load();
         self.load_sizes();
     }
@@ -1695,6 +1864,7 @@ impl App {
         if self.is_mapped() {
             return self.on_spots();
         }
+        self.stop_travel();
         let current = self.current.as_ref();
         self.gallery.selected = current.and_then(|p| self.gallery.index_of(p));
         if let Some(i) = self.gallery.selected {
@@ -1733,6 +1903,15 @@ impl App {
 
     /// Goes back to the picture the gallery was opened from.
     fn back_to_picture(&mut self) {
+        let index = self.current.as_ref().and_then(|p| self.gallery.index_of(p));
+        match index {
+            Some(i) => self.keep_gallery(i),
+            None => self.keep_view(TURN, None),
+        }
+        self.return_to_picture();
+    }
+
+    fn return_to_picture(&mut self) {
         let Some(path) = &self.current else { return };
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         self.effects.push(Effect::Title(name));
@@ -1752,14 +1931,16 @@ impl App {
 
     fn open_from_gallery(&mut self, index: usize) {
         let Some(path) = self.gallery.files().get(index).map(|e| e.path.clone()) else { return };
+        self.keep_gallery(index);
         self.gallery.selected = Some(index);
         self.files = self.gallery.files().to_vec();
         self.aspects = self.gallery.aspects.clone();
         self.at.set(index);
         self.source = Some(self.gallery.place.clone());
+        self.onward.clear();
         self.opened = Some(Instant::now());
         if self.current.as_ref() == Some(&path) {
-            return self.back_to_picture();
+            return self.return_to_picture();
         }
         self.leave_gallery();
         self.show(path);
@@ -1805,6 +1986,14 @@ impl App {
         if same && !first {
             return;
         }
+        let turned = std::mem::take(&mut self.flow.turned);
+        if self.browsing && !first && self.flow.past.is_none() && !self.is_mapped() {
+            self.keep_view(TURN, None);
+        }
+        self.end_shift();
+        if turned {
+            self.start_wave();
+        }
         let selected =
             self.gallery.selected.and_then(|i| Some(self.gallery.files().get(i)?.path.clone()));
         self.lit.clear();
@@ -1828,6 +2017,10 @@ impl App {
             self.relayout();
             if first || self.is_mapped() {
                 self.find_current(false);
+            }
+            if let Some(down) = self.resume.take_if(|_| first) {
+                let down = self.gallery.clamp(down);
+                (self.gallery.scroll, self.gallery.target) = (down, down);
             }
             self.load();
             self.load_sizes();
@@ -1912,6 +2105,7 @@ impl App {
     pub fn zoom_gallery(&mut self, size: f32, at: Option<(f32, f32)>) {
         self.look.size = size.clamp(*SIZES.start(), *SIZES.end());
         let hold = at.and_then(|(x, y)| self.gallery.picture_at(x, y));
+        self.shift_gallery(None);
         self.arrange_gallery(hold);
         self.load();
         self.dirty = true;
@@ -2155,6 +2349,7 @@ impl App {
     }
 
     fn scroll_gallery(&mut self, to: f32) {
+        self.stop_travel();
         self.gallery.target = self.gallery.clamp(to);
         // Not here: a fast wheel gets ahead of what can be drawn.
         self.scrolled = true;
@@ -2171,10 +2366,19 @@ impl App {
         self.gallery.scroll = self.gallery.target;
     }
 
-    fn drag_timeline(&mut self, y: f32) {
+    /// The gallery follows the pointer along the timeline, but it does not jump to
+    /// where that was pressed.
+    fn drag_timeline(&mut self, y: f32, pressed: bool) {
         let Some(rail) = self.rail() else { return };
-        self.scroll_gallery(self.gallery.scroll_for((y - rail.y) / rail.h));
-        self.gallery.scroll = self.gallery.target;
+        let to = self.gallery.scroll_for((y - rail.y) / rail.h);
+        if pressed {
+            self.travel_to(to);
+        } else if self.is_travelling() {
+            self.bend_travel(to);
+        } else {
+            self.scroll_gallery(to);
+            self.gallery.scroll = self.gallery.target;
+        }
     }
 
     /// The part of the timeline that stands for the pictures.
@@ -2191,7 +2395,12 @@ impl App {
         if !self.gallery.files().is_empty() {
             let index = index.min(self.gallery.files().len() - 1);
             self.gallery.selected = Some(index);
+            self.stop_travel();
             self.gallery.reveal(index, false);
+            let to = self.gallery.target;
+            if (to - self.gallery.scroll).abs() > 1.2 * self.layout.canvas.h {
+                self.travel_to(to);
+            }
             self.load();
         }
     }
@@ -2363,6 +2572,7 @@ impl App {
             Action::Descending(on) => self.change_how(true, |how| how.descending = on),
             Action::GroupBy(group) => self.change_how(true, |how| how.group = group),
             Action::River(on) => {
+                self.shift_gallery(None);
                 self.look.river = on;
                 self.arrange_gallery(None);
                 self.load();
@@ -2425,6 +2635,7 @@ impl App {
 
     pub fn show(&mut self, path: PathBuf) {
         self.end_export();
+        self.end_printing();
         if self.current.as_ref() == Some(&path) {
             return;
         }
@@ -2488,7 +2699,7 @@ impl App {
             self.prepared.push(old);
         }
         let failed = self.current.as_ref().is_some_and(|p| self.errors.contains_key(p));
-        let still = self.browsing || self.welcome.is_some();
+        let still = self.browsing || self.welcome.is_some() || self.prefs.is_some();
         let play = self.is_video() && self.can_play && !failed && !still;
         let ready = self.prepared.iter().position(|p| self.current.as_ref() == Some(&p.path));
         if let Some(i) = ready.filter(|_| play) {
@@ -3263,6 +3474,7 @@ impl App {
                 Done::Find(job, page) => self.on_found(*job, page),
                 Done::Device(device) => self.on_device(device),
                 Done::Looked => self.on_looked(),
+                Done::Printing(news) => self.on_printing(news),
                 Done::Cast(number, news) => self.on_cast_news(number, news),
             }
             self.dirty = true;
@@ -3285,7 +3497,7 @@ impl App {
     /// frame. `sized` says that new proportions are known.
     fn unpack_thumbs(&mut self, mut sized: bool) {
         let begun = Instant::now();
-        let mut thumbs = false;
+        let (mut thumbs, mut fresh) = (false, Vec::new());
         while begun.elapsed() < UNPACKING
             && let Some(done) = self.arrived.pop_front()
         {
@@ -3293,7 +3505,9 @@ impl App {
             self.pending.remove(&Job::Thumb(path.clone(), side));
             let known = pixels.is_some();
             let texture = pixels.and_then(|p| self.gfx.as_ref()?.upload(p, None).ok());
+            let new = texture.is_some().then(|| path.clone());
             let t = self.thumbs.entry(path).or_default();
+            fresh.extend(new.filter(|_| t.texture.is_none()));
             if known {
                 t.edge = edge;
             }
@@ -3305,6 +3519,7 @@ impl App {
             }
             thumbs = true;
         }
+        fresh.iter().for_each(|p| self.freshen(p));
         self.unpacked = Some(begun);
         self.dirty |= thumbs || sized;
         if thumbs || sized {
@@ -3446,6 +3661,7 @@ impl App {
     /// Continues on another renderer, taking along the pictures whose pixels
     /// are still known and loading the others again.
     pub fn set_renderer(&mut self, g: Gfx) {
+        self.flow.forget();
         g.scale_text(f32::from(self.text_scale) / 100.0);
         g.use_face(self.face);
         g.use_icons(self.pack.clone());
@@ -3484,9 +3700,10 @@ impl App {
         }
         self.gfx = Some(g);
         self.redo_rescued();
-        self.redo_welcome();
+        self.redo_samples();
         self.redo_map();
         self.redo_editor();
+        self.redo_proof();
         // Its frames belong to the renderer that is gone.
         self.forget_prepared();
         self.start_video();
@@ -3535,9 +3752,10 @@ impl App {
                 let next = self.index().map_or(0, |i| (i + 1) % self.files.len().max(1));
                 if let Some(e) = self.files.get(next) {
                     let path = e.path.clone();
+                    self.keep_view(DISSOLVE, None);
                     self.show(path);
                 }
-                self.effects.push(Effect::SetTimer(Timer::Slide, SLIDE_TIME));
+                self.effects.push(Effect::SetTimer(Timer::Slide, self.slide_time()));
             }
             Timer::Slide => {}
             Timer::Tip => {
@@ -3553,7 +3771,7 @@ impl App {
                     self.tip = None;
                 }
             }
-            Timer::Toast => self.toast = None,
+            Timer::Toast => self.drop_toast(),
             Timer::Play => {
                 // If it is on its way already, it plays when it arrives.
                 let wanted = |p: &PathBuf| !self.browsing && !self.preparing.contains(p);
@@ -3572,7 +3790,7 @@ impl App {
             }
             Timer::Slow => self.slow = true,
             Timer::News => {
-                self.news = None;
+                (self.news, self.flow.news) = (None, None);
                 self.relayout();
             }
             Timer::Moving => self.move_on(),
@@ -3586,10 +3804,8 @@ impl App {
         }
     }
 
-    pub fn notify(&mut self, text: &str) {
-        self.toast = Some(text.to_owned());
-        self.effects.push(Effect::SetTimer(Timer::Toast, TOAST_TIME));
-        self.dirty = true;
+    fn slide_time(&self) -> Duration {
+        Duration::from_secs(self.slide.into())
     }
 
     /// The pointer rests on an item that leads to another menu.
@@ -3646,14 +3862,23 @@ impl App {
         let now = Instant::now();
         // The first frame after a pause advances by one typical frame.
         let dt = self.last_frame.map_or(1.0 / 60.0, |t| (now - t).as_secs_f32().min(0.05));
+        self.step_by(dt)
+    }
+
+    /// The same if this many seconds have passed since the last frame.
+    pub fn step_by(&mut self, dt: f32) -> bool {
+        // Nothing takes any time if nothing is to move.
+        let real = dt;
+        let dt = if self.is_still() { 1.0 } else { dt };
         let mut moving = self.view.step(dt);
         moving |= self.step_video();
-        moving |= self.step_gain(dt);
-        moving |= self.choose_beyond(dt);
-        moving |= self.step_live(dt);
+        moving |= self.step_gain(real);
+        moving |= self.choose_beyond(real);
+        moving |= self.step_live(real);
         moving |= self.step_laser();
         moving |= self.step_editor(dt);
         moving |= self.step_welcome(dt);
+        moving |= self.step_prefs(dt);
         moving |= self.step_map(dt);
         if self.scrolled && self.browsing {
             self.load();
@@ -3666,7 +3891,9 @@ impl App {
 
         let k = 1.0 - (-dt * 18.0).exp();
         let d = self.film_target - self.film_scroll;
-        if d.abs() > 0.3 {
+        if self.rides_to(self.film_target) {
+            // It has a pace of its own.
+        } else if d.abs() > 0.3 {
             self.film_scroll += d * k;
             moving = true;
         } else {
@@ -3675,7 +3902,7 @@ impl App {
         let g = &mut self.gallery;
         let mut d = g.target - g.scroll;
         // A long way is not worth watching: only its end is.
-        let far = 3.0 * self.layout.canvas.h;
+        let far = 3.0 * self.layout.canvas.h.max(1.0);
         if d.abs() > far {
             d = d.signum() * far / 3.0;
             g.scroll = g.target - d;
@@ -3686,14 +3913,16 @@ impl App {
         } else {
             g.scroll = g.target;
         }
+        moving |= self.step_flow(dt);
 
         if let Some(id) = self.hover {
             self.glow.entry(id).or_insert(0.0);
         }
-        let (hover, k) = (self.hover, 1.0 - (-dt * 26.0).exp());
+        let hover = self.hover;
         self.glow.retain(|id, v| {
-            let to = if hover == Some(*id) { 1.0 } else { 0.0 };
-            *v += (to - *v) * k;
+            // It lights up at once, and lingers for a moment.
+            let (to, pace) = if hover == Some(*id) { (1.0, 24.0) } else { (0.0, 11.0) };
+            *v += (to - *v) * (1.0 - (-dt * pace).exp());
             if (to - *v).abs() < 0.02 {
                 *v = to;
             } else {
@@ -3721,7 +3950,7 @@ impl App {
             }
             *v > 0.0 || to > 0.0
         });
-        self.last_frame = moving.then_some(now);
+        self.last_frame = moving.then(Instant::now);
         moving
     }
 
@@ -3759,6 +3988,7 @@ impl App {
             return;
         }
         self.hover = id;
+        self.hold_toast();
         self.tip = None;
         self.effects.push(match id {
             Some(_) => Effect::SetTimer(Timer::Tip, TIP_DELAY),
@@ -3808,7 +4038,7 @@ impl App {
                 let top = y - *grip;
                 return self.drag_gallery(top);
             }
-            Some(Drag::Timeline) => return self.drag_timeline(y),
+            Some(Drag::Timeline) => return self.drag_timeline(y, false),
             Some(Drag::Seek { .. }) => return self.seek_to(x),
             Some(Drag::Volume) => return self.volume_to(x),
             Some(Drag::Typed(id)) => {
@@ -3998,7 +4228,7 @@ impl App {
             }
             Some(Id::Timeline) => {
                 self.drag = Some(Drag::Timeline);
-                self.drag_timeline(y);
+                self.drag_timeline(y, true);
             }
             Some(Id::Seek) => {
                 self.forget_text();
@@ -4078,6 +4308,7 @@ impl App {
             return;
         }
         match pressed {
+            Some(Id::ToastClose) => self.drop_toast(),
             Some(Id::Canvas) if self.browsing => {
                 let pressed = self.pressed_item.take();
                 match self.item_at(x, y).filter(|i| pressed == Some(*i)) {
@@ -4113,6 +4344,7 @@ impl App {
             }
             Some(id) => {
                 if let Some(a) = self.button_action(id) {
+                    self.pulse(id);
                     self.act(a);
                 }
             }
@@ -4196,6 +4428,9 @@ impl App {
             }
             return;
         }
+        if self.printing.is_some() {
+            return self.wheel_in_printing(self.hit(x, y), ticks);
+        }
         if self.question.is_some() {
             return;
         }
@@ -4203,8 +4438,10 @@ impl App {
             return self.wheel_in_editor(self.layout.hit(x, y), (x, y), ticks, ctrl);
         }
         if self.layout.settings.is_some_and(|area| area.contains(x, y)) {
-            self.settings_scroll = (self.settings_scroll - ticks * 60.0).max(0.0);
-            return self.relayout();
+            return self.scroll_settings(ticks);
+        }
+        if self.prefs.is_some() || self.welcome.is_some() {
+            return;
         }
         match self.layout.hit(x, y) {
             Some(Id::Film | Id::FilmBar | Id::FilmPrev | Id::FilmNext) if ctrl => {
@@ -4259,7 +4496,10 @@ impl App {
     fn icon_side_to(&mut self, x: f32) {
         let Some(row) = self.layout.rect(Id::IconSide) else { return };
         let r = ui::volume_track(row);
-        let side = small_side_at((x - r.x) / r.w);
+        self.set_small_side(small_side_at((x - r.x) / r.w));
+    }
+
+    fn set_small_side(&mut self, side: u32) {
         if side != self.how.small_side {
             if self.how.shows(SMALL) || !self.browsing {
                 self.how.small_side = side;
@@ -4271,6 +4511,13 @@ impl App {
         }
     }
 
+    fn switch_even(&mut self) {
+        self.even = !self.even;
+        self.begin_gain();
+        self.tell_volume();
+        self.listen_near();
+    }
+
     /// The numbers in it have changed.
     fn format_menu_again(&mut self) {
         let Some(m) = self.menu.take_if(|m| m.owner == Id::Formats) else { return };
@@ -4279,6 +4526,11 @@ impl App {
             new.selected = m.selected.filter(|i| *i < new.items.len());
             new.scroll_to(m.scroll);
         }
+    }
+
+    /// The zoom is being set by hand.
+    pub fn slides(&self) -> bool {
+        matches!(self.drag, Some(Drag::Slider))
     }
 
     fn slide_to(&mut self, x: f32) {
@@ -4293,6 +4545,10 @@ impl App {
     /// What is at this point. The filmstrip's arrows only count while there is
     /// something left to scroll to.
     fn hit(&self, x: f32, y: f32) -> Option<Id> {
+        if let Some([card, close]) = self.toast_card(None).filter(|[card, _]| card.contains(x, y)) {
+            let over = close.contains(x, y) && card.contains(x, y);
+            return Some(if over { Id::ToastClose } else { Id::Toast });
+        }
         let hit = self.layout.hit(x, y);
         let (before, after) = self.film_room();
         match hit {
@@ -4350,7 +4606,7 @@ impl App {
             && self.mouse.is_some_and(|(x, y)| self.fact_at(x, y).is_some())
     }
 
-    fn text_room(&self) -> f32 {
+    pub fn text_room(&self) -> f32 {
         match (&self.text, self.panel, self.layout.panel) {
             (_, Some(Panel::Info), Some(p)) => (self.info(self.gfx.as_ref()).height - p.h).max(0.0),
             (TextScan::Done(_), Some(Panel::Text), Some(p)) => self.passages_room(p.h),
@@ -4466,6 +4722,13 @@ impl App {
             Id::Face(n) => Action::Face(n),
             Id::Consent => Action::Consent,
             Id::Welcome => Action::Welcome,
+            Id::Topic(topic) => Action::Topic(topic),
+            Id::PrefsBack => Action::Settings,
+            Id::Motion(motion) => Action::Motion(motion),
+            Id::Slide(seconds) => Action::Slide(seconds),
+            Id::Enlarge => Action::Enlarge,
+            Id::Endless => Action::Endless,
+            Id::Reset => Action::Reset,
             Id::SetUp => Action::SetUp,
             Id::Usual => Action::Usual,
             Id::Backward => Action::Backward,
@@ -4483,6 +4746,7 @@ impl App {
             Id::KeepExif => Action::Export(Step::Exif),
             Id::Save => Action::Export(Step::Save { copy: false }),
             Id::SaveMenu => Action::Export(Step::Menu),
+            Id::Printing(press) => Action::Printing(PrintStep::Press(press)),
             Id::Cancel | Id::Around => Action::Export(Step::Cancel),
             // The last one is where one is already.
             Id::Crumb(n) if usize::from(n) + 1 == self.crumbs.len() => Action::EditPath,
@@ -4525,6 +4789,8 @@ impl App {
             | Id::Tray
             | Id::Ruler
             | Id::Notice
+            | Id::Toast
+            | Id::ToastClose
             | Id::VideoBar
             | Id::Seek
             | Id::Volume
@@ -4542,12 +4808,18 @@ impl App {
     }
 
     /// Back and forward on the side of the mouse: from a picture to the gallery
-    /// it is in, then up from there, and to the picture again. The people, and
-    /// the pictures of one of them, are steps on that way.
+    /// it is in, then to where one has come from, and to the picture again. The people,
+    /// and the pictures of one of them, are steps on that way.
     pub fn on_side_button(&mut self, back: bool) {
         self.menu = None;
         if self.welcome.is_some() {
             return self.act(if back { Action::Backward } else { Action::Onward });
+        }
+        if self.prefs.is_some() {
+            if back {
+                self.act(Action::Escape);
+            }
+            return;
         }
         if self.editor.is_some() {
             return self.act(if back { Action::Undo } else { Action::Redo });
@@ -4557,8 +4829,10 @@ impl App {
             return;
         }
         match (self.browsing, back) {
+            (true, true) if steps => self.step_home(),
+            (true, false) if steps && self.step_onward() => {}
             (false, true) | (true, false) => self.act(Action::Gallery),
-            (true, true) => self.act(Action::Up),
+            (true, true) => {}
             (false, false) => {}
         }
     }
@@ -4569,6 +4843,14 @@ impl App {
             match action {
                 Action::Export(step) => return self.act_in_export(step),
                 Action::Minimize | Action::Maximize | Action::Close | Action::Escape => {}
+                _ => return,
+            }
+        }
+        if self.printing.is_some() {
+            match action {
+                Action::Printing(step) => return self.act_in_printing(step),
+                Action::Escape => return self.escape(),
+                Action::Minimize | Action::Maximize | Action::Close => {}
                 _ => return,
             }
         }
@@ -4585,6 +4867,9 @@ impl App {
             }
         }
         if self.welcome.is_some() && self.act_in_welcome(action) {
+            return;
+        }
+        if self.welcome.is_none() && self.act_in_prefs(action) {
             return;
         }
         if self.editor.is_some() && self.welcome.is_none() {
@@ -4624,12 +4909,16 @@ impl App {
             }
             Action::ForGood => return self.for_good = !self.for_good,
             Action::SiteIcons => return self.site_icons = !self.site_icons,
-            Action::Even => {
-                self.even = !self.even;
-                self.begin_gain();
-                self.tell_volume();
-                return self.listen_near();
+            Action::Even => return self.switch_even(),
+            Action::Motion(motion) => return self.set_motion(motion),
+            Action::Slide(seconds) => return self.slide = seconds,
+            Action::Endless => return self.endless = !self.endless,
+            Action::Enlarge => {
+                self.enlarge = !self.enlarge;
+                return self.relayout();
             }
+            // Only in the settings.
+            Action::Topic(_) | Action::Reset => return,
             Action::ApplyEdits => {
                 if let Some(path) = self.target.take() {
                     self.ask_to_apply(self.applicable(&self.together_with(path)));
@@ -4647,17 +4936,7 @@ impl App {
             Action::Language(language) => return self.set_language(language),
             Action::UiScale(percent) => return self.set_ui_scale(percent),
             Action::TextScale(percent) => return self.set_text_scale(percent),
-            Action::Settings => {
-                if self.fullscreen {
-                    self.slideshow = false;
-                    self.effects.push(Effect::ToggleFullscreen);
-                }
-                self.panel = (self.panel != Some(Panel::Settings)).then_some(Panel::Settings);
-                self.forget_reading();
-                self.settings_scroll = 0.0;
-                self.count_stored();
-                return self.relayout();
-            }
+            Action::Settings => return self.open_prefs(),
             Action::Wheel => return self.wheel_leafs = !self.wheel_leafs,
             Action::Shades => return self.shades = !self.shades,
             Action::Rounded => return self.rounded = !self.rounded,
@@ -4725,7 +5004,14 @@ impl App {
             }
             Action::Home => {
                 // Also the way back to everything.
-                self.gallery.loaded &= std::mem::take(&mut self.only) == Only::Everything;
+                let everything = self.only == Only::Everything;
+                if self.browsing && everything && self.gallery.place == Place::Home {
+                    // One is there already.
+                    self.gallery.selected = None;
+                    return self.travel_to(0.0);
+                }
+                self.gallery.loaded &= everything;
+                self.only = Only::Everything;
                 return self.open_gallery(Place::Home);
             }
             Action::Crumb(n) => {
@@ -4796,7 +5082,7 @@ impl App {
             Action::Room(_) | Action::Cell(_) | Action::SetAspect(_) => {}
             Action::Borrow | Action::StopBorrowing | Action::CopyEdits => {}
             Action::Get | Action::Later => {}
-            Action::Print => self.effects.push(Effect::Print(path)),
+            Action::Print => self.start_printing(),
             Action::Share => self.effects.push(Effect::Share(path)),
             Action::Reveal => self.effects.push(Effect::Reveal(path)),
             Action::Wallpaper => self.effects.push(Effect::Wallpaper(path)),
@@ -4837,9 +5123,12 @@ impl App {
                 if self.panel == Some(Panel::Text) {
                     self.panel = None;
                 }
+                let was = self.photo_place();
                 self.view.fit = true;
                 self.cast_current();
                 self.relayout();
+                self.view.arrive();
+                self.spin(was);
             }
             // One file alone has neither, and what only has sound has no text.
             Action::Filmstrip if self.files.len() == 1 => {}
@@ -4861,7 +5150,7 @@ impl App {
             Action::FilmPage(n) => {
                 if let Some(film) = self.layout.film {
                     // Keeps a little of what was visible, for orientation.
-                    self.scroll_film(self.film_target + n * (film.w - 2.0 * self.strip.cell_w()));
+                    self.ride_film(self.film_target + n * (film.w - 2.0 * self.strip.cell_w()));
                 }
             }
             Action::Ocr => self.read_picture(),
@@ -4869,7 +5158,7 @@ impl App {
             Action::Slideshow => {
                 self.slideshow = !self.slideshow;
                 if self.slideshow {
-                    self.effects.push(Effect::SetTimer(Timer::Slide, SLIDE_TIME));
+                    self.effects.push(Effect::SetTimer(Timer::Slide, self.slide_time()));
                 }
                 if self.slideshow != self.fullscreen {
                     self.effects.push(Effect::ToggleFullscreen);
@@ -4891,7 +5180,12 @@ impl App {
             }
             Action::Go(d) => {
                 let Some(i) = self.index() else { return };
-                if let Some(e) = i.checked_add_signed(d).and_then(|j| self.files.get(j)) {
+                let count = self.files.len();
+                let next = match self.endless && count > 0 {
+                    true => Some((i as isize + d).rem_euclid(count as isize) as usize),
+                    false => i.checked_add_signed(d),
+                };
+                if let Some(e) = next.and_then(|j| self.files.get(j)) {
                     let path = e.path.clone();
                     self.show(path);
                 }
@@ -4918,6 +5212,12 @@ impl App {
             | Action::Close
             | Action::MoreMenu
             | Action::Settings
+            | Action::Topic(_)
+            | Action::Motion(_)
+            | Action::Slide(_)
+            | Action::Enlarge
+            | Action::Endless
+            | Action::Reset
             | Action::Home
             | Action::Crumb(_)
             | Action::Scheme(_)
@@ -4977,6 +5277,7 @@ impl App {
             | Action::Want(_)
             | Action::ApplyEdits
             | Action::Export(_)
+            | Action::Printing(_)
             | Action::ClosePanel
             | Action::Escape => unreachable!("handled above"),
         }
@@ -4987,6 +5288,8 @@ impl App {
             self.menu = menu.parent.map(|p| *p);
         } else if self.export.is_some() {
             self.end_export();
+        } else if self.printing.is_some() {
+            self.end_printing();
         } else if self.board.open && !self.browsing {
             if self.board.extra.take().is_none() {
                 if self.ask_to_discard() {
@@ -5031,6 +5334,10 @@ impl App {
 
     /// The current file has left the folder: show the one that took its place.
     pub fn on_deleted(&mut self, path: &Path) {
+        if self.browsing {
+            // The others close the gap.
+            self.shift_gallery(self.gallery.index_of(path));
+        }
         self.gallery.remove(path);
         self.chosen.remove(path);
         self.count();
@@ -5115,7 +5422,7 @@ impl App {
     /// thumbnail there, in the gallery or the filmstrip, or for a folder in the
     /// gallery.
     pub fn on_right_click(&mut self, x: f32, y: f32) {
-        if self.editor.is_some() || self.welcome.is_some() {
+        if self.editor.is_some() || self.welcome.is_some() || self.prefs.is_some() {
             return;
         }
         self.forget_name();
@@ -5666,7 +5973,11 @@ impl App {
             // This one carries a label unless the window is narrow.
             Id::Edit if self.layout.compact => (s.edit, "E"),
             Id::OpenWith => (s.open_with, ""),
-            Id::Bug => (s.report, ""),
+            Id::Bug if self.prefs.is_none() => (s.report, ""),
+            Id::PrefsBack => (s.backward, "Esc"),
+            Id::Topic(t) if self.layout.prefs.as_ref().is_some_and(|p| p.narrow) => {
+                (self.topic_texts(t).0, "")
+            }
             Id::Keep if !self.layout.keep_label => (s.save, ""),
             Id::KeepMenu => (s.more_ways, ""),
             Id::EditClose => (s.leave_editor, "Esc"),
@@ -5746,6 +6057,9 @@ impl App {
             Id::Next => (s.next, "→"),
             Id::PanelClose => (s.close, "Esc"),
             Id::SaveMenu => (s.more_ways, ""),
+            Id::Printing(ui::Press::Setup) => (s.printer_setup, ""),
+            Id::Printing(ui::Press::Lie(false)) => (s.paper_upright, ""),
+            Id::Printing(ui::Press::Lie(true)) => (s.paper_wide, ""),
             Id::Include(_) => (s.show_again, ""),
             Id::PanelCopy => (s.copy, ""),
             _ => return None,
@@ -5768,6 +6082,7 @@ impl App {
 
     pub(super) fn set_scheme(&mut self, scheme: Scheme) {
         if self.scheme != scheme {
+            self.keep_view(TURN, None);
             self.scheme = scheme;
             self.set_theme();
             self.effects.push(Effect::Frame { dark: self.theme.dark });

@@ -86,6 +86,25 @@ impl View {
         self.now = self.target;
     }
 
+    /// The same, but the picture glides there. The middle of the viewport was at
+    /// `center`.
+    pub fn glide(&mut self, s: &Stage, center: (f32, f32)) {
+        let (now, (x, y)) = (self.now, s.viewport.center());
+        self.relayout(s);
+        self.now = Pose { x: now.x + center.0 - x, y: now.y + center.1 - y, ..now };
+    }
+
+    /// Ends whatever way it is on.
+    pub fn arrive(&mut self) {
+        self.now = self.target;
+    }
+
+    /// Goes on from this much farther right and down.
+    pub fn shift(&mut self, dx: f32, dy: f32) {
+        self.now.x += dx;
+        self.now.y += dy;
+    }
+
     pub fn zoom_to_fit(&mut self, s: &Stage) {
         self.fit = true;
         self.target = Pose { scale: s.fit_scale(), x: 0.0, y: 0.0 };

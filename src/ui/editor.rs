@@ -77,6 +77,8 @@ pub struct EditInput<'a> {
 pub struct EditLayout {
     /// What everything one can change is on.
     pub card: Rect,
+    /// The buttons below that, one for each room.
+    pub rooms: Rect,
     /// One for each set, without a size if it has no plate.
     pub plates: Vec<Rect>,
     pub labels: Vec<Rect>,
@@ -147,7 +149,7 @@ pub fn editor(i: &EditInput) -> Layout {
     let mut rooms: Vec<Part> = Room::ALL.iter().map(|r| Button(Id::Room(*r), width(r))).collect();
     rooms.extend([Line, button(Id::Compare)]);
     let (w, bottom) = (width_of(&rooms), content.bottom());
-    l.island((content.center().0 - w / 2.0).max(EDGE), bottom - PLATE_H, &rooms);
+    e.rooms = l.island((content.center().0 - w / 2.0).max(EDGE), bottom - PLATE_H, &rooms);
     e.card = Rect::new(content.x, bottom - PLATE_H - GAP - CARD_H, content.w, CARD_H);
     content.h = e.card.y - GAP - content.y;
     match i.offer {
@@ -288,7 +290,7 @@ fn cells(l: &mut Layout, e: &mut EditLayout, i: &EditInput) {
 
 /// A card for something that goes on while one does something else, below the
 /// buttons at the top.
-pub fn notice(l: &mut Layout, (w, h): (f32, f32), text: f32, stop: bool) {
+pub fn notice(l: &mut Layout, (w, h): (f32, f32), text: f32) {
     let size = ((330.0 * text.max(1.0)).min(w - 2.0 * EDGE), 62.0);
     // Where it covers nothing one needs, as it may stay for minutes.
     let past = l.edit.as_ref().and_then(|e| e.panel).filter(|_| w >= 1200.0);
@@ -302,9 +304,7 @@ pub fn notice(l: &mut Layout, (w, h): (f32, f32), text: f32, stop: bool) {
     let x = right - size.0 - 6.0;
     let r = Rect::new(x, y, size.0, size.1);
     l.items.push((Id::Notice, r));
-    if stop {
-        l.items.push((Id::NoticeStop, Rect::new(r.right() - 38.0, r.y + 6.0, 32.0, 32.0)));
-    }
+    l.items.push((Id::NoticeStop, Rect::new(r.right() - 38.0, r.y + 6.0, 32.0, 32.0)));
 }
 
 #[cfg(test)]

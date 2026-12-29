@@ -9,9 +9,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 
-use crate::app::{
-    About, Action, App, Deed, Does, Effect, ICONS_BY, MenuItem, Panel, TextScan, Timer,
-};
+use crate::app::{About, Action, App, Deed, Does, Effect, ICONS_BY, MenuItem, TextScan, Timer};
 use crate::cast::Device;
 use crate::catalog::{Group, Hits, Only, Place, Sort};
 use crate::decode::{self, Pixels};
@@ -26,8 +24,8 @@ use crate::paint::Theme;
 use crate::people::Person;
 use crate::search::Engine;
 use crate::seeker::{Scan, Sight, Task};
-use crate::settings::{Backdrop, Bars, Language, Repeat, Scheme, Settings};
-use crate::ui::{Extra, Id, Rect, Room, Tab};
+use crate::settings::{Backdrop, Bars, Language, Motion, Repeat, Scheme, Settings};
+use crate::ui::{Extra, Id, Rect, Room, Tab, Topic};
 
 const PICTURES: usize = 50;
 /// Index of the white picture most scenes show.
@@ -126,6 +124,7 @@ impl Scene {
             find_text: Some(false),
             scan: Some(Pace::Slow),
             quick_draw: true,
+            motion: Motion::On,
             ..Settings::default()
         };
         let accent = if dark { [0.38, 0.80, 1.0] } else { [0.0, 0.37, 0.72] };
@@ -156,9 +155,11 @@ impl Scene {
         self.wait(|a| a.thumbs_ready());
         let begun = Instant::now();
         while begun.elapsed() < Duration::from_secs(5) {
-            // The light around a picture that is worked on goes on until then.
-            let busy = self.app.editor.as_ref().is_some_and(|e| e.busy.is_some());
-            if !self.app.step() || busy {
+            // The light around a picture that is worked on goes on until then, and that
+            // on what stands for a text.
+            let busy = self.app.editor.as_ref().is_some_and(|e| e.busy.is_some())
+                || matches!(self.app.text, crate::app::TextScan::Running);
+            if !self.app.step_by(0.04) || busy {
                 return;
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -183,6 +184,8 @@ impl Scene {
 
     /// Clicks a row of the settings after scrolling to it.
     fn click_row(&mut self, id: Id) {
+        self.app.act(Action::Topic(Topic::of(id)));
+        self.settle();
         let area = self.app.layout.settings.expect("the settings are open");
         let (x, y) = area.center();
         for _ in 0..200 {
@@ -200,6 +203,11 @@ impl Scene {
 
     fn draw(&mut self, name: &str) -> Pixels {
         let mut g = self.app.gfx.take().unwrap();
+        g.begin(self.app.size, self.app.scale * 96.0).unwrap();
+        // Everything is to be where it belongs.
+        self.app.paint(&g);
+        self.app.finish_motion();
+        g.discard();
         g.begin(self.app.size, self.app.scale * 96.0).unwrap();
         self.app.paint(&g);
         let shot = g.capture();
@@ -516,14 +524,15 @@ fn sizes_and_languages() {
     s.settle();
     s.draw("settings english");
     assert!(s.app.s.settings == "Settings" && s.app.settings().language == Language::English);
-    s.click(Id::Language(Language::Russian));
+    s.click_row(Id::Language(Language::Russian));
     assert_eq!(s.app.s.settings, "Настройки");
     s.draw("settings russian");
 
-    s.click(Id::UiScale(125));
+    s.click_row(Id::UiScale(125));
     assert_eq!((s.app.scale, s.app.width()), (1.25, 1560.0 / 1.25));
-    s.click(Id::TextScale(130));
+    s.click_row(Id::TextScale(130));
     s.draw("settings large");
+    s.app.act(Action::Escape);
     // The panel does not cover everything there.
     s.app.act(Action::Info);
     s.settle();
@@ -754,22 +763,19 @@ fn window_background_can_be_chosen() {
     s.draw("menu");
     s.app.act(Action::Settings);
     s.app.menu = None;
-    assert_eq!(s.app.panel, Some(Panel::Settings));
+    assert!(s.app.prefs.is_some());
     s.settle();
     s.draw("settings");
-    s.app.on_wheel(s.app.layout.settings.unwrap().center().0, 300.0, -99.0, false, false);
-    s.click(Id::Credit);
+    s.click_row(Id::Credit);
     assert!(s.app.effects.iter().any(|e| matches!(e, Effect::OpenLink(u) if u == ICONS_BY)));
     // The default volume follows the pointer.
-    while s.app.layout.rect(Id::DefaultVolume).unwrap().y < 120.0 {
-        s.app.on_wheel(s.app.layout.settings.unwrap().center().0, 300.0, 1.0, false, false);
-    }
+    s.app.act(Action::Topic(Topic::Video));
+    s.settle();
     let row = crate::ui::volume_track(s.app.layout.rect(Id::DefaultVolume).unwrap());
     s.app.on_mouse_down(row.x + row.w * 0.25, row.center().1);
     s.app.on_mouse_up(row.x + row.w * 0.25, row.center().1);
     assert!((s.app.settings().volume - 0.25).abs() < 0.01);
     s.draw("settings below");
-    s.app.on_wheel(row.x, 300.0, 99.0, false, false);
 
     for b in [Backdrop::MicaAlt, Backdrop::Plain] {
         s.app.effects.clear();
@@ -782,7 +788,7 @@ fn window_background_can_be_chosen() {
         assert_eq!(alpha, if b == Backdrop::Plain { 255 } else { 0 });
     }
     s.app.act(Action::Escape);
-    assert_eq!(s.app.panel, None);
+    assert!(s.app.prefs.is_none());
 }
 
 #[test]
@@ -836,9 +842,9 @@ fn buttons_float_on_the_picture() {
         s.settle();
         s.click_row(Id::Bars(Bars::Floating));
         assert_eq!(s.app.settings().bars, Bars::Floating);
-        assert!(s.app.layout.canvas.h > before && s.app.tray_visible());
         s.draw(&name("settings"));
         s.app.act(Action::ClosePanel);
+        assert!(s.app.layout.canvas.h > before && s.app.tray_visible());
         s.draw(&name("bar"));
 
         // It goes when the pointer rests on the picture, but not on the bar.
@@ -889,9 +895,10 @@ fn buttons_float_on_the_picture() {
         s.app.act(Action::Settings);
         s.settle();
         s.app.on_wheel(500.0, 200.0, -50.0, false, false);
+        s.settle();
         assert_eq!(s.app.settings_scroll, s.app.layout.settings_room);
         s.draw(&name("small"));
-        s.click(Id::Bars(Bars::Islands));
+        s.click_row(Id::Bars(Bars::Islands));
         s.app.act(Action::ClosePanel);
         s.draw(&name("small islands"));
     }
@@ -950,9 +957,10 @@ fn folders_can_be_excluded() {
     s.app.toast = None;
     s.app.act(Action::Settings);
     s.settle();
-    s.app.settings_scroll = 9999.0;
-    s.app.relayout();
+    s.app.act(Action::Topic(Topic::Gallery));
+    s.settle();
     s.draw("excluded");
+    s.app.act(Action::Escape);
     assert_eq!(s.app.gallery.list.hidden, 1);
     // Neither further down, nor in what is remembered of it.
     s.app.open_gallery(Place::Tree(folder.0.clone()));
@@ -966,7 +974,9 @@ fn folders_can_be_excluded() {
     assert_eq!(s.app.gallery.files().len(), 1);
     s.app.open_gallery(Place::Folder(folder.0.clone()));
     s.wait(|a| a.gallery.loaded);
-    s.click(Id::Include(0));
+    s.app.act(Action::Settings);
+    s.click_row(Id::Include(0));
+    s.app.act(Action::Escape);
     s.wait(|a| a.gallery.folders().len() == 2);
     assert!(s.app.excluded.is_empty());
 }
@@ -1263,12 +1273,9 @@ fn wheel_and_side_buttons() {
 
     s.app.act(Action::Settings);
     s.settle();
-    let area = s.app.layout.settings.unwrap();
-    while s.app.layout.rect(Id::Wheel).unwrap().bottom() > area.bottom() {
-        s.app.on_wheel(area.center().0, 300.0, -1.0, false, false);
-    }
-    s.click(Id::Wheel);
+    s.click_row(Id::Wheel);
     s.draw("wheel switch");
+    s.app.act(Action::Escape);
     assert!(s.app.settings().wheel_leafs);
     // A touchpad needs several messages for one step.
     s.app.on_wheel(x, y, 0.5, false, false);
@@ -2702,6 +2709,7 @@ fn the_networks_are_used() {
     s.app.act(Action::Settings);
     s.settle();
     s.draw("settings stored");
+    s.app.act(Action::Escape);
     s.app.act(Action::Edit);
     s.edited();
     s.click(Id::Room(Room::Behind));
@@ -3050,6 +3058,8 @@ fn explanations_fit() {
             s.shades_note,
             s.rounded_note,
             s.quick_draw_note,
+            s.enlarge_note,
+            s.endless_note,
             s.autoplay_note,
             s.even_note,
             s.site_icons_note,
@@ -3059,7 +3069,7 @@ fn explanations_fit() {
             s.ask_delete_note,
             s.find_text_note,
         ];
-        let options = [s.islands_note, s.floating_note, s.plain_note, s.mica_note, s.mica_alt_note];
+        let options = [s.islands_note, s.floating_note];
         let abouts = [
             s.about_text,
             s.about_formulas,
@@ -3206,8 +3216,7 @@ fn icons_are_left_out() {
         s.app.act(Action::Escape);
         s.app.act(Action::Settings);
         s.settle();
-        let row = s.app.layout.rect(Id::IconSide).unwrap();
-        s.app.on_wheel(row.center().0, 300.0, (400.0 - row.y) / 60.0, false, false);
+        s.app.act(Action::Topic(Topic::Gallery));
         s.settle();
         let track = crate::ui::volume_track(s.app.layout.rect(Id::IconSide).unwrap());
         s.draw(if dark { "icon side dark" } else { "icon side light" });
@@ -3791,13 +3800,9 @@ fn networks_in_the_settings() {
         s.app.act(Action::Settings);
         s.app.models_for_test([true, false, true, false, true, true], false);
         s.settle();
-        let panel = s.app.layout.panel.unwrap();
-        s.app.on_wheel(panel.center().0, panel.center().1, -50.0, false, false);
+        s.app.act(Action::Topic(Topic::Models));
         s.settle();
         s.draw(if dark { "models dark" } else { "models light" });
-        s.app.on_wheel(panel.center().0, panel.center().1, 6.0, false, false);
-        s.settle();
-        s.draw(if dark { "models above dark" } else { "models above light" });
     }
 }
 
@@ -3883,11 +3888,10 @@ fn welcoming_step_by_step() {
     // Later in the settings it is the same.
     s.app.act(Action::Settings);
     s.settle();
-    s.click(Id::Consent);
+    s.click_row(Id::Consent);
     s.click(Id::Yes);
     assert!(s.app.icons == Some(false) && s.app.pack.is_none());
     assert!(s.app.effects.iter().any(|e| matches!(e, Effect::DropIcons { tell: true })));
-    s.app.on_wheel(s.app.layout.settings.unwrap().center().0, 300.0, 99.0, false, false);
     s.settle();
     s.draw("usual icons");
     s.click_row(Id::Scheme(Scheme::Light));
@@ -4093,4 +4097,262 @@ fn look(s: &mut Scene, name: &str) {
         }
     }
     s.draw(name);
+}
+
+#[test]
+fn settings_take_up_the_window() {
+    let folder = Folder::new("prefs");
+    for dark in [true, false] {
+        let mut s = Scene::new(&folder.file(3), dark, Backdrop::Mica);
+        s.app.models_for_test([true, false, true, false, true, true], false);
+        s.app.excluded = vec![folder.0.clone()];
+        s.app.scan = Some(Pace::Slow);
+        s.app.act(Action::Settings);
+        for topic in Topic::ALL {
+            s.app.act(Action::Topic(topic));
+            s.settle();
+            s.draw(&format!("prefs {topic:?}{}", if dark { "" } else { " light" }));
+        }
+        // The arrows lead from one to the next.
+        s.app.act(Action::Go(-1));
+        assert_eq!(s.app.prefs.as_ref().unwrap().topic, Topic::Models);
+        for id in [Id::Enlarge, Id::Endless, Id::Slide(20), Id::Motion(Motion::Off)] {
+            s.click_row(id);
+        }
+        let now = s.app.settings();
+        assert!(!now.enlarge && now.endless && now.slide == 20 && now.motion == Motion::Off);
+        s.click_row(Id::Reset);
+        s.draw(if dark { "prefs reset" } else { "prefs reset light" });
+        s.click(Id::Yes);
+        let now = s.app.settings();
+        assert!(now.enlarge && !now.endless && now.slide == 5 && now.motion == Motion::System);
+        assert_eq!(now.excluded, std::slice::from_ref(&folder.0), "hidden folders stay");
+        s.app.size = (700, 460);
+        s.app.relayout();
+        s.app.act(Action::Topic(Topic::Viewing));
+        s.settle();
+        s.draw(if dark { "prefs small" } else { "prefs small light" });
+        // Back to where one was.
+        s.app.on_side_button(true);
+        assert!(s.app.prefs.is_none() && s.app.stage().is_some());
+    }
+}
+
+const SIX: [f32; 6] = [0.016, 0.034, 0.05, 0.05, 0.05, 0.08];
+
+/// Draws what comes next, after each of these times.
+fn watch(s: &mut Scene, name: &str, steps: &[f32]) {
+    for (n, dt) in steps.iter().enumerate() {
+        s.app.on_loaded();
+        s.app.step_by(*dt);
+        let mut g = s.app.gfx.take().unwrap();
+        g.begin(s.app.size, 96.0).unwrap();
+        s.app.paint(&g);
+        let shot = g.capture();
+        g.end(false).unwrap();
+        s.app.flow.end_frame();
+        s.app.gfx = Some(g);
+        if let Some(dir) = std::env::var_os("MITE_SHOTS") {
+            let file = Path::new(&dir).join(format!("way {name} {n}.bmp"));
+            std::fs::write(file, bmp(&on_wallpaper(&shot, true, 30.0))).unwrap();
+        }
+    }
+    s.settle();
+}
+
+/// The same in the editor.
+#[test]
+#[ignore]
+fn on_the_way_in_the_editor() {
+    let folder = Folder::new("wayedit");
+    let mut s = Scene::new(&folder.file(3), true, Backdrop::Mica);
+    let ready = |s: &mut Scene| s.wait(|a| a.editor.as_ref().is_some_and(|e| e.is_ready()));
+    s.app.start_reading_for_test();
+    watch(&mut s, "reading", &[0.016, 0.3, 0.5, 0.5]);
+    s.click(Id::PanelClose);
+    s.settle();
+    s.app.act(Action::Edit);
+    watch(&mut s, "edit", &SIX);
+    ready(&mut s);
+    s.app.act(Action::Room(Room::Crop));
+    watch(&mut s, "edit crop", &SIX);
+    let turn = s.app.controls().iter().position(|c| *c == crate::app::Control::Turn).unwrap() as u8;
+    s.app.act(Action::Cell(turn));
+    watch(&mut s, "edit turn", &SIX);
+    s.app.act(Action::Cell(turn + 1));
+    watch(&mut s, "edit flip", &SIX);
+    s.app.act(Action::Room(Room::Look));
+    watch(&mut s, "edit room", &SIX);
+    ready(&mut s);
+    s.app.act(Action::Cell(2));
+    ready(&mut s);
+    watch(&mut s, "edit look", &SIX);
+    s.app.act(Action::Room(Room::Light));
+    watch(&mut s, "edit light", &SIX);
+    s.app.act(Action::Compare);
+    watch(&mut s, "edit compare", &SIX);
+    s.app.act(Action::Compare);
+    watch(&mut s, "edit compared", &SIX);
+    s.app.act(Action::EditPanel);
+    watch(&mut s, "edit panel", &SIX);
+    s.app.leave_editor_for_test();
+    watch(&mut s, "edit gone", &SIX);
+}
+
+/// What things look like while they are on their way, for whoever wants to see it.
+#[test]
+#[ignore]
+fn on_the_way() {
+    let folder = Folder::new("way");
+    // Taken over many months, so that there is a timeline.
+    for (n, file) in std::fs::read_dir(&folder.0).unwrap().flatten().enumerate() {
+        let file = std::fs::File::options().write(true).open(file.path());
+        let when = std::time::SystemTime::now() - Duration::from_secs(20 * 86_400 * n as u64);
+        file.and_then(|f| f.set_modified(when)).ok();
+    }
+    let mut s = Scene::new(&folder.file(3), true, Backdrop::Mica);
+    watch(&mut s, "still", &[0.016]);
+    s.app.act(Action::MoreMenu);
+    watch(&mut s, "menu", &SIX);
+    s.app.act(Action::Escape);
+    watch(&mut s, "menu gone", &SIX);
+    s.app.notify("Путь скопирован");
+    watch(&mut s, "toast", &SIX);
+    s.app.act(Action::Info);
+    watch(&mut s, "info", &SIX);
+    s.app.act(Action::Info);
+    watch(&mut s, "info gone", &SIX);
+    s.app.act(Action::Draw);
+    watch(&mut s, "draw", &SIX);
+    s.app.act(Action::Draw);
+    watch(&mut s, "draw gone", &SIX);
+    s.app.act(Action::Settings);
+    watch(&mut s, "settings", &SIX);
+    s.app.act(Action::Topic(Topic::Gallery));
+    watch(&mut s, "topic", &SIX);
+    s.app.act(Action::Scheme(Scheme::Light));
+    watch(&mut s, "theme", &SIX);
+    s.app.act(Action::Scheme(Scheme::Dark));
+    s.app.act(Action::Escape);
+    watch(&mut s, "settings gone", &SIX);
+    s.app.leap((180.0, 90.0));
+    s.app.fullscreen = true;
+    let size = s.app.size;
+    s.app.resize((size.0 + 500, size.1 + 260), 1.0);
+    watch(&mut s, "full", &SIX);
+    s.app.leap((-180.0, -90.0));
+    s.app.fullscreen = false;
+    s.app.resize(size, 1.0);
+    watch(&mut s, "full gone", &SIX);
+    s.app.act(Action::Gallery);
+    s.wait(|a| a.gallery.loaded && a.thumbs_ready());
+    watch(&mut s, "gallery", &SIX);
+    s.app.act(Action::Tab(Tab::Alike));
+    s.app.question = None;
+    s.app.relayout();
+    s.wait(|a| !a.is_listing());
+    watch(&mut s, "tab", &SIX);
+    s.app.act(Action::Tab(Tab::Photos));
+    s.wait(|a| !a.is_listing() && a.thumbs_ready());
+    watch(&mut s, "tab back", &SIX);
+    let (x, y) = s.app.layout.canvas.center();
+    s.app.on_wheel(x, y, 3.0, false, true);
+    watch(&mut s, "zoom", &SIX);
+    s.app.on_wheel(x, y, -9.0, false, false);
+    s.settle();
+    // At home it would show the pictures of whoever runs this.
+    s.app.travel_to(0.0);
+    watch(&mut s, "way up", &SIX);
+    let (x, y) = s.app.gallery.cell(1).center();
+    s.app.on_mouse_move(x, y);
+    s.app.on_mouse_down(x, y);
+    s.app.on_mouse_up(x, y);
+    s.wait(|a| a.picture().is_some());
+    watch(&mut s, "open", &SIX);
+    s.app.act(Action::Gallery);
+    watch(&mut s, "close", &SIX);
+}
+
+/// Nothing is printed here, and no printer is asked.
+#[test]
+fn printing_window() {
+    use crate::printing::{Abilities, Paper, Size};
+    use crate::ui::Press;
+    let folder = Folder::new("printing");
+    let mut s = Scene::new(&folder.file(4), true, Backdrop::Mica);
+    let paper = |id, name: &str, w, h| Paper { id, name: name.to_owned(), size: (w, h) };
+    let able = Abilities {
+        papers: vec![paper(9, "A4", 210.0, 297.0), paper(13, "B5", 182.0, 257.0)],
+        media: vec![(1, "Обычная бумага".to_owned()), (2, "Глянцевая фотобумага".to_owned())],
+        color: true,
+        edges: [3.4, 3.0, 3.4, 5.0],
+        ..Default::default()
+    };
+    let press = |p| Id::Printing(p);
+    let names = ["Canon iP7200 series", "Microsoft Print to PDF"];
+    let show = |s: &mut Scene, able: Option<Abilities>, names: &[&str]| {
+        s.app.print_for_test(names, able);
+        s.wait(|a| a.printing.as_ref().is_some_and(|p| p.proof().is_some()));
+        s.settle();
+    };
+    show(&mut s, None, &names);
+    s.draw("print asked");
+    assert!(!s.app.printing.as_ref().unwrap().is_ready());
+    s.click(press(Press::Go));
+    assert!(s.app.printing.is_some(), "it is not known yet how to print");
+    s.app.act(Action::Escape);
+    assert!(s.app.printing.is_none());
+
+    show(&mut s, Some(able.clone()), &names);
+    s.draw("print page");
+    let p = s.app.printing.as_ref().unwrap();
+    assert!(p.is_ready() && p.page() == (297.0, 210.0), "a wide photo on wide paper");
+    s.app.act(Action::Go(1));
+    assert_eq!(s.app.current, Some(folder.file(4)), "nothing else reacts");
+    s.click(press(Press::Printer));
+    assert_eq!(s.app.menu.as_ref().unwrap().items.len(), 2);
+    s.draw("print menu");
+    s.app.act(Action::Escape);
+    assert!(s.app.menu.is_none() && s.app.printing.is_some());
+    s.click(press(Press::Lie(false)));
+    s.click(press(Press::Size(2)));
+    s.click(press(Press::Fill(true)));
+    let (x, y) = s.app.layout.rect(press(Press::Copies)).unwrap().center();
+    s.app.on_wheel(x, y, 1.0, false, false);
+    s.click(press(Press::More));
+    let p = s.app.printing.as_ref().unwrap();
+    assert_eq!((p.size, p.copies, p.wide, p.fill), (Size::Cm(10, 15), 3, false, true));
+    s.draw("print small");
+
+    // What was chosen stays for the next photo.
+    s.click(press(Press::Cancel));
+    s.app.size = (crate::ui::MIN_W as u32, crate::ui::MIN_H as u32);
+    show(&mut s, Some(able), &names);
+    let p = s.app.printing.as_ref().unwrap();
+    assert_eq!((p.size, p.copies, p.fill), (Size::Cm(10, 15), 1, true));
+    s.draw("print narrow");
+    s.app.act(Action::Escape);
+    s.app.size = (1560, 820);
+    show(&mut s, None, &[]);
+    s.draw("print none");
+    s.click(press(Press::Add));
+    assert!(s.app.effects.iter().any(|e| matches!(e, Effect::PrinterSettings)));
+}
+
+/// Whoever opens a folder from somewhere else gets back there, not to the one above.
+#[test]
+fn side_buttons_return_to_where_one_was() {
+    let folder = Folder::new("sides");
+    let deep = folder.0.join("Trips").join("Sea");
+    std::fs::create_dir_all(&deep).unwrap();
+    let mut s = Scene::new(&folder.file(1), true, Backdrop::Mica);
+    let (from, to) = (Place::Tree(folder.0.clone()), Place::Folder(deep.clone()));
+    s.app.open_gallery(from.clone());
+    s.app.open_gallery(to.clone());
+    s.app.on_side_button(true);
+    assert!(s.app.gallery.place == from, "{:?}", s.app.gallery.place);
+    s.app.on_side_button(false);
+    assert!(s.app.gallery.place == to, "{:?}", s.app.gallery.place);
+    s.app.on_side_button(true);
+    assert!(s.app.gallery.place == from && s.app.browsing);
 }
