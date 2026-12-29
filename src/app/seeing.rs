@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use super::{About, App, Effect, Timer};
 #[cfg(test)]
 use crate::catalog::Hits;
-use crate::catalog::{Only, Place, Query, within};
+use crate::catalog::{Known, Only, Place, Query, within};
 use crate::fetch::Brain;
 use crate::gallery::Gallery;
 use crate::loader::Job;
@@ -54,6 +54,8 @@ impl App {
         Senses {
             seen: self.clever && self.has(Brain::Search),
             written: self.clever && self.wants_texts() && self.has(Brain::Text),
+            // Names are only names.
+            met: self.has(Brain::People),
         }
     }
 
@@ -86,7 +88,7 @@ impl App {
 
     /// What has to be known before pictures are looked at. There is something if
     /// they never were, or if there are many new ones.
-    fn about_scan(&mut self) -> Option<About> {
+    pub(super) fn about_scan(&mut self) -> Option<About> {
         if self.scan.is_none() {
             // An older version may have dropped the answer, but not the results.
             let done = |path: PathBuf| std::fs::metadata(path).is_ok_and(|m| m.len() > 0);
@@ -97,7 +99,8 @@ impl App {
             self.look_at_pictures();
         }
         let pace = self.scan.unwrap_or(Pace::Slow);
-        (self.unseen.waiting > 0).then_some(About::Scanning(pace))
+        let many = self.unseen.waiting >= WORTH_ASKING && !self.may_scan();
+        many.then_some(About::Scanning(pace))
     }
 
     pub(super) fn answer_finding(&mut self, [seen, written]: [bool; 2]) {
@@ -184,10 +187,11 @@ impl App {
     }
 
     /// Everything at this place may be looked at, however much it is.
-    fn allow_scan(&mut self) {
+    pub(super) fn allow_scan(&mut self) {
         self.scan_on = Some(self.gallery.place.key());
         self.scan_card = true;
-        self.look_again();
+        self.looked_at = None;
+        self.look(true);
     }
 
     /// One wanted to search in the first place.
@@ -264,7 +268,7 @@ impl App {
     #[cfg(test)]
     pub fn seen_for_test(&mut self, scan: Scan) {
         let known = self.gallery.known.clone().unwrap();
-        self.looked_at = Some((known, self.excluded.clone(), Senses::default()));
+        self.looked_at = Some((known, self.excluded.clone(), Senses::default(), true));
         self.on_seen(scan);
     }
 
@@ -339,7 +343,7 @@ impl App {
 
     /// Its network is gone, or about to be.
     pub(super) fn forget_looks(&mut self) {
-        if !self.wants_texts() {
+        if !self.wants_texts() && !self.has(Brain::People) {
             (self.scan, self.put_off, self.scan_on) = (None, false, None);
         }
         self.effects.push(Effect::SaveSettings);
@@ -358,29 +362,63 @@ impl App {
         self.loader.urgent(Job::StopLooking);
     }
 
-    fn look_again(&mut self) {
-        self.looked_at = None;
-        self.look_at_pictures();
+    pub(super) fn look_again(&mut self) {
+        let begun = self.looked_at.take().is_some_and(|l| l.3);
+        self.look(begun);
     }
 
-    /// Has the pictures of this gallery looked at, so that they can be found.
+    /// Somebody is searching, or wants to see which pictures are alike.
+    fn seeks(&self) -> bool {
+        self.browsing
+            && (self.search.active
+                || !self.how.search.trim().is_empty()
+                || self.only != Only::Everything)
+    }
+
+    /// Whether everything here may be looked at, however much it is.
+    fn may_scan(&self) -> bool {
+        let here = self.gallery.place.key();
+        self.scan_on.as_ref().is_some_and(|d| d.as_os_str().is_empty() || within(&here, d))
+    }
+
+    /// The network for it has arrived.
+    pub(super) fn look_after_getting(&mut self) {
+        self.look(self.scan_on.is_some());
+    }
+
+    /// Has the pictures of this gallery looked at, so that they can be found. Until
+    /// somebody searches for something, they are only counted.
     pub(super) fn look_at_pictures(&mut self) {
+        if self.browsing {
+            self.look(false);
+        }
+    }
+
+    fn look(&mut self, asked: bool) {
+        let begin = asked || self.seeks();
         let Some(pace) = self.scan else { return };
         let mut by = self.senses();
-        // To find those that are alike, that button need not be on.
-        by.seen |= self.only != Only::Everything && self.has(Brain::Search);
+        // To find those that are alike, or people, that button need not be on.
+        match self.only {
+            Only::Everything => by.met &= self.clever,
+            Only::Alike | Only::Like(_) => by.seen = self.has(Brain::Search),
+            Only::People(_) | Only::Person(_) => by = Senses { met: by.met, ..Senses::default() },
+        }
         let Some(known) = self.gallery.known.clone().filter(|_| by.any()) else { return };
-        let these = Some((known.clone(), self.excluded.clone(), by));
-        if self.looked_at == these {
+        let these = (known.clone(), self.excluded.clone(), by, begin);
+        let same = |l: &(Known, Vec<PathBuf>, Senses, bool)| {
+            (&l.0, &l.1, l.2) == (&these.0, &these.1, these.2) && (l.3 || !begin)
+        };
+        if self.looked_at.as_ref().is_some_and(same) {
             return;
         }
-        self.looked_at = these;
+        self.looked_at = Some(these);
         let (place, how) = (self.gallery.place.clone(), self.how.clone());
-        let allowed = self
-            .scan_on
-            .as_ref()
-            .is_some_and(|dir| dir.as_os_str().is_empty() || within(&place.key(), dir));
-        let limit = if allowed { usize::MAX } else { WORTH_ASKING };
+        let limit = match begin {
+            false => 0,
+            true if self.may_scan() => usize::MAX,
+            true => WORTH_ASKING,
+        };
         let (only, excluded) = (Only::Everything, self.excluded.clone());
         let query = Query { place, how, only, by, excluded, known: Some(known) };
         self.loader.later(Job::Look(query, pace, limit));
@@ -413,7 +451,7 @@ impl App {
         }
         // Whoever has begun to look through what was found is not to lose their place.
         let still = self.gallery.target <= 0.0 && self.chosen.is_empty();
-        let pause = if self.only == Only::Alike { 10 } else { 2 };
+        let pause = if matches!(self.only, Only::Alike | Only::People(_)) { 10 } else { 2 };
         let news = before.left > 0 || scan.left > 0;
         if news && (ends || (still && self.sought.elapsed() > Duration::from_secs(pause))) {
             self.search_anew();
@@ -443,6 +481,7 @@ impl App {
         match self.unseen.task {
             Task::See => self.s.scanning,
             Task::Read => self.s.reading_all,
+            Task::Meet => self.s.meeting_all,
         }
     }
 
@@ -468,8 +507,16 @@ impl App {
         if self.only == only || !self.browsing {
             return;
         }
-        self.only = only;
+        let before = std::mem::replace(&mut self.only, only);
+        if self.only.is_above(&before) {
+            self.ahead.push(before);
+        } else if self.ahead.last() == Some(&self.only) {
+            self.ahead.pop();
+        } else {
+            self.ahead.clear();
+        }
         self.end_search();
+        self.person = None;
         let (place, known) = (self.gallery.place.clone(), self.gallery.known.take());
         self.gallery = Gallery::new(place.clone());
         self.gallery.known.clone_from(&known);
@@ -483,6 +530,26 @@ impl App {
         self.queue(job, true);
         self.look_at_pictures();
         self.relayout();
+    }
+
+    /// One step up from the pictures of somebody, or from another tab. Tells whether
+    /// there was one.
+    pub(super) fn go_above(&mut self) -> bool {
+        let Some(above) = self.only.above() else { return false };
+        self.set_only(above);
+        true
+    }
+
+    /// Where one has stepped back from.
+    pub(super) fn go_ahead(&mut self) -> bool {
+        match self.ahead.last().cloned() {
+            None => return false,
+            // What these take may be gone by now.
+            Some(Only::People(false)) => self.show_people(),
+            Some(only @ (Only::Alike | Only::Like(_))) => self.show_alike(only),
+            Some(only) => self.set_only(only),
+        }
+        true
     }
 
     /// The same for pictures like others, after asking for what that takes.
@@ -540,10 +607,16 @@ impl App {
 
     /// What the button for that says, if there is one.
     pub fn spare_label(&self) -> Option<String> {
+        if let Some(text) = self.unseen_label() {
+            return Some(text);
+        }
         let some = self.only == Only::Alike && !self.gallery.files().is_empty();
         some.then(|| match self.chosen_count() {
             0 => self.s.choose_spare.to_owned(),
-            n => format!("{} {}", self.s.delete_all, self.s.count(n, self.s.files)),
+            n if self.for_good => {
+                format!("{}: {}", self.s.delete_all, self.s.count(n, self.s.files))
+            }
+            n => format!("{}: {}", self.s.to_bin, self.s.count(n, self.s.files)),
         })
     }
 }

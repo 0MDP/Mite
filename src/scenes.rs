@@ -23,8 +23,9 @@ use crate::i18n::strings;
 use crate::loader::Loader;
 use crate::meaning::Pace;
 use crate::paint::Theme;
+use crate::people::Person;
 use crate::search::Engine;
-use crate::seeker::{Scan, Task};
+use crate::seeker::{Scan, Sight, Task};
 use crate::settings::{Backdrop, Bars, Language, Repeat, Settings};
 use crate::ui::{Extra, Id, Rect, Room, Tab};
 
@@ -742,6 +743,9 @@ fn window_background_can_be_chosen() {
     s.click(Id::Credit);
     assert!(s.app.effects.iter().any(|e| matches!(e, Effect::OpenLink(u) if u == ICONS_BY)));
     // The default volume follows the pointer.
+    while s.app.layout.rect(Id::DefaultVolume).unwrap().y < 120.0 {
+        s.app.on_wheel(s.app.layout.settings.unwrap().center().0, 300.0, 1.0, false, false);
+    }
     let row = crate::ui::volume_track(s.app.layout.rect(Id::DefaultVolume).unwrap());
     s.app.on_mouse_down(row.x + row.w * 0.25, row.center().1);
     s.app.on_mouse_up(row.x + row.w * 0.25, row.center().1);
@@ -3123,16 +3127,38 @@ fn icons_are_left_out() {
         s.settle();
         s.draw(if dark { "icons dark" } else { "icons light" });
 
+        // Files of that format go along, but can also be switched alone.
+        let toggle = |s: &mut Scene, action: Action| {
+            let (x, y) = row_of(&s.app, action);
+            s.app.on_mouse_move(x, y);
+            s.app.on_mouse_down(x, y);
+            s.app.on_mouse_up(x, y);
+        };
+        let shows = |a: &App| [crate::catalog::SMALL, "ico"].map(|ext| a.how.shows(ext));
+        toggle(&mut s, Action::Small);
+        assert_eq!(shows(&s.app), [true, true]);
+        s.app.act(Action::Escape);
+        s.app.how.show("ico", false);
+        assert_eq!(shows(&s.app), [true, false]);
+        s.click(Id::Formats);
+        toggle(&mut s, Action::Small);
+        assert_eq!(shows(&s.app), [false, false]);
+
         // Up to which size is up to the user.
-        let menu = s.app.menu.as_ref().unwrap();
-        let row = menu.items.iter().position(|i| i.action == Action::SmallSlider).unwrap();
-        let slider = App::small_slider(menu.row(row));
-        let y = slider.center().1;
-        s.app.on_mouse_down(slider.center().0, y);
-        s.app.on_mouse_move(slider.right() - 40.0, y);
-        s.app.on_mouse_up(slider.right() - 40.0, y);
+        s.app.act(Action::Escape);
+        s.app.act(Action::Settings);
+        s.settle();
+        let row = s.app.layout.rect(Id::IconSide).unwrap();
+        s.app.on_wheel(row.center().0, 300.0, (400.0 - row.y) / 60.0, false, false);
+        s.settle();
+        let track = crate::ui::volume_track(s.app.layout.rect(Id::IconSide).unwrap());
+        s.draw(if dark { "icon side dark" } else { "icon side light" });
+        let y = track.center().1;
+        s.app.on_mouse_down(track.center().0, y);
+        s.app.on_mouse_move(track.right() - 40.0, y);
+        s.app.on_mouse_up(track.right() - 40.0, y);
         assert!(s.app.how.small_side > 200, "{}", s.app.how.small_side);
-        s.wait(|a| a.gallery.files().len() == PICTURES && count(a) == "2");
+        s.wait(|a| a.gallery.files().len() == PICTURES);
         let settings = s.app.settings();
         assert_eq!(settings.how.small_side, s.app.how.small_side);
         assert!(!settings.how_at(&s.app.gallery.place).shows(crate::catalog::SMALL));
@@ -3161,6 +3187,9 @@ fn found_parts_and_typed_text() {
         s.settle();
         assert_eq!(s.app.gallery.stuck().map(|h| h.0), Some(&crate::catalog::Heading::Written));
         s.draw(if dark { "stuck dark" } else { "stuck light" });
+        let band = s.app.gallery.band().unwrap();
+        let there = |y: f32| s.app.gallery.picture_at(band.x + 60.0, y);
+        assert!(there(band.bottom() - 2.0).is_none() && there(band.bottom() + 2.0).is_some());
 
         // With the mouse: a part, then a word.
         let search = s.app.layout.rect(Id::Search).unwrap();
@@ -3249,6 +3278,247 @@ fn only_the_best_is_kept() {
         s.app.act(Action::Search);
         assert!(s.app.only == Only::Everything && s.app.typing());
     }
+}
+
+/// Whoever is on several pictures is listed, and can be given a name.
+#[test]
+fn people_are_listed_and_named() {
+    let folder = Folder::new("people");
+    let person = |n: usize, name: &str, count: usize| Person {
+        id: (n as u64, 0),
+        name: name.to_owned(),
+        hidden: false,
+        cover: folder.file(n),
+        at: Rect::new(0.3, 0.2, 0.3, 0.3),
+        files: (n..n + count).map(|n| folder.file(n)).collect(),
+        faces: vec![(n as u64, 0)],
+    };
+    let all = || {
+        let names = ["Анна", "Пётр Иванович Длиннофамильный", "", "", "", "", "", "", ""];
+        names.iter().enumerate().map(|(n, name)| person(n * 3, name, 12 - n)).collect()
+    };
+    for dark in [true, false] {
+        let mut s = Scene::new(&folder.file(4), dark, Backdrop::Mica);
+        s.click(Id::Gallery);
+        s.wait(|a| a.gallery.loaded);
+        // Without its network there is only a question.
+        s.click(Id::Tab(Tab::People));
+        assert_eq!(s.app.question.as_ref().map(|q| &q.about), Some(&About::People));
+        s.draw(if dark { "ask people dark" } else { "ask people light" });
+        s.click(Id::No);
+        assert!(s.app.only == Only::Everything);
+        s.wait(|a| a.gallery.files().len() == PICTURES);
+
+        s.app.set_only(Only::People(false));
+        s.wait(|a| !a.is_listing());
+        s.app.people_for_test(all());
+        assert!(s.app.layout.rect(Id::Look).is_none() && s.app.layout.rect(Id::Sort).is_none());
+        s.wait(|a| a.portraits.len() == 9);
+        // Only the round picture reacts, not what is around it.
+        let r = s.app.gallery.folder(1);
+        let (x, y) = s.app.gallery.face(1).center();
+        assert_eq!(s.app.gallery.folder_at(r.x + 3.0, y), None);
+        assert_eq!(s.app.gallery.folder_at(x - 50.0, y - 50.0), None);
+        assert_eq!(s.app.gallery.folder_at(x - 50.0, y), Some(1));
+        s.app.on_mouse_move(x, y);
+        s.settle();
+        assert!(s.app.lit(1) > 0.9);
+        s.draw(if dark { "everybody dark" } else { "everybody light" });
+        // Somebody is hidden.
+        s.app.on_right_click(x, y);
+        s.settle();
+        s.draw(if dark { "person menu dark" } else { "person menu light" });
+        let items = &s.app.menu.as_ref().unwrap().items;
+        assert!(items.iter().any(|i| i.action == Action::HidePerson((3, 0), true)));
+        s.app.act(Action::HidePerson((3, 0), true));
+        s.app.act(Action::Escape);
+        let mut some: Vec<Person> = all();
+        some[1].hidden = true;
+        s.app.people_for_test(some.clone());
+        assert_eq!(s.app.gallery.list.people.len(), 8);
+        s.settle();
+        s.draw(if dark { "some hidden dark" } else { "some hidden light" });
+        s.click(Id::Spare);
+        assert!(s.app.only == Only::People(true));
+        s.wait(|a| !a.is_listing());
+        s.app.people_for_test(some);
+        assert_eq!(s.app.gallery.list.people.len(), 1);
+        s.settle();
+        s.draw(if dark { "hidden people dark" } else { "hidden people light" });
+        s.app.act(Action::HidePerson((3, 0), false));
+        assert!(s.app.only == Only::People(false), "that was the last one");
+        s.wait(|a| !a.is_listing());
+        s.app.people_for_test(all());
+        s.app.on_mouse_down(x, y);
+        s.app.on_mouse_up(x, y);
+        assert_eq!(s.app.only, Only::Person((3, 0)));
+        s.wait(|a| !a.is_listing());
+        s.app.people_for_test(vec![person(3, "Пётр Иванович Длиннофамильный", 11)]);
+        assert_eq!(s.app.gallery.files().len(), 11);
+        assert!(s.app.layout.rect(Id::Sort).is_some(), "their pictures can be sorted");
+        s.click(Id::PersonName);
+        assert!(s.app.typing() && s.app.who.is_all());
+        s.app.type_text("Отец");
+        s.settle();
+        s.draw(if dark { "one person dark" } else { "one person light" });
+        s.app.end_name(false);
+        assert!(s.app.who.text().starts_with("Пётр"), "changed one's mind");
+        s.click(Id::PersonName);
+        s.app.type_text(" Отец ");
+        s.app.end_name(true);
+        assert_eq!((s.app.who.text(), s.app.typing()), ("Отец", false));
+        assert_eq!(s.app.person().map(|p| p.name.as_str()), Some("Отец"));
+        s.click(Id::AllPeople);
+        assert!(s.app.only == Only::People(false));
+        s.app.act(Action::Escape);
+        assert!(s.app.only == Only::Everything && s.app.browsing);
+
+        // The buttons on the side of the mouse take the same steps, and back again.
+        s.app.models = [true; crate::fetch::Brain::ALL.len()];
+        let mut side = |back, only: Only| {
+            s.app.on_side_button(back);
+            s.app.question = None;
+            assert!(s.app.only == only && s.app.browsing, "{:?}", s.app.only);
+        };
+        side(false, Only::People(false));
+        side(false, Only::Person((3, 0)));
+        side(true, Only::People(false));
+        side(false, Only::Person((3, 0)));
+        side(true, Only::People(false));
+        side(true, Only::Everything);
+        s.app.set_only(Only::Alike);
+        s.app.on_side_button(true);
+        assert!(s.app.only == Only::Everything);
+        s.app.set_only(Only::People(true));
+        s.app.set_only(Only::People(false));
+        s.app.set_only(Only::Alike);
+        s.app.set_only(Only::Everything);
+        s.app.set_only(Only::Person((3, 0)));
+        s.app.on_side_button(false);
+        assert!(!s.app.browsing, "nothing is ahead but the picture");
+        s.app.on_side_button(true);
+        assert!(s.app.browsing && s.app.only == Only::Person((3, 0)));
+    }
+}
+
+/// Those who are known have frames on a picture, and a card that leads to theirs.
+#[test]
+fn people_are_pointed_out_on_a_picture() {
+    let folder = Folder::new("sights");
+    let sight = |id: u64, name: &str, x: f32| Sight {
+        id: (id, 0),
+        at: Rect::new(x, 0.25, 0.14, 0.24),
+        name: name.to_owned(),
+        count: 12,
+    };
+    for dark in [true, false] {
+        let mut s = Scene::new(&folder.file(4), dark, Backdrop::Mica);
+        let who = vec![sight(1, "Анна Петрова", 0.2), sight(2, "", 0.6)];
+        s.app.sights_for_test(who);
+        let (x, y) = s.app.face_frame(0).unwrap().center();
+        s.app.on_mouse_move(x, y);
+        s.settle();
+        assert_eq!(s.app.face_card().unwrap().0.name, "Анна Петрова");
+        s.draw(if dark { "face name dark" } else { "face name light" });
+        // It is turned with the picture.
+        let before = s.app.face_frame(0).unwrap();
+        s.app.act(Action::Rotate(1));
+        s.settle();
+        let after = s.app.face_frame(0).unwrap();
+        assert!(after.y < before.y + before.h && after.center().0 > s.app.layout.canvas.center().0);
+        s.app.act(Action::Rotate(3));
+        s.settle();
+        let (x, y) = s.app.face_frame(1).unwrap().center();
+        s.app.on_mouse_move(x, y);
+        s.settle();
+        let (x, y) = s.app.face_card().unwrap().1.center();
+        s.app.on_mouse_move(x, y);
+        assert!(s.app.face_card().is_some(), "the card can be reached");
+        s.app.on_mouse_down(x, y);
+        s.app.on_mouse_up(x, y);
+        assert!(s.app.browsing && s.app.gallery.place == Place::Home);
+        assert!(s.app.only == Only::Person((2, 0)) && s.app.sights().is_empty());
+    }
+}
+
+/// If the Recycle Bin is not wanted, even a single file is asked about.
+#[test]
+fn files_can_be_deleted_for_good() {
+    let folder = Folder::new("for good");
+    let mut s = Scene::new(&folder.file(4), true, Backdrop::Mica);
+    s.app.ask_delete = false;
+    s.app.act(Action::ForGood);
+    s.app.effects.clear();
+    s.app.act(Action::Delete);
+    assert!(s.app.question.is_some() && s.app.effects.is_empty());
+    s.settle();
+    assert!(s.app.layout.rect(Id::NotAgain).is_none());
+    s.draw("delete for good");
+    s.click(Id::No);
+    assert!(!s.app.effects.iter().any(|e| matches!(e, Effect::Destroy(_))));
+    s.app.act(Action::Delete);
+    s.click(Id::Yes);
+    let gone = |e: &Effect| matches!(e, Effect::Destroy(p) if *p == [folder.file(4)]);
+    assert!(s.app.effects.iter().any(gone));
+    assert!(!s.app.effects.iter().any(|e| matches!(e, Effect::Recycle(_))));
+}
+
+/// Finds the people on the pictures in `MITE_PICTURES` with the networks in
+/// `MITE_MODELS`.
+#[test]
+#[ignore]
+fn real_people_are_found() {
+    let dir = PathBuf::from(std::env::var_os("MITE_PICTURES").unwrap());
+    let file = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let mut s = Scene::new_with(&file, true, std::fs::read_dir(&dir).unwrap().count());
+    s.click(Id::Gallery);
+    s.wait(|a| a.gallery.loaded);
+    s.app.scan = Some(Pace::Fast);
+    s.click(Id::Tab(Tab::People));
+    assert!(s.app.question.is_none(), "there are only a few");
+    s.wait(|a| a.unseen.left > 0);
+    assert_eq!(s.app.unseen.task, Task::Meet);
+    let begun = Instant::now();
+    s.wait(|a| a.unseen.left == 0);
+    println!("{:?} in {:?}", s.app.unseen, begun.elapsed());
+    s.wait(|a| !a.is_listing() && !a.gallery.list.people.is_empty());
+    let count = |s: &Scene| s.app.gallery.list.people.len();
+    for p in &s.app.gallery.list.people {
+        let names: Vec<_> = p.files.iter().map(|f| f.file_stem().unwrap()).collect();
+        println!("{names:?}");
+    }
+    let before = count(&s);
+    s.wait(|a| a.portraits.len() >= before.min(12));
+    s.settle();
+    s.draw("real people");
+    let (x, y) = s.app.gallery.folder(0).center();
+    s.app.on_mouse_down(x, y);
+    s.app.on_mouse_up(x, y);
+    s.wait(|a| !a.is_listing());
+    let files = s.app.gallery.files().len();
+    assert!(files > 1);
+    s.click(Id::PersonName);
+    s.app.type_text("Анна");
+    s.app.end_name(true);
+    s.app.act(Action::Search);
+    s.app.type_text("анна");
+    s.wait(|a| !a.is_listing() && a.gallery.files().len() == files);
+    s.settle();
+    s.draw("real person found");
+    s.click(Id::Tab(Tab::People));
+    s.wait(|a| !a.is_listing() && !a.gallery.list.people.is_empty());
+    assert_eq!((count(&s), &*s.app.gallery.list.people[0].name), (before, "Анна"));
+
+    // They are pointed out on each of their pictures.
+    let on = s.app.gallery.list.people[0].files.clone();
+    s.app.open(on[1].clone());
+    s.wait(|a| !a.sights().is_empty());
+    assert!(s.app.sights().iter().any(|who| who.name == "Анна" && who.count == files));
+    let i = s.app.sights().iter().position(|who| who.name == "Анна").unwrap();
+    let (x, y) = s.app.face_frame(i).unwrap().center();
+    s.app.on_mouse_move(x, y);
+    s.settle();
+    s.draw("real person pointed out");
 }
 
 /// Before pictures are looked at, one can hide folders and say when and how fast.
@@ -3354,6 +3624,9 @@ fn new_pictures_wait_only_if_there_are_many() {
     let mut s = Scene::new_with(&few.0.join(all[0].file_name().unwrap()), true, PICTURES + 30);
     s.app.scan = Some(Pace::Fast);
     s.click(Id::Gallery);
+    s.wait(|a| a.unseen.waiting > 0);
+    assert_eq!((s.app.unseen.waiting, s.app.unseen.left), (PICTURES + 30, 0), "only counted");
+    s.click(Id::Search);
     s.wait(|a| a.unseen.left > 0);
     s.wait(|a| a.unseen.left == 0);
     assert!(s.app.question.is_none() && s.app.notice().is_none(), "without a word");
@@ -3458,7 +3731,7 @@ fn networks_in_the_settings() {
     for dark in [true, false] {
         let mut s = Scene::new(&folder.file(4), dark, Backdrop::Mica);
         s.app.act(Action::Settings);
-        s.app.models_for_test([true, false, true, false, true], false);
+        s.app.models_for_test([true, false, true, false, true, true], false);
         s.settle();
         let panel = s.app.layout.panel.unwrap();
         s.app.on_wheel(panel.center().0, panel.center().1, -50.0, false, false);

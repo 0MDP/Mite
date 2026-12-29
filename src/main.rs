@@ -32,6 +32,7 @@ mod model;
 mod ocr;
 mod originals;
 mod paint;
+mod people;
 mod remembered;
 mod rescue;
 #[cfg(test)]

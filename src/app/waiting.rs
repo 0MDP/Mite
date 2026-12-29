@@ -11,7 +11,7 @@ use super::{About, App, Effect, Timer};
 use crate::drawing::{Content, Layer};
 use crate::edit::Recipe;
 use crate::export::{Format, Plan, Sample};
-use crate::fetch::{Brain, Progress};
+use crate::fetch::{self, Brain, Progress};
 use crate::folder;
 use crate::gfx::Symbol;
 use crate::loader::Job;
@@ -76,6 +76,14 @@ impl App {
         self.relayout();
     }
 
+    /// Whoever has had an earlier version of the one that reads gets this one as well,
+    /// as soon as it is needed.
+    pub(super) fn renew(&mut self) {
+        if fetch::folder().is_some_and(|dir| Brain::Text.is_outdated(&dir)) {
+            self.get(Brain::Text);
+        }
+    }
+
     /// Whoever switches it off does not want what is there of it, either.
     pub(super) fn stop_getting(&mut self, brain: Brain) {
         self.fetch_next.retain(|b| *b != brain);
@@ -104,13 +112,18 @@ impl App {
         if let Some((title, note, well)) = ended {
             self.tell(title.to_owned(), note.to_owned(), well);
         }
+        if let Some(dir) = fetch::folder().filter(|_| progress == Progress::Finished) {
+            brain.tidy(&dir);
+        }
         self.count_stored();
         self.warm_up_eraser();
         if progress == Progress::Finished && matches!(brain, Brain::Text | Brain::Formulas) {
             self.on_reader();
         }
-        if progress == Progress::Finished && matches!(brain, Brain::Search | Brain::Text) {
-            self.look_at_pictures();
+        if progress == Progress::Finished
+            && matches!(brain, Brain::Search | Brain::Text | Brain::People)
+        {
+            self.look_after_getting();
             self.search_anew();
         }
         if let Some(next) = self.fetch_next.pop_front() {
@@ -158,6 +171,7 @@ impl App {
             let (title, symbol) = match task {
                 Look::See => (s.scanning, Symbol::Sparkles),
                 Look::Read => (s.reading_all, Symbol::Letters),
+                Look::Meet => (s.meeting_all, Symbol::People),
             };
             return Some(Notice {
                 title: title.to_owned(),
@@ -174,6 +188,7 @@ impl App {
             Brain::Eraser => s.getting_eraser,
             Brain::Cutter => s.getting_cutter,
             Brain::Search => s.getting_search,
+            Brain::People => s.getting_people,
         };
         let all = f.brain.bytes();
         let mb = |bytes: f64| s.number(bytes / 1e6, if bytes < 10e6 { 1 } else { 0 });

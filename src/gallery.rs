@@ -15,6 +15,9 @@ pub const PAD: f32 = 24.0;
 const FOLDER_W: f32 = 230.0;
 const FOLDER_H: f32 = 46.0;
 const HEADING: f32 = 48.0;
+/// A person: a round face, the name, and the number of pictures.
+const PERSON: (f32, f32) = (148.0, 180.0);
+pub const FACE: f32 = 116.0;
 /// Where a heading that stays on screen ends.
 pub const STUCK: f32 = 46.0;
 const BAR_W: f32 = 14.0;
@@ -130,7 +133,21 @@ impl Gallery {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.files().is_empty() && self.folders().is_empty()
+        self.files().is_empty() && self.folder_count() == 0
+    }
+
+    /// Folders, or what is in their place.
+    fn folder_count(&self) -> usize {
+        self.list.folders.len().max(self.list.people.len())
+    }
+
+    /// The people that can be seen, or are about to be.
+    pub fn people_near(&self) -> impl Iterator<Item = usize> {
+        let (top, bottom) = (self.target - 0.3 * self.area.h, self.target + 1.3 * self.area.h);
+        let near = move |r: &Rect| r.bottom() > top && r.y < bottom;
+        let all = if self.list.people.is_empty() { &[][..] } else { &self.folder_cells[..] };
+        let near: Vec<usize> = (0..all.len()).filter(|i| near(&all[*i])).collect();
+        near.into_iter()
     }
 
     fn aspect(&self, index: usize) -> f32 {
@@ -194,6 +211,9 @@ impl Gallery {
         let whole = (width - (columns - 1.0) * GAP) / columns;
         self.folder_cells.clear();
         self.folder_heads.clear();
+        if !self.list.people.is_empty() {
+            return self.place_people(width);
+        }
         let kinds = &self.list.kinds;
         let suggested = kinds.iter().filter(|k| **k == Kind::Suggested).count();
         let (mut x, mut y) = (PAD, 8.0);
@@ -217,6 +237,22 @@ impl Gallery {
             x += w + GAP;
         }
         if kinds.is_empty() { 0.0 } else { y + FOLDER_H + GAP }
+    }
+
+    fn place_people(&mut self, width: f32) -> f32 {
+        let (w, h) = PERSON;
+        // The first and the last face of a row are at the edges.
+        let beside = (w - FACE) / 2.0;
+        let width = width + 2.0 * beside;
+        let columns = (width / w).floor().max(1.0);
+        let wide = if columns > 1.0 { (width - w) / (columns - 1.0) } else { width };
+        let n = self.list.people.len();
+        for i in 0..n {
+            let (row, column) = (i / columns as usize, i % columns as usize);
+            let (x, y) = (PAD - beside + column as f32 * wide, 8.0 + row as f32 * h);
+            self.folder_cells.push(Rect::new(x, y, w, h));
+        }
+        8.0 + n.div_ceil(columns as usize) as f32 * h
     }
 
     fn squares(&mut self, end: usize, mut y: f32, width: f32, size: f32) -> f32 {
@@ -426,10 +462,21 @@ impl Gallery {
         let (heading, count) = self.list.groups.get(i)?;
         let found = matches!(
             heading,
-            Heading::Named | Heading::Written | Heading::Nearly | Heading::Seen | Heading::Like(_)
+            Heading::Named
+                | Heading::Written
+                | Heading::Nearly
+                | Heading::Seen
+                | Heading::Like(_)
+                | Heading::Called(_)
         );
         let next = self.heads.get(i + 1).map_or(f32::MAX, on_screen);
         found.then_some((heading, *count, (next - STUCK - 4.0).min(0.0)))
+    }
+
+    /// Where it is: above the pictures, which are not seen behind it.
+    pub fn band(&self) -> Option<Rect> {
+        let (.., pushed) = self.stuck()?;
+        Some(Rect { h: (STUCK + pushed).max(0.0), ..self.area })
     }
 
     /// The first of those that are nearly the same.
@@ -476,8 +523,13 @@ impl Gallery {
         first..self.cells.partition_point(|r| r.y < bottom).max(first)
     }
 
+    /// Whether pictures can be seen at this place.
+    fn is_open(&self, x: f32, y: f32) -> bool {
+        self.area.contains(x, y) && self.band().is_none_or(|b| y >= b.bottom())
+    }
+
     pub fn picture_at(&self, x: f32, y: f32) -> Option<usize> {
-        if !self.area.contains(x, y) {
+        if !self.is_open(x, y) {
             return None;
         }
         self.visible(self.scroll).find(|i| self.cell(*i).contains(x, y))
@@ -505,10 +557,23 @@ impl Gallery {
     }
 
     pub fn folder_at(&self, x: f32, y: f32) -> Option<usize> {
-        if !self.area.contains(x, y) {
+        if !self.is_open(x, y) {
             return None;
         }
-        (0..self.folders().len()).find(|i| self.folder(*i).contains(x, y))
+        let near = |i: &usize| match self.list.people.is_empty() {
+            true => self.folder(*i).contains(x, y),
+            false => {
+                let (cx, cy) = self.face(*i).center();
+                (x - cx).hypot(y - cy) <= FACE / 2.0 + 2.0
+            }
+        };
+        (0..self.folder_cells.len()).find(near)
+    }
+
+    /// The round picture of a person.
+    pub fn face(&self, index: usize) -> Rect {
+        let r = self.folder(index);
+        Rect::new(r.center().0 - FACE / 2.0, r.y + 8.0, FACE, FACE)
     }
 
     pub fn index_of(&self, path: &Path) -> Option<usize> {

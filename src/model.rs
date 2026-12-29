@@ -38,14 +38,14 @@ impl Network {
     }
 
     /// One that is part of the program.
-    fn built_in(file: &[u8]) -> Result<Self> {
+    fn built_in(file: &[u8], threads: Option<u32>) -> Result<Self> {
         let stream = InMemoryRandomAccessStream::new()?;
         let writer = DataWriter::CreateDataWriter(&stream)?;
         writer.WriteBytes(file)?;
         writer.StoreAsync()?.join()?;
         writer.DetachStream()?;
         let file = RandomAccessStreamReference::CreateFromStream(&stream)?;
-        Self::new(&LearningModel::LoadFromStream(&file)?, LearningModelDeviceKind::Cpu, None)
+        Self::new(&LearningModel::LoadFromStream(&file)?, LearningModelDeviceKind::Cpu, threads)
     }
 
     fn new(
@@ -133,6 +133,51 @@ impl Network {
 }
 
 impl Network {
+    /// Finds faces, for work in the background.
+    pub fn finder() -> Result<Self> {
+        Self::built_in(FACES, Some(1))
+    }
+
+    /// Large ones in the whole picture and small ones in parts of it. Both axes run
+    /// from 0 to 1. The picture is made no larger than `most` for it.
+    pub fn faces(&self, p: &Pixels, most: u32) -> Result<Vec<Face>> {
+        let f = decode::factory()?;
+        let longest = p.w.max(p.h);
+        let (mut side, mut found) = (LOOK, Vec::new());
+        loop {
+            let k = side as f32 / longest as f32;
+            let one = |v: u32| ((v as f32 * k).round() as u32).max(1);
+            let (w, h) = (one(p.w), one(p.h));
+            let small = decode::resized(&f, &decode::source(&f, p)?, (w, h))?;
+            // Among so many squares, some look like a face by accident.
+            let sure = if side == LOOK { 0.6 } else { 0.7 };
+            for y in starts(h) {
+                for x in starts(w) {
+                    for face in self.faces_at(&small, (x, y))?.into_iter().filter(|f| f.sure > sure)
+                    {
+                        let r = face.at;
+                        // What is cut off here is whole in the next one.
+                        let cut = x > 0 && r.x < 3.0
+                            || y > 0 && r.y < 3.0
+                            || x + LOOK < w && r.right() > LOOK as f32 - 3.0
+                            || y + LOOK < h && r.bottom() > LOOK as f32 - 3.0;
+                        if !cut {
+                            let (left, top) = (r.x + x as f32, r.y + y as f32);
+                            let (w, h) = (w as f32, h as f32);
+                            let at = Rect::new(left / w, top / h, r.w / w, r.h / h);
+                            let mark = |m: (f32, f32)| ((m.0 + x as f32) / w, (m.1 + y as f32) / h);
+                            found.push(Face { at, marks: face.marks.map(mark), ..face });
+                        }
+                    }
+                }
+            }
+            if side >= longest.min(most) {
+                return Ok(distinct(found));
+            }
+            side *= 2;
+        }
+    }
+
     /// Faces in one square of a picture, in pixels of that square.
     fn faces_at(&self, p: &Pixels, (left, top): (u32, u32)) -> Result<Vec<Face>> {
         let side = LOOK as usize;
@@ -146,14 +191,17 @@ impl Network {
         }
         let names: Vec<HSTRING> = [8, 16, 32]
             .iter()
-            .flat_map(|s| ["cls", "obj", "bbox"].map(|n| HSTRING::from(format!("{n}_{s}"))))
+            .flat_map(|s| ["cls", "obj", "bbox", "kps"].map(|n| HSTRING::from(format!("{n}_{s}"))))
             .collect();
         let n = i64::from(LOOK);
         let out = self.some(&[(&[1, 3, n, n], &image)], &names)?;
         let mut found = Vec::new();
-        for ([kinds, there, boxes], step) in out.as_chunks::<3>().0.iter().zip([8usize, 16, 32]) {
+        for ([kinds, there, boxes, marks], step) in
+            out.as_chunks::<4>().0.iter().zip([8usize, 16, 32])
+        {
             let across = side / step;
-            if there.len() < kinds.len() || boxes.len() < 4 * kinds.len() {
+            let n = kinds.len();
+            if there.len() < n || boxes.len() < 4 * n || marks.len() < 10 * n {
                 return Err(E_FAIL.into());
             }
             for (i, (kind, there)) in kinds.iter().zip(there).enumerate() {
@@ -161,10 +209,15 @@ impl Network {
                 if sure > 0.5 {
                     let b = &boxes[i * 4..];
                     let s = step as f32;
-                    let (x, y) =
-                        (((i % across) as f32 + b[0]) * s, ((i / across) as f32 + b[1]) * s);
+                    let (column, row) = ((i % across) as f32, (i / across) as f32);
+                    let (x, y) = ((column + b[0]) * s, (row + b[1]) * s);
                     let (w, h) = (b[2].exp() * s, b[3].exp() * s);
-                    found.push(Face { sure, at: Rect::new(x - w / 2.0, y - h / 2.0, w, h) });
+                    let mark = |n: usize| {
+                        let m = &marks[i * 10 + 2 * n..];
+                        ((column + m[0]) * s, (row + m[1]) * s)
+                    };
+                    let at = Rect::new(x - w / 2.0, y - h / 2.0, w, h);
+                    found.push(Face { sure, at, marks: [0, 1, 2, 3, 4].map(mark) });
                 }
             }
         }
@@ -199,9 +252,12 @@ const LOOK: u32 = 640;
 /// Squares beside each other share this much, so that no face is cut by both.
 const SHARED: u32 = 160;
 
-struct Face {
-    sure: f32,
-    at: Rect,
+#[derive(Clone)]
+pub struct Face {
+    pub sure: f32,
+    pub at: Rect,
+    /// The eyes, the tip of the nose, and the corners of the mouth.
+    pub marks: [(f32, f32); 5],
 }
 
 /// Where squares have to begin to cover this length.
@@ -214,16 +270,16 @@ fn starts(length: u32) -> Vec<u32> {
 }
 
 /// Of several finds of one face, the one that is the most certain.
-fn distinct(mut all: Vec<Face>) -> Vec<Rect> {
+fn distinct(mut all: Vec<Face>) -> Vec<Face> {
     all.sort_by(|a, b| b.sure.total_cmp(&a.sure));
-    let mut kept: Vec<Rect> = Vec::new();
+    let mut kept: Vec<Face> = Vec::new();
     for f in all {
-        let same = |k: &Rect| {
-            let both = k.meet(f.at);
-            both.w * both.h > 0.4 * (k.w * k.h).min(f.at.w * f.at.h)
+        let same = |k: &Face| {
+            let both = k.at.meet(f.at);
+            both.w * both.h > 0.4 * (k.at.w * k.at.h).min(f.at.w * f.at.h)
         };
         if !kept.iter().any(same) {
-            kept.push(f.at);
+            kept.push(f);
         }
     }
     kept
@@ -261,47 +317,13 @@ impl Networks {
         Ok((0..all).map(|i| [0, 1, 2].map(|c| out[c * all + i] / 255.0)).collect())
     }
 
-    /// Finds faces, large ones in the whole picture and small ones in parts of it.
-    /// Both axes run from 0 to 1.
+    /// Finds faces. Both axes run from 0 to 1.
     pub fn faces(&mut self, p: &Pixels) -> Result<Vec<Rect>> {
         if self.faces.is_none() {
-            self.faces = Some(Network::built_in(FACES)?);
+            self.faces = Some(Network::built_in(FACES, None)?);
         }
-        let net = self.faces.as_ref().ok_or(E_FAIL)?;
-        let f = decode::factory()?;
-        let longest = p.w.max(p.h);
-        let (mut side, mut found) = (LOOK, Vec::new());
-        loop {
-            let k = side as f32 / longest as f32;
-            let one = |v: u32| ((v as f32 * k).round() as u32).max(1);
-            let (w, h) = (one(p.w), one(p.h));
-            let small = decode::resized(&f, &decode::source(&f, p)?, (w, h))?;
-            // Among so many squares, some look like a face by accident.
-            let sure = if side == LOOK { 0.6 } else { 0.7 };
-            for y in starts(h) {
-                for x in starts(w) {
-                    for face in net.faces_at(&small, (x, y))?.into_iter().filter(|f| f.sure > sure)
-                    {
-                        let r = face.at;
-                        // What is cut off here is whole in the next one.
-                        let cut = x > 0 && r.x < 3.0
-                            || y > 0 && r.y < 3.0
-                            || x + LOOK < w && r.right() > LOOK as f32 - 3.0
-                            || y + LOOK < h && r.bottom() > LOOK as f32 - 3.0;
-                        if !cut {
-                            let (left, top) = (r.x + x as f32, r.y + y as f32);
-                            let (w, h) = (w as f32, h as f32);
-                            let at = Rect::new(left / w, top / h, r.w / w, r.h / h);
-                            found.push(Face { at, ..face });
-                        }
-                    }
-                }
-            }
-            if side >= longest {
-                return Ok(distinct(found));
-            }
-            side *= 2;
-        }
+        let all = self.faces.as_ref().ok_or(E_FAIL)?.faces(p, u32::MAX)?;
+        Ok(all.into_iter().map(|f| f.at).collect())
     }
 
     /// Finds what is in front.
@@ -387,9 +409,10 @@ mod tests {
 
     #[test]
     fn a_face_is_found_once() {
-        let face = |sure, x| Face { sure, at: Rect::new(x, 0.0, 10.0, 10.0) };
+        let face =
+            |sure, x| Face { sure, at: Rect::new(x, 0.0, 10.0, 10.0), marks: Default::default() };
         let left = distinct(vec![face(0.7, 1.0), face(0.9, 0.0), face(0.8, 30.0)]);
-        assert_eq!(left.iter().map(|r| r.x).collect::<Vec<_>>(), [0.0, 30.0]);
+        assert_eq!(left.iter().map(|f| f.at.x).collect::<Vec<_>>(), [0.0, 30.0]);
     }
 
     /// The network that is built in can be opened, and sees no faces in a landscape.

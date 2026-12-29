@@ -90,9 +90,11 @@ pub fn is_video_ext(ext: &str) -> bool {
     VIDEOS.iter().any(|(k, _)| ext.eq_ignore_ascii_case(k))
 }
 
+pub const ICON: &str = "ico";
+
 /// Icons are pictures too, but hardly ever the ones somebody is looking for.
 pub fn is_icon_ext(ext: &str) -> bool {
-    ext.eq_ignore_ascii_case("ico")
+    ext.eq_ignore_ascii_case(ICON)
 }
 
 pub fn is_video(path: &Path) -> bool {

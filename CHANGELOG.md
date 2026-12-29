@@ -227,3 +227,39 @@
 - Where several things can be chosen, there are boxes with a tick.
 - Models: all but the ones for formulas can also be downloaded from ModelScope if
   Hugging Face cannot be reached.
+- AI search: text on pictures is scanned two to four times as fast. The graphics
+  card helps with it if it is quick enough, and the processor has less to do.
+- AI search: other words that only look similar are not found any more. Other
+  endings of the same word still are.
+- Text recognition: Russian and other Cyrillic text is read with a newer model,
+  with less than half as many mistakes, and scanned faster still. It replaces the
+  old one by itself.
+- AI search: new pictures are scanned only once somebody searches in the gallery,
+  not when a picture is opened. This also goes for the text on them.
+- Gallery: a tab with the people who are on several pictures. Click a face for
+  all pictures of that person, and give them a name to find them with the
+  search. The same name for two of them makes them one. Faces and names stay on
+  this computer.
+- Gallery: the heading that stays on screen is in line with the pictures, which
+  go under it with a shadow.
+- Icons: their size is in the settings now. Switching them on or off does the same
+  with `.ico` files, which can still be switched on their own.
+- Similar photos: the buttons say that files go to the recycle bin.
+- People: animals, drawings and blurred faces do not end up among them any more, and
+  others hardly ever get into somebody's pictures. Pictures with faces are scanned
+  once more for that, by themselves.
+- People: a button leads back to all of them. The menu of a person can hide them;
+  "Hidden" beside the tabs shows those who are, and brings them back.
+- People: whoever is known has a frame on the open picture. Point at it for the name,
+  and click that for all their pictures. This can be switched off in the settings.
+- Text recognition: English, other European languages, Chinese and Japanese are read
+  with a newer model, which replaces the two old ones by itself. Scanning such text
+  is faster.
+- The menu of an open picture has "Show in File Explorer".
+- Settings: files can be deleted permanently instead of going to the recycle bin.
+  Mite then always asks first.
+- The buttons on the side of the mouse also lead from the pictures of a person to
+  all people, from any tab to all photos, and forward again.
+- Buttons on a common plate are as far from each other as from its edge.
+- People: only the round picture itself reacts to the pointer, and names are larger
+  and bolder.

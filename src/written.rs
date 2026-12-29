@@ -16,9 +16,9 @@ const HEAD: usize = 12;
 /// How well a text fits what is searched for, the best last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Fit {
-    /// Some letters are different: another ending, or badly read.
+    /// A letter is different, but looks alike: it may have been misread.
     Nearly,
-    /// All the words are there, somewhere.
+    /// All the words are there, somewhere, maybe with another ending.
     Words,
     Phrase,
 }
@@ -166,9 +166,9 @@ impl Wanted {
                 0..5 => begins_somewhere(text, &whole),
                 _ => text.contains(&whole),
             };
-            if !there {
+            if !there && !text.split(' ').any(|other| is_form(word, other)) {
                 fit = Fit::Nearly;
-                text.split(' ').find(|other| nearly(word, other))?;
+                text.split(' ').find(|other| is_misread(word, other))?;
             }
         }
         Some(fit)
@@ -180,22 +180,29 @@ fn begins_somewhere(text: &str, part: &str) -> bool {
     text.match_indices(part).any(|(i, _)| i == 0 || text.as_bytes()[i - 1] == b' ')
 }
 
-/// Whether all but one or two letters at the same place are the same.
-fn nearly(word: &[char], other: &str) -> bool {
-    let most = match word.len() {
-        0..5 => return false,
-        5..7 => 1,
-        _ => 2,
-    };
+/// Whether it is the same word with another ending. These are made of few letters,
+/// which tells them from other words that begin alike.
+fn is_form(word: &[char], other: &str) -> bool {
+    const ENDINGS: &str = "аоуыиеяюьймхгs";
     // Bytes tell quickly that most words are far too short or long.
-    if other.len() < word.len() - most || other.len() > 4 * (word.len() + most) {
+    if word.len() < 5 || other.len() < 4 || other.len() > 4 * (word.len() + 3) {
         return false;
     }
     let other: Vec<char> = other.chars().collect();
     let same = word.iter().zip(&other).take_while(|(a, b)| a == b).count();
-    let (word, other) = (&word[same..], &other[same..]);
-    let end = word.iter().rev().zip(other.iter().rev()).take_while(|(a, b)| a == b).count();
-    word.len().max(other.len()) - end <= most
+    let is_ending = |rest: &[char]| rest.len() <= 3 && rest.iter().all(|c| ENDINGS.contains(*c));
+    same >= 4 && is_ending(&word[same..]) && is_ending(&other[same..])
+}
+
+/// Whether it is the same word but for one letter that looks nearly the same.
+fn is_misread(word: &[char], other: &str) -> bool {
+    const ALIKE: [&str; 9] = ["ипнйц", "шщи", "осе", "еаз", "вьъы", "гтr", "лпд", "зэ", "ijл"];
+    if word.len() < 6 || other.len() < word.len() || other.chars().count() != word.len() {
+        return false;
+    }
+    let mut different = word.iter().zip(other.chars()).filter(|(a, b)| **a != *b);
+    let (Some((a, b)), None) = (different.next(), different.next()) else { return false };
+    ALIKE.iter().any(|same| same.contains(*a) && same.contains(b))
 }
 
 #[cfg(test)]
@@ -212,10 +219,25 @@ mod tests {
         assert_eq!(fit("99213", receipt), None);
         assert_eq!(fit("48 213", receipt), Some(Fit::Phrase));
         assert_eq!(fit("ромашка спасибо", receipt), Some(Fit::Words));
-        assert_eq!(fit("покупка", receipt), Some(Fit::Nearly), "another ending");
-        assert_eq!(fit("спасибо в ромашке", receipt), Some(Fit::Nearly));
+        assert_eq!(fit("покупка", receipt), Some(Fit::Words), "another ending");
+        assert_eq!(fit("спасибо в ромашке", receipt), Some(Fit::Words));
+        assert_eq!(fit("нокупка", "покупка"), Some(Fit::Nearly), "badly read");
         assert_eq!(fit("каз", receipt), None, "short ones only at the beginning of a word");
         assert_eq!(fit("телефон", receipt), None);
+        for (search, other) in [
+            ("сочинение", "химическое соединение"),
+            ("наибольшее", "наиболее"),
+            ("заказы", "закат"),
+            ("вокзал", "вокал"),
+            ("компания", "кампания тут"),
+        ] {
+            assert_eq!(fit(search, other), None, "{search}");
+        }
+        for (search, other) in
+            [("сочинение", "о сочинениях"), ("наибольшее", "наибольшая"), ("письмо", "письма")]
+        {
+            assert_eq!(fit(search, other), Some(Fit::Words), "{search}");
+        }
         // A Latin letter among others, and words that stick together.
         assert_eq!(fit("спокойной", "Cпoкoйнoй ночи"), Some(Fit::Phrase));
         assert_eq!(fit("вокзал", "Казанскийвокзал"), Some(Fit::Words));

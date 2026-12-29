@@ -149,6 +149,7 @@ pub enum Symbol {
     Similar,
     Letters,
     Checked,
+    People,
 }
 
 impl Symbol {
@@ -251,6 +252,7 @@ impl Symbol {
             Self::Photos => '\u{E8B9}',
             Self::Similar => '\u{E8C8}',
             Self::Letters => '\u{E8D2}',
+            Self::People => '\u{E716}',
             Self::Checked => '\u{E73A}',
         }
     }

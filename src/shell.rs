@@ -316,6 +316,24 @@ pub fn recycle(owner: HWND, paths: &[PathBuf]) -> Vec<Recycled> {
     std::mem::take(&mut *gone.lock().unwrap())
 }
 
+/// Deletes files for good. Some may still be there afterwards.
+pub fn destroy(owner: HWND, paths: &[PathBuf]) {
+    let run = || -> Result<()> {
+        // SAFETY: plain COM calls on live objects.
+        unsafe {
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+            op.SetOwnerWindow(owner)?;
+            // Mite has asked already.
+            op.SetOperationFlags(FOF_NOCONFIRMATION)?;
+            for file in paths.iter().flat_map(|p| item(p)) {
+                op.DeleteItem(&file, None::<&IFileOperationProgressSink>)?;
+            }
+            op.PerformOperations()
+        }
+    };
+    let _ = run();
+}
+
 /// Puts files back to where they were deleted. Returns where they are now; those
 /// that have left the bin in the meantime are missing.
 pub fn restore(files: &[Recycled]) -> Vec<PathBuf> {
@@ -944,6 +962,18 @@ mod tests {
         // A transparent pixel above a half-transparent (premultiplied) black one.
         let p = Pixels { w: 1, h: 2, data: vec![0, 0, 0, 0, 0, 0, 0, 128] };
         assert_eq!(bottom_up_on_white(&p), [127, 127, 127, 0, 255, 255, 255, 0]);
+    }
+
+    #[test]
+    fn files_are_destroyed() {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        // SAFETY: first COM call of this thread.
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let name = |n| std::env::temp_dir().join(format!("mite-gone-{n}-{}", std::process::id()));
+        let files = [name(1), name(2)];
+        files.iter().for_each(|f| std::fs::write(f, "x").unwrap());
+        destroy(HWND::default(), &files);
+        assert!(files.iter().all(|f| !f.exists()));
     }
 
     /// Leaves nothing in the Recycle Bin.

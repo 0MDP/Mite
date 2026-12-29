@@ -24,6 +24,7 @@ use crate::gallery::{PAD, STUCK, TickKind};
 use crate::gfx::{Align, Color, Font, Gfx, Icon, SOFT_REACH, Shade, Symbol, rect_f, rgba};
 use crate::meaning::Pace;
 use crate::ocr::Slab;
+use crate::people::Person;
 use crate::seeker::Scan;
 use crate::settings::{Backdrop, Bars, Language, Repeat, SCALES, TEXT_SCALES};
 use crate::sound::{self, BANDS};
@@ -161,7 +162,15 @@ impl App {
                 if self.shades {
                     let shade =
                         |(i, r): (usize, Rect)| self.shade_of(&self.gallery.files()[i].path, r);
-                    g.soft_shades(&self.gallery.shapes(SOFT_REACH).map(shade).collect::<Vec<_>>());
+                    let all: Vec<_> = self.gallery.shapes(SOFT_REACH).map(shade).collect();
+                    match self.gallery.band() {
+                        Some(b) => {
+                            let (w, h) = (self.width(), self.height());
+                            let below = Rect::new(0.0, b.bottom(), w, h - b.bottom());
+                            g.clipped(below, 0.0, || g.soft_shades(&all));
+                        }
+                        None => g.soft_shades(&all),
+                    }
                 }
                 self.gallery_view(g);
                 self.gallery_bar(g);
@@ -588,7 +597,10 @@ impl App {
     fn gallery_header(&self, g: &Gfx) {
         let (t, s) = (&self.theme, self.s);
         let head = self.layout.header;
+        let person = self.person().map(|p| p.name.as_str());
         let name = match (&self.gallery.place, self.crumbs.last()) {
+            _ if person.is_some_and(|name| !name.is_empty()) => person.unwrap_or_default(),
+            _ if person.is_some() => s.nameless,
             (Place::Folder(_) | Place::Near(_) | Place::Tree(_), Some(c)) => c.label.as_str(),
             _ => s.gallery,
         };
@@ -599,7 +611,11 @@ impl App {
             let searching = !self.how.search.is_empty();
             let photos_name = if searching { s.found } else { s.count_photos };
             let photos = if searching { photos + videos } else { photos };
-            let mut line = format!("{photos_name}: {photos}");
+            let people = matches!(self.only, Only::People(_));
+            let mut line = match people {
+                true => format!("{}: {}", s.count_people, self.gallery.list.people.len()),
+                false => format!("{photos_name}: {photos}"),
+            };
             if videos > 0 && !searching {
                 line += &format!(", {}: {videos}", s.count_videos);
             }
@@ -613,7 +629,7 @@ impl App {
             }
             let Scan { left, all, .. } = self.unseen;
             let told = self.notice().is_some_and(|n| n.goes_on);
-            if left > 0 && !told && (searching || self.search.active) {
+            if left > 0 && !told && (searching || people || self.search.active) {
                 line += &format!(", {}: {} {} {all}", s.looked_at, all - left, s.of);
             }
             if self.chosen_count() > 0 {
@@ -650,9 +666,14 @@ impl App {
     /// All photos, or only those that are like others, and what to do with these.
     fn tabs(&self, g: &Gfx) {
         let t = &self.theme;
-        let on = if self.only == Only::Everything { Tab::Photos } else { Tab::Alike };
+        let on = match self.only {
+            Only::Everything => Tab::Photos,
+            Only::People(_) | Only::Person(_) => Tab::People,
+            Only::Alike | Only::Like(_) => Tab::Alike,
+        };
         for (tab, symbol, name) in [
             (Tab::Photos, Symbol::Photos, self.s.tab_photos),
+            (Tab::People, Symbol::People, self.s.tab_people),
             (Tab::Alike, Symbol::Similar, self.s.tab_alike),
         ] {
             let Some(r) = self.layout.rect(Id::Tab(tab)) else { continue };
@@ -664,6 +685,25 @@ impl App {
             g.symbol(symbol, SYMBOL, Rect::new(r.x + 9.0, r.y, 24.0, r.h), c);
             let label = Rect::new(r.x + 39.0, r.y, r.w - 43.0, r.h);
             g.text(name, Font::Body, label, Align::Left, c);
+        }
+        if let (Some(r), Some(text)) = (self.layout.rect(Id::AllPeople), self.back_label()) {
+            self.plate(g, r, self.glow_of(Id::AllPeople));
+            if self.layout.tabs_compact {
+                g.symbol(Symbol::Previous, 18.0, r, t.text());
+            } else {
+                g.symbol(Symbol::Previous, 18.0, Rect::new(r.x + 8.0, r.y, 22.0, r.h), t.text());
+                let label = Rect::new(r.x + 36.0, r.y, r.w - 40.0, r.h);
+                g.text(text, Font::Body, label, Align::Left, t.text());
+            }
+        }
+        if let (Some(r), Some((area, moved))) = (self.layout.rect(Id::PersonName), self.name_area())
+        {
+            self.plate(g, r, self.glow_of(Id::PersonName));
+            if self.who.active {
+                g.stroke(r, PLATE_RADIUS, 1.5, t.accent(0.9));
+            }
+            g.symbol(Symbol::Edit, 17.0, Rect::new(r.x + 7.0, r.y, 22.0, r.h), t.dim());
+            self.typed_text(g, &self.who, area, moved, self.s.name_hint);
         }
         if let (Some(r), Some(text)) = (self.layout.rect(Id::Spare), self.spare_label()) {
             self.plate(g, r, self.glow_of(Id::Spare));
@@ -1061,7 +1101,48 @@ impl App {
             self.drawing(g, shown);
             self.text_marks(g, shown);
         });
+        self.faces_on_picture(g);
         self.codes_on_picture(g);
+    }
+
+    /// Fine frames around those who are known, as long as the pointer is on the
+    /// picture, and a card with the name of the one it is at.
+    fn faces_on_picture(&self, g: &Gfx) {
+        let t = &self.theme;
+        let near = [Id::Canvas, Id::Prev, Id::Next, Id::FaceCard].map(|id| self.glow_of(id));
+        let near = near.into_iter().fold(0.0, f32::max);
+        if near <= 0.0 {
+            return;
+        }
+        let card = self.face_card();
+        g.clipped(self.layout.canvas, 0.0, || {
+            for (i, who) in self.sights().iter().enumerate() {
+                let Some(r) = self.face_frame(i) else { continue };
+                let radius = (0.16 * r.w.min(r.h)).clamp(5.0, 14.0);
+                if card.is_some_and(|(other, _)| std::ptr::eq(other, who)) {
+                    g.stroke(r.inset(-1.0), radius + 1.0, 4.0, rgba(0.0, 0.0, 0.0, 0.16));
+                    g.stroke(r, radius, 2.0, t.accent(1.0));
+                } else {
+                    // One of the two can be seen on anything.
+                    g.stroke(r.inset(-1.0), radius + 1.0, 1.0, rgba(0.0, 0.0, 0.0, 0.22 * near));
+                    g.stroke(r, radius, 1.4, rgba(1.0, 1.0, 1.0, 0.62 * near));
+                }
+            }
+        });
+        let Some((who, r)) = card else { return };
+        self.flyout(g, r, 9.0);
+        let glow = self.glow_of(Id::FaceCard);
+        g.fill(r.inset(4.0), 6.0, t.ink(0.06 * glow));
+        let tile = Rect::new(r.x + 11.0, r.center().1 - 16.0, 32.0, 32.0);
+        g.fill(tile, 16.0, t.ink(0.06));
+        g.symbol(Symbol::People, 18.0, tile, t.accent(1.0));
+        let (name, count) = self.face_words(who);
+        let line = |y: f32, h: f32| Rect::new(tile.right() + 11.0, r.y + y, r.w - 94.0, h);
+        let name = shortened(&name, r.w - 94.0, |s| g.text_width(s, Font::Strong));
+        g.text(&name, Font::Strong, line(8.0, 20.0), Align::Left, t.text());
+        g.text(&count, Font::Caption, line(28.0, 17.0), Align::Left, t.dim());
+        let at = Rect::new(r.right() - 32.0, r.y, 22.0, r.h);
+        g.symbol(Symbol::Next, 16.0, at, t.ink(0.55 + 0.4 * glow));
     }
 
     /// Brings forward what is written on the picture, and what was picked of it.
@@ -1158,6 +1239,10 @@ impl App {
         }
         let looks = match &self.only {
             Only::Everything => None,
+            Only::People(_) | Only::Person(_) => {
+                let still = !self.gallery.loaded || self.unseen.left > 0;
+                Some(if still { self.s.looking_people } else { self.s.nobody })
+            }
             _ if !self.gallery.loaded || self.unseen.left > 0 => Some(self.s.looking_alike),
             _ => Some(self.s.none_alike),
         };
@@ -1319,7 +1404,7 @@ impl App {
         let Some(b) = self.layout.rect(Id::Fullscreen) else { return };
         let a = self.layout.rect(Id::Slideshow).unwrap_or(b);
         let t = &self.theme;
-        let bar = Rect::new(a.x - 5.0, a.y - 5.0, b.right() - a.x + 10.0, a.h + 10.0);
+        let bar = Rect::new(a.x, a.y, b.right() - a.x, a.h).inset(-ui::PLATE);
         g.frosted(bar, 10.0, t.flyout());
         g.stroke(bar, 10.0, 1.0, t.faint());
         if a != b {
@@ -1339,7 +1424,8 @@ impl App {
         let mouse = self.mouse.filter(|_| self.hover == Some(Id::Canvas));
         let over_folder = mouse.and_then(|(x, y)| gallery.folder_at(x, y));
         let radius = TILE_RADIUS * self.look.spread();
-        g.clipped(area, 0.0, || {
+        let top = gallery.band().map_or(area.y, |b| b.bottom());
+        g.clipped(Rect { y: top, h: area.bottom() - top, ..area }, 0.0, || {
             for (i, dir) in gallery.folders().iter().enumerate() {
                 let r = gallery.folder(i);
                 if r.bottom() <= area.y || r.y >= area.bottom() {
@@ -1365,6 +1451,12 @@ impl App {
                 }
                 g.symbol(symbol, 20.0, icon, t.accent(1.0));
             }
+            for (i, person) in gallery.list.people.iter().enumerate() {
+                let r = gallery.folder(i);
+                if r.bottom() > area.y && r.y < area.bottom() {
+                    self.person_card(g, person, r, (gallery.face(i), self.lit(i)));
+                }
+            }
             for (suggested, count, r) in gallery.folder_headings() {
                 let name = if suggested { self.s.suggested } else { self.s.other_folders };
                 self.section(g, name, count, r, Font::Section);
@@ -1373,7 +1465,7 @@ impl App {
                 let name = self.heading_name(heading, files.start);
                 let font = match heading {
                     Heading::Named | Heading::Written | Heading::Nearly => Font::Found,
-                    Heading::Seen | Heading::Like(_) => Font::Found,
+                    Heading::Seen | Heading::Like(_) | Heading::Called(_) => Font::Found,
                     _ => Font::Section,
                 };
                 self.section(g, &name, files.len(), r, font);
@@ -1414,6 +1506,33 @@ impl App {
             g.fill(line(bar), w / 2.0, t.ink(0.07 * wide));
             g.fill(line(thumb), w / 2.0, t.ink(0.38 + 0.17 * wide));
         }
+    }
+
+    fn person_card(&self, g: &Gfx, person: &Person, r: Rect, (face, lit): (Rect, f32)) {
+        let (t, s) = (&self.theme, self.s);
+        let bottom = face.bottom();
+        let face = face.inset(-2.0 * lit);
+        let radius = face.w / 2.0;
+        g.lift(face, radius);
+        match self.portraits.get(&person.id).and_then(Option::as_ref) {
+            Some(b) => g.picture_tile(&b.bitmap, face, radius),
+            None => {
+                g.fill(face, radius, t.ink(0.06));
+                g.symbol(Symbol::People, 34.0, face, t.ink(0.30));
+            }
+        }
+        g.stroke(face.inset(0.5), radius - 0.5, 1.0, t.ink(0.10));
+        if lit > 0.0 {
+            g.stroke(face.inset(-1.5), radius + 1.5, 2.0, t.accent(lit));
+        }
+        let line = |y: f32, h: f32| Rect::new(r.x + 4.0, bottom + y, r.w - 8.0, h);
+        let (name, font, ink) = match person.name.as_str() {
+            "" => (s.nameless, Font::Body, t.dim()),
+            name => (name, Font::Section, t.text()),
+        };
+        g.text(name, font, line(9.0, 20.0), Align::Center, ink);
+        let count = s.count(person.files.len(), s.photos);
+        g.text(&count, Font::Caption, line(28.0, 18.0), Align::Center, t.dim());
     }
 
     /// Tells which of several pictures is worth keeping.
@@ -1457,6 +1576,7 @@ impl App {
             Heading::Written => self.s.found_by_text.to_owned(),
             Heading::Nearly => self.s.found_nearly.to_owned(),
             Heading::Seen => self.s.found_by_content.to_owned(),
+            Heading::Called(name) => name.clone(),
             Heading::Alike => {
                 let time = self.gallery.files().get(first).and_then(|e| e.modified);
                 let date = time.and_then(shell::local_time);
@@ -1468,18 +1588,23 @@ impl App {
 
     /// Stays at the top while what belongs to it goes by.
     fn stuck_heading(&self, g: &Gfx) {
-        let Some((heading, count, pushed)) = self.gallery.stuck() else { return };
-        let area = self.layout.canvas;
-        let name = self.heading_name(heading, 0);
-        let count = count.to_string();
-        let w = g.text_width(&name, Font::Found) + g.text_width(&count, Font::Note) + 38.0;
-        let y = area.y + 8.0 + pushed;
-        let r = Rect::new(area.x + PAD - 6.0, y, w.min(area.w - 2.0 * PAD), STUCK - 8.0);
-        g.clipped(area, 0.0, || {
-            self.flyout(g, r, BAR_RADIUS);
-            let line = Rect { x: r.x + 14.0, w: r.w - 28.0, ..r };
-            g.text(&name, Font::Found, line, Align::Left, self.theme.text());
-            g.text(&count, Font::Note, line, Align::Right, self.theme.dim());
+        let (Some((heading, count, _)), Some(band)) = (self.gallery.stuck(), self.gallery.band())
+        else {
+            return;
+        };
+        // The pictures go under it, as under the bar above: what is seen behind it is
+        // the window itself.
+        let line = Rect { x: band.x + PAD, y: band.bottom() - STUCK, w: band.w, h: STUCK - 6.0 };
+        g.clipped(band, 0.0, || {
+            let name = self.heading_name(heading, 0);
+            self.section(g, &name, count, line, Font::Found);
+        });
+        let (from, to) = (band.bottom(), band.bottom() + 12.0);
+        let shadow = Rect::new(band.x + PAD, from, band.w - 2.0 * PAD, to - from);
+        let a = if self.theme.dark { 0.6 } else { 0.28 };
+        let stops = [(0.0, a), (0.3, 0.45 * a), (0.65, 0.12 * a), (1.0, 0.0)];
+        g.faded(shadow, (0.0, from), (0.0, to), &stops, || {
+            g.fill(shadow, 0.0, rgba(0.0, 0.0, 0.0, 1.0));
         });
     }
 
@@ -1527,6 +1652,8 @@ impl App {
     /// Only them: on the window beside them it would show as a bar.
     fn gallery_edges(&self, g: &Gfx) {
         let (gallery, area) = (&self.gallery, self.layout.canvas);
+        let start = gallery.band().map_or(area.y, |b| b.bottom());
+        let area = Rect { y: start, h: area.bottom() - start, ..area };
         let more = gallery.clamp(f32::MAX) - gallery.scroll;
         let radius = TILE_RADIUS * self.look.spread();
         let black = rgba(0.0, 0.0, 0.0, if self.theme.dark { 0.55 } else { 0.26 });
@@ -1806,6 +1933,8 @@ impl App {
             g.text(s.icons_by, Font::Caption, Rect { w: r.w - 4.0, ..r }, Align::Right, c);
         }
         self.switch(g, Id::AskDelete, self.ask_delete, s.ask_delete, s.ask_delete_note);
+        self.switch(g, Id::ForGood, self.for_good, s.for_good, s.for_good_note);
+        self.switch(g, Id::FaceNames, self.face_names, s.face_names, s.face_names_note);
         self.switch(g, Id::Autoplay, self.autoplay, s.autoplay, s.autoplay_note);
         self.switch(g, Id::Even, self.even, s.even, s.even_note);
         let texts = self.find_text == Some(true);
@@ -1867,14 +1996,20 @@ impl App {
         for p in TEXT_SCALES {
             self.chip(g, Id::TextScale(p), &p.to_string(), self.text_scale == p);
         }
-        if let Some(r) = self.layout.rect(Id::DefaultVolume) {
+        let side = self.how.small_side;
+        let percent = format!("{} %", (self.default_volume * 100.0).round());
+        let up_to = format!("{} {side} × {side}", s.up_to);
+        for (id, name, value, part) in [
+            (Id::DefaultVolume, s.default_volume, percent, self.default_volume),
+            (Id::IconSide, s.icon_side, up_to, small_side_part(side)),
+        ] {
+            let Some(r) = self.layout.rect(id) else { continue };
             g.fill(r, 7.0, t.ink(0.035));
             g.stroke(r, 7.0, 1.0, t.faint());
             let line = Rect::new(r.x + 13.0, r.y + 8.0, r.w - 26.0, 20.0);
-            g.text(s.default_volume, Font::Strong, line, Align::Left, t.text());
-            let percent = format!("{} %", (self.default_volume * 100.0).round());
-            g.text(&percent, Font::Digits, line, Align::Right, t.dim());
-            self.track(g, Id::DefaultVolume, ui::volume_track(r), self.default_volume);
+            g.text(name, Font::Strong, line, Align::Left, t.text());
+            g.text(&value, Font::Digits, line, Align::Right, t.dim());
+            self.track(g, id, ui::volume_track(r), part);
         }
         for (n, dir) in self.excluded.iter().enumerate().take(256) {
             let id = Id::Include(n as u8);
@@ -1990,6 +2125,7 @@ impl App {
             Brain::Eraser => self.s.model_eraser,
             Brain::Cutter => self.s.model_cutter,
             Brain::Search => self.s.model_search,
+            Brain::People => self.s.model_people,
         }
     }
 
@@ -2379,7 +2515,7 @@ impl App {
         g.veil(Rect::new(0.0, 0.0, self.width(), self.height()), if t.dark { 0.40 } else { 0.18 });
         self.flyout(g, card, 12.0);
         let line = |y: f32, h: f32| Rect::new(card.x + 20.0, card.y + y, card.w - 40.0, h);
-        let [no, yes] = q.answers(s);
+        let [no, yes] = q.answers(s, self.for_good);
         let many_new = format!("{}: {}", s.new_files, self.unseen.waiting);
         let (title, note) = match &q.about {
             About::Leaving if self.editor.is_some() => (s.unsaved_drawing.to_owned(), s.edits_lost),
@@ -2393,6 +2529,7 @@ impl App {
             About::Networks => (s.ask_networks.to_owned(), s.ask_networks_note),
             About::Finding => (s.ask_search.to_owned(), s.ask_search_note),
             About::Likeness => (s.ask_likeness.to_owned(), s.ask_likeness_note),
+            About::People => (s.ask_people.to_owned(), s.ask_people_note),
             About::Texts if !self.has(Brain::Text) => (s.ask_texts.to_owned(), s.ask_texts_get),
             About::Texts => (s.ask_texts.to_owned(), s.ask_texts_note),
             About::ForgettingTexts => (s.forget_texts.to_owned(), s.forget_texts_note),
@@ -2412,15 +2549,22 @@ impl App {
                     Brain::Eraser => s.without_eraser,
                     Brain::Cutter => s.without_cutter,
                     Brain::Search => s.without_search,
+                    Brain::People => s.without_people,
                 };
                 (title, note)
             }
             About::Leaving => (s.unsaved_drawing.to_owned(), s.unsaved_note),
             About::Discarding => (s.discard_drawing.to_owned(), s.discard_note),
             About::Deleting(files) | About::DeletingAlike(files) => {
-                let title = format!("{} {}?", s.delete_all, s.count(files.len(), s.files));
-                let alike = matches!(q.about, About::DeletingAlike(_));
-                (title, if alike { s.delete_alike_note } else { s.delete_note })
+                let what = if self.for_good { s.delete_forever } else { s.to_bin };
+                let title = format!("{what}: {}?", s.count(files.len(), s.files));
+                let note = match (&q.about, self.for_good) {
+                    (About::DeletingAlike(_), true) => s.destroy_alike_note,
+                    (_, true) => s.destroy_note,
+                    (About::DeletingAlike(_), _) => s.delete_alike_note,
+                    _ => s.delete_note,
+                };
+                (title, note)
             }
         };
         g.text(&title, Font::Title, line(15.0, 26.0), Align::Left, t.text());
@@ -2519,7 +2663,7 @@ impl App {
     fn menu_items(&self, g: &Gfx, m: &Menu) {
         let t = &self.theme;
         for (i, item) in m.items.iter().enumerate() {
-            let r = m.row(i);
+            let r = if i < m.buttons { m.button(i) } else { m.row(i) };
             if r.bottom() < m.rect.y || r.y > m.rect.bottom() {
                 continue;
             }
@@ -2531,15 +2675,8 @@ impl App {
                 self.zoom_slider(g, r);
                 continue;
             }
-            if item.action == Action::SmallSlider {
-                let part = small_side_part(self.how.small_side);
-                self.slider_at(g, App::small_slider(r), part, 0.0);
-                let label = Rect { w: r.w - 10.0, ..r };
-                g.text(&item.keys, Font::Caption, label, Align::Right, t.dim());
-                continue;
-            }
             if m.selected == Some(i) {
-                let part = if i < m.buttons { r.inset(2.0) } else { r.inset_xy(0.0, 1.0) };
+                let part = if i < m.buttons { r } else { r.inset_xy(0.0, 1.0) };
                 g.fill(part, 5.0, t.ink(0.075));
             }
             if i < m.buttons {

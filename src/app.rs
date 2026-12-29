@@ -12,6 +12,7 @@ mod editor;
 mod export;
 mod info;
 mod outside;
+mod people;
 mod reading;
 mod seeing;
 mod waiting;
@@ -43,7 +44,9 @@ use crate::loader::{Done, Job, Loader, MOVING_THREADS, THUMBS, TINY};
 use crate::meaning::Pace;
 use crate::ocr::Spot;
 use crate::paint::Theme;
+use crate::people::Person;
 use crate::search::Engine;
+use crate::seeker::Sight;
 use crate::seeker::{Scan, Senses};
 use crate::settings::{Backdrop, Bars, Language, Repeat, Settings};
 use crate::shell::Locale;
@@ -170,6 +173,8 @@ pub enum Effect {
     Capture(bool),
     ShowOpenDialog,
     Recycle(Vec<PathBuf>),
+    /// Deletes files for good.
+    Destroy(Vec<PathBuf>),
     /// Bring files back, and tell `on_restored`.
     Restore(Vec<shell::Recycled>),
     /// Let the user drag files to another program.
@@ -296,7 +301,6 @@ pub enum Action {
     /// Shows or hides pictures that are only icons.
     Small,
     /// Up to which size they are icons.
-    SmallSlider,
     /// Videos start as soon as they are opened, or wait.
     Autoplay,
     /// Whether deleting several files has to be confirmed.
@@ -351,6 +355,17 @@ pub enum Action {
     SiteIcons,
     /// Goes where the code under the pointer leads.
     OpenCode,
+    /// Shows all pictures of the person the pointer is at.
+    OpenFace,
+    /// Back to everybody.
+    AllPeople,
+    ShowPerson(crate::people::Id),
+    /// Hides them, or shows them again.
+    HidePerson(crate::people::Id, bool),
+    /// Whether people on pictures are pointed out.
+    FaceNames,
+    /// Whether deleted files are gone for good.
+    ForGood,
     /// Picks all of the text that was read.
     PickAll,
     CopyMarkdown,
@@ -519,6 +534,15 @@ impl Menu {
         Rect { y, h: MENU_ROW, ..all }
     }
 
+    /// What lights up of one of the buttons in the first row: as far from the next
+    /// one as from the edge.
+    pub fn button(&self, index: usize) -> Rect {
+        let r = self.row(index);
+        let step = (r.w * self.buttons as f32 + MENU_PAD) / self.buttons as f32;
+        let x = r.x - index as f32 * (r.w - step);
+        Rect { x, w: step - MENU_PAD, h: r.h - MENU_PAD, ..r }
+    }
+
     fn covers(&self, x: f32, y: f32) -> bool {
         self.rect.contains(x, y) || self.parent.as_ref().is_some_and(|p| p.covers(x, y))
     }
@@ -585,6 +609,7 @@ enum Drag {
     },
     Volume,
     DefaultVolume,
+    IconSide,
     Quality,
     /// The picture in the window for saving.
     Preview {
@@ -656,6 +681,8 @@ impl Default for Live {
 #[derive(Clone, Copy, PartialEq)]
 enum Item {
     Folder(usize),
+    /// In the list of everybody.
+    Person(usize),
     Picture(usize),
     /// Keeps only the first of those from here on that are nearly the same.
     KeepBest(usize),
@@ -695,6 +722,11 @@ pub struct App {
     pub how: How,
     pub look: Look,
     pub search: Field,
+    /// The name of a person.
+    pub who: Field,
+    person: Option<Person>,
+    /// None for those of whom there is no picture any more.
+    pub portraits: HashMap<crate::people::Id, Option<Texture>>,
     /// Holds the path only while it is typed.
     pub path: Field,
     /// Folders listed below the path, and where one went by typing before.
@@ -803,6 +835,13 @@ pub struct App {
     codes: Option<(PathBuf, u8, Vec<Code>)>,
     /// The one the pointer is at, and how wide its card is.
     code_over: Option<(usize, f32)>,
+    /// Who is on a picture, and which of them the pointer is at, with the width of
+    /// the card for them.
+    sights: Option<(PathBuf, Vec<Sight>)>,
+    face_over: Option<(usize, f32)>,
+    pub face_names: bool,
+    /// Deleted files do not go to the Recycle Bin.
+    pub for_good: bool,
     /// Icons of the sites they lead to, if they have one, and whether to ask.
     pub sites: HashMap<String, Option<Texture>>,
     pub site_icons: bool,
@@ -810,7 +849,8 @@ pub struct App {
     asked_search: bool,
     /// The pictures that are looked at to find them by what they show, how many of
     /// them are left and how many there are, and when a search has last used that.
-    looked_at: Option<(Known, Vec<PathBuf>, Senses)>,
+    /// The last one tells whether they are looked at, or only counted.
+    looked_at: Option<(Known, Vec<PathBuf>, Senses, bool)>,
     pub unseen: Scan,
     sought: Instant,
     /// Whether that is wanted, how fast it may be done, and whether it was put off.
@@ -819,6 +859,8 @@ pub struct App {
     pub find_text: Option<bool>,
     /// Which of the files at a place the gallery shows.
     pub only: Only,
+    /// What one has stepped back from, the last one first to be returned to.
+    ahead: Vec<Only>,
     scan_on: Option<PathBuf>,
     /// How far the sign for it has turned, 0 to 1.
     pub spin: f32,
@@ -921,6 +963,9 @@ impl App {
             how: settings.how,
             look: settings.look,
             search: Field::default(),
+            who: Field::default(),
+            person: None,
+            portraits: HashMap::new(),
             path: Field::default(),
             offers: Vec::new(),
             recent: settings.recent,
@@ -989,6 +1034,10 @@ impl App {
             passages: Vec::new(),
             codes: None,
             code_over: None,
+            sights: None,
+            face_over: None,
+            face_names: settings.face_names,
+            for_good: settings.for_good,
             sites: HashMap::new(),
             site_icons: settings.site_icons,
             asked_text: settings.asked_text,
@@ -999,6 +1048,7 @@ impl App {
             clever: settings.clever,
             find_text: settings.find_text,
             only: Only::Everything,
+            ahead: Vec::new(),
             scan_on: settings.scan_on,
             spin: 0.0,
             scan: settings.scan,
@@ -1079,6 +1129,8 @@ impl App {
             quick_draw: self.quick_draw,
             even: self.even,
             site_icons: self.site_icons,
+            face_names: self.face_names,
+            for_good: self.for_good,
             asked_text: self.asked_text,
             asked_search: self.asked_search,
             clever: self.clever,
@@ -1199,7 +1251,9 @@ impl App {
                 excluded: self.excluded.len(),
                 stored: self.stored > 0,
                 scan: self.scan.is_some()
-                    && (self.models[Brain::Search as usize] || self.find_text == Some(true)),
+                    && (self.models[Brain::Search as usize]
+                        || self.models[Brain::People as usize]
+                        || self.find_text == Some(true)),
                 busy: self.unseen.left > 0,
                 quick_draw: self.quick_draw,
                 fullscreen: self.fullscreen,
@@ -1221,8 +1275,12 @@ impl App {
                     && self.gallery.is_empty()
                     && self.how.search.is_empty()
                     && self.only == Only::Everything,
-                alike: self.only != Only::Everything,
-                tabs_w: [self.s.tab_photos, self.s.tab_alike].map(|name| label(name, 50.0)),
+                alike: !matches!(self.only, Only::Everything | Only::Person(_)),
+                people: matches!(self.only, Only::People(_)),
+                back_w: self.back_label().map(|text| label(text, 48.0)),
+                person: self.person().is_some(),
+                tabs_w: [self.s.tab_photos, self.s.tab_people, self.s.tab_alike]
+                    .map(|name| label(name, 50.0)),
                 spare_w: self.spare_label().map(|text| label(&text, 28.0)),
                 // As wide in every state, so that it stays under the pointer.
                 subfolders_w: self.gallery.place.dir().map(|_| {
@@ -1249,7 +1307,7 @@ impl App {
         if let Some(q) = &self.question {
             let (w, h) = (self.width(), self.height());
             let choices = self.choices(q);
-            let buttons = q.answers(self.s).map(|s| label(s, 40.0).max(96.0));
+            let buttons = q.answers(self.s, self.for_good).map(|s| label(s, 40.0).max(96.0));
             let text = f32::from(self.text_scale) / 100.0;
             ui::question(&mut self.layout, (w, h, text), buttons, &choices);
         }
@@ -1506,6 +1564,7 @@ impl App {
         if self.gallery.place.dir() != place.dir() {
             self.end_search();
             self.only = Only::Everything;
+            self.ahead.clear();
         }
         let kept = self.gallery.place == place && self.gallery.loaded;
         if !kept {
@@ -1651,6 +1710,9 @@ impl App {
         self.gallery.known = Some(known);
         self.gallery.loaded = true;
         self.look_at_pictures();
+        if let Some(person) = &list.person {
+            self.on_person(Person::clone(person));
+        }
         if same && !first {
             return;
         }
@@ -1799,10 +1861,13 @@ impl App {
     /// Something is being typed.
     pub fn typing(&self) -> bool {
         let export = self.export.as_ref().is_some_and(|e| e.typing());
-        self.search.active || self.path.active || export
+        self.search.active || self.path.active || self.who.active || export
     }
 
     fn start_typing(&mut self) {
+        if self.is_clever() && self.find_text == Some(true) {
+            self.renew();
+        }
         if self.ask_before_search() {
             return;
         }
@@ -1816,12 +1881,14 @@ impl App {
         }
         self.stop_typing();
         self.search.active = true;
+        self.look_at_pictures();
         self.menu = None;
         self.show_caret();
         self.relayout();
     }
 
     fn stop_typing(&mut self) {
+        self.end_name(true);
         if self.path.active {
             self.end_path();
             if self.browsing {
@@ -1859,6 +1926,9 @@ impl App {
             self.path.insert(s);
             self.show_caret();
             self.offer();
+        } else if self.who.active {
+            self.who.insert(s);
+            self.show_caret();
         } else if self.search.active && self.browsing {
             self.search.insert(s);
             self.search_again();
@@ -1872,6 +1942,9 @@ impl App {
             self.path.edit(edit);
             self.show_caret();
             self.offer();
+        } else if self.who.active {
+            self.who.edit(edit);
+            self.show_caret();
         } else if self.search.edit(edit) {
             self.search_again();
         } else {
@@ -1927,12 +2000,14 @@ impl App {
         let (area, moved) = match id {
             Id::Search => self.search_area()?,
             Id::Path => self.path_area(),
+            Id::PersonName => self.name_area()?,
             Id::Side(n) => self.side_area(n.into())?,
             _ => return None,
         };
         let field = match id {
             Id::Search => &mut self.search,
             Id::Path => &mut self.path,
+            Id::PersonName => &mut self.who,
             Id::Side(n) => self.export.as_mut()?.sides.get_mut(usize::from(n))?,
             _ => return None,
         };
@@ -1980,7 +2055,7 @@ impl App {
     pub fn copy_typed(&mut self) -> bool {
         let field = match &self.export {
             Some(e) => e.sides.iter().find(|f| f.active),
-            None => [&self.path, &self.search].into_iter().find(|f| f.active),
+            None => [&self.path, &self.search, &self.who].into_iter().find(|f| f.active),
         };
         let part = field.map_or("", |f| &f.text()[f.selected()]).to_owned();
         let some = !part.is_empty();
@@ -2125,7 +2200,7 @@ impl App {
     }
 
     fn item_at(&self, x: f32, y: f32) -> Option<Item> {
-        let folder = self.gallery.folder_at(x, y).map(Item::Folder);
+        let folder = self.gallery.folder_at(x, y).map(|i| people::item_of(self, i));
         folder.or_else(|| self.gallery.picture_at(x, y).map(Item::Picture)).or_else(|| {
             let mut headings = self.gallery.headings().filter(|(h, ..)| **h == Heading::Alike);
             let at = headings.find(|(_, all, r)| self.best_button(all, *r).contains(x, y))?;
@@ -2209,7 +2284,12 @@ impl App {
             }
             Action::Small => {
                 let on = !self.how.shows(SMALL);
-                self.change_formats(|how| how.show(SMALL, on));
+                // Files that are icons by their format go along. These can still be
+                // switched on their own afterwards.
+                self.change_formats(|how| {
+                    how.show(SMALL, on);
+                    how.show(folder::ICON, on);
+                });
             }
             Action::Kind { videos } => {
                 let on = !self.shows_all(videos);
@@ -2737,6 +2817,7 @@ impl App {
             self.queue(Job::Loudness(current.clone()), false);
         }
         self.look_for_codes();
+        self.look_for_faces();
         if photo
             && self.panel == Some(Panel::Info)
             && self.exif.as_ref().is_none_or(|e| e.0 != current)
@@ -2764,6 +2845,7 @@ impl App {
         self.request_thumbs(wanted);
         self.sharpen_gallery();
         self.load_moving();
+        self.load_portraits();
     }
 
     // ---- GIFs in the gallery and the filmstrip ----
@@ -3067,8 +3149,18 @@ impl App {
                     let icon = icon.and_then(|p| g?.upload(p, None).ok());
                     self.sites.insert(host, icon);
                 }
+                Done::Portrait(job, face) => {
+                    self.pending.remove(&job);
+                    if let Job::Portrait(id, ..) = *job {
+                        let g = self.gfx.as_ref();
+                        let face = face.and_then(|p| g?.upload(p, None).ok());
+                        self.portraits.insert(id, face);
+                    }
+                }
+                Done::Named => self.on_named(),
+                Done::Who(path, who) => self.on_sights(path, who),
                 Done::Loudness(path, loud) => self.on_loudness(path, loud),
-                Done::Find(job, page) => self.on_found(job, page),
+                Done::Find(job, page) => self.on_found(*job, page),
                 Done::Device(device) => self.on_device(device),
                 Done::Looked => self.on_looked(),
                 Done::Cast(number, news) => self.on_cast_news(number, news),
@@ -3076,6 +3168,7 @@ impl App {
             self.dirty = true;
         }
         self.look_for_codes();
+        self.look_for_faces();
         if moving {
             self.load_moving();
         }
@@ -3283,7 +3376,7 @@ impl App {
         for p in &mut self.programs {
             p.icon = p.icon.take().and_then(|t| g.adopt(t));
         }
-        for icon in self.sites.values_mut() {
+        for icon in self.sites.values_mut().chain(self.portraits.values_mut()) {
             *icon = icon.take().and_then(|t| g.adopt(t));
         }
         self.gfx = Some(g);
@@ -3505,10 +3598,11 @@ impl App {
             moving = true;
         }
         self.ripple.take_if(|r| r.2 >= 1.0);
-        if let Some(i) = self.pointed_at() {
+        let over = self.lit_at();
+        if let Some(i) = over {
             self.lit.entry(i).or_insert(0.0);
         }
-        let (over, k) = (self.pointed_at(), 1.0 - (-dt * 20.0).exp());
+        let k = 1.0 - (-dt * 20.0).exp();
         self.lit.retain(|i, v| {
             let to = if over == Some(*i) { 1.0 } else { 0.0 };
             *v += (to - *v) * k;
@@ -3533,6 +3627,15 @@ impl App {
             (false, _) => self.film_target(),
             _ => None,
         }
+    }
+
+    /// The picture or the person that lights up under the pointer.
+    fn lit_at(&self) -> Option<usize> {
+        if !matches!(self.only, Only::People(_)) || !self.browsing {
+            return self.pointed_at();
+        }
+        let (x, y) = self.mouse.filter(|_| self.hover == Some(Id::Canvas))?;
+        self.gallery.folder_at(x, y)
     }
 
     pub fn lit(&self, index: usize) -> f32 {
@@ -3618,6 +3721,7 @@ impl App {
                 return;
             }
             Some(Drag::DefaultVolume) => return self.default_volume_to(x),
+            Some(Drag::IconSide) => return self.icon_side_to(x),
             Some(Drag::Quality) => return self.quality_to(x),
             Some(Drag::Preview { from }) => {
                 let (dx, dy) = (x - from.0, y - from.1);
@@ -3650,6 +3754,7 @@ impl App {
             return;
         }
         self.track_code(x, y);
+        self.track_face(x, y);
         let in_menu = self.menu.as_ref().is_some_and(|m| m.covers(x, y));
         self.set_hover(if in_menu { None } else { self.hit(x, y) });
         if let Some(menu) = &mut self.menu {
@@ -3693,7 +3798,7 @@ impl App {
 
     pub fn on_mouse_leave(&mut self) {
         self.forget_name();
-        (self.mouse, self.code_over) = (None, None);
+        (self.mouse, self.code_over, self.face_over) = (None, None, None);
         self.set_hover(None);
         self.point_beside_menu();
         if self.video.is_some() {
@@ -3743,7 +3848,7 @@ impl App {
                 return;
             }
         }
-        if !matches!(hit, Some(Id::Search | Id::SearchClear | Id::Path)) {
+        if !matches!(hit, Some(Id::Search | Id::SearchClear | Id::Path | Id::PersonName)) {
             self.stop_typing();
         }
         if !matches!(hit, Some(Id::Side(_))) {
@@ -3768,6 +3873,7 @@ impl App {
             }
             Some(Id::Search) => self.click_search(x),
             Some(Id::Path) => self.click_path(x),
+            Some(Id::PersonName) => self.click_name(x),
             Some(Id::GalleryBar) => {
                 if let Some((_, thumb)) = self.gallery.bar() {
                     let held = thumb.contains(x, y);
@@ -3790,6 +3896,10 @@ impl App {
             }
             Some(Id::Side(side)) => self.click_side(usize::from(side), x),
             Some(Id::Quality) => self.grab_quality(x),
+            Some(Id::IconSide) => {
+                self.drag = Some(Drag::IconSide);
+                self.icon_side_to(x);
+            }
             Some(Id::DefaultVolume) => {
                 self.drag = Some(Drag::DefaultVolume);
                 self.default_volume_to(x);
@@ -3862,6 +3972,7 @@ impl App {
                         // How far down it shows what is inside stays the same.
                         self.open_gallery(self.gallery.place.same_depth(dir));
                     }
+                    Some(Item::Person(i)) => self.show_person(i),
                     Some(Item::Picture(i)) if self.ctrl => self.choose_file(i),
                     Some(Item::Picture(i)) => self.open_from_gallery(i),
                     Some(Item::KeepBest(first)) => self.keep_best(first),
@@ -3920,7 +4031,10 @@ impl App {
         if self.opened.is_some_and(|t| t.elapsed() < DOUBLE_CLICK) {
             return;
         }
-        if self.code_card().is_some_and(|(_, r)| r.contains(x, y)) || self.pick_word(x, y) {
+        if self.code_card().is_some_and(|(_, r)| r.contains(x, y))
+            || self.face_card().is_some_and(|(_, r)| r.contains(x, y))
+            || self.pick_word(x, y)
+        {
             return;
         }
         if self.video.is_some() {
@@ -4019,25 +4133,19 @@ impl App {
         self.layout.rect(Id::Slider).or_else(|| row(self.menu.as_ref()?))
     }
 
-    /// The part of its row in the menu that a slider takes. What it is set to is
-    /// written beside it.
-    pub fn small_slider(row: Rect) -> Rect {
-        Rect { x: row.x + 31.0, w: row.w - 31.0 - 92.0, ..row }
-    }
-
-    fn slide_small(&mut self, x: f32) {
-        let row = self.menu.as_ref().and_then(|m| {
-            Some(m.row(m.items.iter().position(|i| i.action == Action::SmallSlider)?))
-        });
-        let Some(r) = row.map(Self::small_slider) else { return };
-        let side = small_side_at((x - r.x - 10.0) / (r.w - 20.0));
+    /// Up to which size a picture is an icon, set in the settings.
+    fn icon_side_to(&mut self, x: f32) {
+        let Some(row) = self.layout.rect(Id::IconSide) else { return };
+        let r = ui::volume_track(row);
+        let side = small_side_at((x - r.x) / r.w);
         if side != self.how.small_side {
-            if self.how.shows(SMALL) {
+            if self.how.shows(SMALL) || !self.browsing {
                 self.how.small_side = side;
+                self.forget_lists();
             } else {
                 self.change_how(false, |how| how.small_side = side);
             }
-            self.format_menu_again();
+            self.dirty = true;
         }
     }
 
@@ -4052,9 +4160,6 @@ impl App {
     }
 
     fn slide_to(&mut self, x: f32) {
-        if self.menu.as_ref().is_some_and(|m| m.owner == Id::Formats) {
-            return self.slide_small(x);
-        }
         let (Some(r), Some(stage)) = (self.slider(), self.stage()) else { return };
         let t = (x - r.x - 10.0) / (r.w - 20.0);
         let scale = view::scale_from_slider(stage.scale_range(), t);
@@ -4079,6 +4184,11 @@ impl App {
                 if self.code_card().is_some_and(|(_, r)| r.contains(x, y)) =>
             {
                 Some(Id::CodeCard)
+            }
+            Some(Id::Canvas | Id::Prev | Id::Next)
+                if self.face_card().is_some_and(|(_, r)| r.contains(x, y)) =>
+            {
+                Some(Id::FaceCard)
             }
             _ => hit,
         }
@@ -4186,6 +4296,10 @@ impl App {
             Id::Even => Action::Even,
             Id::SiteIcons => Action::SiteIcons,
             Id::CodeCard => Action::OpenCode,
+            Id::FaceCard => Action::OpenFace,
+            Id::AllPeople => Action::AllPeople,
+            Id::FaceNames => Action::FaceNames,
+            Id::ForGood => Action::ForGood,
             Id::PanelMarkdown => Action::CopyMarkdown,
             Id::Tool(tool) => Action::Take(tool),
             Id::Extra(extra) => Action::Extra(extra),
@@ -4278,10 +4392,12 @@ impl App {
             | Id::Seek
             | Id::Volume
             | Id::DefaultVolume
+            | Id::IconSide
             | Id::FilmGrip
             | Id::PanelEdge
             | Id::Preview
             | Id::Search
+            | Id::PersonName
             | Id::Path => {
                 return None;
             }
@@ -4289,11 +4405,16 @@ impl App {
     }
 
     /// Back and forward on the side of the mouse: from a picture to the gallery
-    /// it is in, then up from there, and to the picture again.
+    /// it is in, then up from there, and to the picture again. The people, and
+    /// the pictures of one of them, are steps on that way.
     pub fn on_side_button(&mut self, back: bool) {
         self.menu = None;
         if self.editor.is_some() {
             return self.act(if back { Action::Undo } else { Action::Redo });
+        }
+        let steps = self.browsing && self.question.is_none() && self.export.is_none();
+        if steps && if back { self.go_above() } else { self.go_ahead() } {
+            return;
         }
         match (self.browsing, back) {
             (false, true) | (true, false) => self.act(Action::Gallery),
@@ -4341,6 +4462,15 @@ impl App {
                 return;
             }
             Action::OpenCode => return self.open_code(),
+            Action::OpenFace => return self.open_face(),
+            Action::AllPeople => return self.set_only(Only::People(false)),
+            Action::ShowPerson(id) => return self.show_person_with(id),
+            Action::HidePerson(id, hidden) => return self.hide_person(id, hidden),
+            Action::FaceNames => {
+                self.face_names = !self.face_names;
+                return self.look_for_faces();
+            }
+            Action::ForGood => return self.for_good = !self.for_good,
             Action::SiteIcons => return self.site_icons = !self.site_icons,
             Action::Even => {
                 self.even = !self.even;
@@ -4409,6 +4539,10 @@ impl App {
             Action::Alike => return self.show_like(),
             Action::Tab(Tab::Photos) => return self.set_only(Only::Everything),
             Action::Tab(Tab::Alike) => return self.show_alike(Only::Alike),
+            Action::Tab(Tab::People) => return self.show_people(),
+            Action::Spare if self.only == Only::People(false) => {
+                return self.set_only(Only::People(true));
+            }
             Action::Spare => return self.choose_spare(),
             Action::Busy => return self.show_scan(),
             Action::Scan(pace) => return self.set_pace(pace),
@@ -4610,7 +4744,7 @@ impl App {
                 }
             }
             Action::ZoomMenu => self.zoom_menu(),
-            Action::ZoomSlider | Action::SmallSlider => {}
+            Action::ZoomSlider => {}
             Action::TrayToggle => {
                 if self.layout.tray.is_some() {
                     self.tray_hidden = !self.tray_hidden;
@@ -4658,6 +4792,12 @@ impl App {
             | Action::Scan(_)
             | Action::HideOther
             | Action::OpenCode
+            | Action::OpenFace
+            | Action::AllPeople
+            | Action::ShowPerson(_)
+            | Action::HidePerson(..)
+            | Action::FaceNames
+            | Action::ForGood
             | Action::SiteIcons
             | Action::Even
             | Action::Want(_)
@@ -4688,6 +4828,8 @@ impl App {
             self.chosen.clear();
         } else if self.panel.is_some() {
             self.act(Action::ClosePanel);
+        } else if self.browsing && self.back_label().is_some() {
+            self.set_only(Only::People(false));
         } else if self.browsing && self.only != Only::Everything {
             self.set_only(Only::Everything);
         } else if self.browsing {
@@ -4816,6 +4958,7 @@ impl App {
                 self.film_index_at(x, y).map(|i| &self.files[i].path)
             }
             Some(Id::Canvas) if self.browsing => match self.item_at(x, y) {
+                Some(Item::Person(i)) => return self.person_menu(i, (x, y)),
                 Some(Item::Folder(i)) => {
                     folder = true;
                     Some(&self.gallery.folders()[i])
@@ -4901,6 +5044,7 @@ impl App {
             }
         }
         items.push(item(Symbol::OpenWith, s.open_with, "", Action::OpenWithMenu, true));
+        items.push(item(Symbol::Reveal, s.reveal, "", Action::Reveal, false));
         if self.can_search() {
             items.push(item(Symbol::VisualSearch, s.visual_search, "", Action::SearchMenu, false));
             items.push(item(Symbol::Similar, s.find_alike, "", Action::Alike, false));
@@ -5033,9 +5177,6 @@ impl App {
             } else {
                 36.0
             };
-        // Room for the slider itself.
-        let slides = items.iter().any(|i| i.action == Action::SmallSlider);
-        let width = if slides { width.max(264.0) } else { width };
         let lines = items.iter().filter(|i| i.line_above).count() as f32;
         let all = items.len() as f32 * MENU_ROW + lines * MENU_LINE + 2.0 * MENU_PAD;
         let all = if buttons > 0 { all + MENU_BUTTON } else { all };
@@ -5268,14 +5409,11 @@ impl App {
         }
         let kinds = items.len();
         if formats.iter().any(|f| Self::is_kind(&f.0, false)) {
-            let side = self.how.small_side;
+            let own = formats.iter().find(|f| folder::is_icon_ext(&f.0)).map_or(0, |f| f.1);
             let item = MenuItem::choice(self.s.icons, Action::Small, self.how.shows(SMALL));
             let small = self.small.as_ref().filter(|(q, _)| *q == self.small_query());
-            let keys = small.map_or(String::new(), |(_, n)| n.to_string());
+            let keys = small.map_or(String::new(), |(_, n)| (n + own).to_string());
             items.push(MenuItem { keys, ..item });
-            let item = MenuItem::choice("", Action::SmallSlider, false);
-            let keys = format!("{} {side} × {side}", self.s.up_to);
-            items.push(MenuItem { keys, checked: None, ..item });
         }
         for (n, (ext, count)) in formats.iter().enumerate() {
             let label = if ext.is_empty() { "—".to_owned() } else { ext.to_uppercase() };
@@ -5391,7 +5529,9 @@ impl App {
             Id::Search if self.layout.search_compact => (s.search, "Ctrl+F"),
             Id::SearchClear => (s.clear_search, "Esc"),
             Id::Busy => (self.scan_title(), ""),
+            Id::AllPeople if self.layout.tabs_compact => (s.all_people, ""),
             Id::Tab(Tab::Photos) if self.layout.tabs_compact => (s.tab_photos, ""),
+            Id::Tab(Tab::People) if self.layout.tabs_compact => (s.tab_people, ""),
             Id::Tab(Tab::Alike) if self.layout.tabs_compact => (s.tab_alike, ""),
             Id::Clever if self.is_clever() => (s.clever_on, ""),
             Id::Clever => (s.clever_off, ""),
@@ -5450,7 +5590,7 @@ impl App {
 }
 
 fn is_slider(item: &MenuItem) -> bool {
-    matches!(item.action, Action::ZoomSlider | Action::SmallSlider)
+    item.action == Action::ZoomSlider
 }
 
 /// What belongs to a place on the slider for it, 0 to 1, and the other way round.

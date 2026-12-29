@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::folder::{self, Entry, Folder, Kind};
+use crate::people::{self, Person};
 use crate::seeker::Senses;
 use crate::shell;
 
@@ -169,6 +170,25 @@ pub enum Only {
     Alike,
     /// Those that show something like this one.
     Like(PathBuf),
+    /// Everybody who is on them, instead of the pictures, or only those who are hidden.
+    People(bool),
+    /// Those with the person this face belongs to.
+    Person(people::Id),
+}
+
+impl Only {
+    /// Where one gets by going back.
+    pub fn above(&self) -> Option<Self> {
+        match self {
+            Self::Everything => None,
+            Self::Person(_) | Self::People(true) => Some(Self::People(false)),
+            Self::People(false) | Self::Alike | Self::Like(_) => Some(Self::Everything),
+        }
+    }
+
+    pub fn is_above(&self, other: &Self) -> bool {
+        other.above().is_some_and(|above| above == *self || self.is_above(&above))
+    }
 }
 
 /// What was found out by looking at the pictures, not only at their names.
@@ -182,6 +202,12 @@ pub struct Hits {
     pub seen: Vec<PathBuf>,
     /// Pictures that are nearly the same, the best one of each set first.
     pub sets: Vec<Vec<PathBuf>>,
+    /// Somebody of whom these are has the name that is searched for.
+    pub called: Vec<(String, Vec<PathBuf>)>,
+    /// Everybody, or only the one who is wanted.
+    pub people: Vec<Person>,
+    /// So many more are hidden.
+    pub unseen: usize,
     /// Pictures to leave out because they are too small.
     pub small: HashSet<PathBuf>,
 }
@@ -216,6 +242,19 @@ impl Query {
             Only::Like(path) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 self.pick(found, hits, vec![(Heading::Like(name), &hits.seen[..])])
+            }
+            Only::People(_) => {
+                let (people, unseen) = (hits.people.clone(), hits.unseen);
+                Listing { people, unseen, ..self.pick(found, hits, Vec::new()) }
+            }
+            Only::Person(_) => {
+                let person = hits.people.first().cloned().map(Box::new);
+                let on: HashSet<&Path> =
+                    person.iter().flat_map(|p| &p.files).map(PathBuf::as_path).collect();
+                let files = found.files.iter().filter(|e| on.contains(&*e.path)).cloned();
+                let theirs = Found { folders: Vec::new(), files: files.collect() };
+                let hits = Hits { small: hits.small.clone(), ..Hits::default() };
+                Listing { person, ..arrange(&theirs, &self.how, &self.hides(), &hits) }
             }
         }
     }
@@ -272,6 +311,8 @@ pub enum Heading {
     Alike,
     /// They show something like the picture with this name.
     Like(String),
+    /// Somebody with this name is on them.
+    Called(String),
 }
 
 /// What to show, in order.
@@ -289,6 +330,12 @@ pub struct Listing {
     pub formats: Vec<(String, usize)>,
     /// How many of the excluded folders would have been seen.
     pub hidden: usize,
+    /// In place of files.
+    pub people: Vec<Person>,
+    /// So many more people are hidden.
+    pub unseen: usize,
+    /// Who is on all of the files.
+    pub person: Option<Box<Person>>,
 }
 
 pub fn find(place: &Place) -> Found {
@@ -431,18 +478,21 @@ fn arrange(found: &Found, how: &How, hides: &[&Path], hits: &Hits) -> Listing {
     let folders = folders.into_iter().map(|f| f.entry.path.clone()).collect();
     let shows = |e: &Entry| how.shows(&e.extension()) && !hits.small.contains(&*e.path);
     let mut more: Vec<(Heading, Vec<&Entry>)> = Vec::new();
-    if [&hits.written, &hits.nearly, &hits.seen].into_iter().any(|h| !h.is_empty()) {
+    let called = hits.called.iter().map(|(name, on)| (Heading::Called(name.clone()), on));
+    let reasons = called.chain([
+        (Heading::Written, &hits.written),
+        (Heading::Nearly, &hits.nearly),
+        (Heading::Seen, &hits.seen),
+    ]);
+    let reasons: Vec<_> = reasons.filter(|(_, paths)| !paths.is_empty()).collect();
+    if !reasons.is_empty() {
         let mut others: HashMap<&Path, &Entry> = there
             .iter()
             .filter(|e| shows(e) && !matches(&e.path))
             .map(|e| (&*e.path, *e))
             .collect();
         // Each of them only once, for the better reason.
-        for (heading, paths) in [
-            (Heading::Written, &hits.written),
-            (Heading::Nearly, &hits.nearly),
-            (Heading::Seen, &hits.seen),
-        ] {
+        for (heading, paths) in reasons {
             let mut files: Vec<_> =
                 paths.iter().filter_map(|p| others.remove(p.as_path())).collect();
             // What can be seen on them is there more or less: the best ones first.
@@ -463,7 +513,7 @@ fn arrange(found: &Found, how: &How, hides: &[&Path], hits: &Hits) -> Listing {
         let parts: Vec<_> = parts.filter(|(_, files)| !files.is_empty()).collect();
         let groups = parts.iter().map(|(heading, files)| (heading.clone(), files.len())).collect();
         let files = parts.into_iter().flat_map(|(_, files)| files).cloned().collect();
-        return Listing { folders, kinds, files, groups, marks: Vec::new(), formats, hidden };
+        return Listing { folders, kinds, files, groups, formats, hidden, ..Listing::default() };
     }
 
     let by_date = matches!(how.sort, Sort::Modified | Sort::Created);
@@ -521,7 +571,7 @@ fn arrange(found: &Found, how: &How, hides: &[&Path], hits: &Hits) -> Listing {
         }
     }
     let files = dated.into_iter().map(|(_, e)| e.clone()).collect();
-    Listing { folders, kinds, files, groups, marks, formats, hidden }
+    Listing { folders, kinds, files, groups, marks, formats, hidden, ..Listing::default() }
 }
 
 #[cfg(test)]

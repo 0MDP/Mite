@@ -10,7 +10,8 @@
   any angle; formulas become LaTeX, and QR codes show where they lead.
 - **Gallery.** All pictures by date or a single folder, in rows that keep the
   shape of every picture or in squares; sorting, grouping and filters. Search by what
-  pictures show and by the text on them, and find similar ones, all offline.
+  pictures show, by the text on them and by the people who are on them, and find
+  similar ones, all offline.
 - **Editor.** Crop, light, colour, looks and drawing; hide faces and texts, erase
   objects and change the background, all on your computer. Every step can be taken
   back, and so can a saved picture.
@@ -48,7 +49,7 @@ AVIF, RAW and some videos may need an extension from the Microsoft Store.
 | `Ctrl`+click, `Shift`+drag | pick several files in the gallery, everything in between |
 | `Ctrl`+wheel on the filmstrip | larger or smaller thumbnails (or drag its handle) |
 | `Ctrl+S` | save in another format or size |
-| `Delete`, `Ctrl+Z` | move to the Recycle Bin, bring back |
+| `Delete`, `Ctrl+Z` | move to the Recycle Bin (or delete permanently, see the settings), bring back |
 | `Ctrl+L` | type or paste the path of a folder |
 | `B` | draw on the picture; `Ctrl`+drag moves it meanwhile, `Esc` discards the drawing after asking |
 | `Ctrl+Z`, `Ctrl+Y` | while drawing: take back a line, bring it back |
@@ -75,13 +76,16 @@ Erasing and backgrounds use [LaMa](https://huggingface.co/Carve/LaMa-ONNX)
 Faces are found by [YuNet](https://huggingface.co/opencv/face_detection_yunet)
 (MIT), which is [part of Mite](assets/models).
 
-The better text recognition is [PP-OCRv5](https://github.com/PaddlePaddle/PaddleOCR)
+The better text recognition is [PP-OCR](https://github.com/PaddlePaddle/PaddleOCR)
+(Apache 2.0): version 5 finds the lines, version 6 reads them. For Cyrillic it is
+[PP-OCRv6 by Metrika Labs](https://github.com/metrika-labs/PP-OCRv6_rec_cyrillic)
 (Apache 2.0). Formulas are found by [Pix2Text MFD](https://huggingface.co/breezedeus/pix2text-mfd)
 (built with Ultralytics YOLO, AGPL-3.0) and written down by
 [Pix2Text MFR](https://huggingface.co/breezedeus/pix2text-mfr) (MIT). These are
 downloaded when you agree to it, too; only their lists of letters are part of Mite.
 Pictures are found by what they show with [SigLIP 2](https://huggingface.co/onnx-community/siglip2-base-patch32-256-ONNX)
-(Apache 2.0), again only after you agree to download it.
+(Apache 2.0), again only after you agree to download it, and people are told apart
+with [SFace](https://huggingface.co/opencv/face_recognition_sface) (Apache 2.0), too.
 QR codes are read by [rqrr](https://github.com/WanzenBug/rqrr) (MIT or Apache 2.0, and ISC).
 
 Mite is an independent project, not affiliated with or endorsed

@@ -156,6 +156,10 @@ pub struct Settings {
     pub even: bool,
     /// Asks the site a QR code leads to for its icon.
     pub site_icons: bool,
+    /// Whether people on pictures are pointed out.
+    pub face_names: bool,
+    /// Whether deleted files are gone for good.
+    pub for_good: bool,
     /// Whether the networks that read text are wanted has been answered.
     pub asked_text: bool,
     /// The same for those that find pictures by what they show.
@@ -228,6 +232,8 @@ impl Default for Settings {
             excluded: Vec::new(),
             even: true,
             site_icons: false,
+            face_names: true,
+            for_good: false,
             asked_text: false,
             asked_search: false,
             clever: true,
@@ -310,7 +316,7 @@ impl Settings {
         }
         take!(filmstrip, backdrop, language, ui_scale, text_scale, how, look, film_h, panel_w);
         take!(ask_delete, volume, autoplay, repeat, muted, wheel_leafs, glow, rounded);
-        take!(quick_draw, bars, even, site_icons, asked_text, asked_search);
+        take!(quick_draw, bars, even, site_icons, face_names, for_good, asked_text, asked_search);
         take!(clever, find_text, scan, put_off, scan_on);
         // The window that is closed last decides where the next one opens.
         (all.window, all.maximized) = (self.window, self.maximized);
@@ -400,6 +406,8 @@ impl Settings {
                 "glow" => s.glow = value == "1",
                 "even-volume" => s.even = value == "1",
                 "site-icons" => s.site_icons = value == "1",
+                "face-names" => s.face_names = value == "1",
+                "delete-for-good" => s.for_good = value == "1",
                 "asked-text" => s.asked_text = value == "1",
                 "asked-search" => s.asked_search = value == "1",
                 "ai-search" => s.clever = value == "1",
@@ -474,6 +482,8 @@ impl Settings {
         out += &format!("wheel-leafs={}\n", u8::from(self.wheel_leafs));
         out += &format!("even-volume={}\n", u8::from(self.even));
         out += &format!("site-icons={}\n", u8::from(self.site_icons));
+        out += &format!("face-names={}\n", u8::from(self.face_names));
+        out += &format!("delete-for-good={}\n", u8::from(self.for_good));
         out += &format!("asked-text={}\n", u8::from(self.asked_text));
         out += &format!("asked-search={}\n", u8::from(self.asked_search));
         out += &format!("ai-search={}\n", u8::from(self.clever));
@@ -551,6 +561,8 @@ mod tests {
                 excluded: vec!["D:\\Личное".into()],
                 even: false,
                 site_icons: true,
+                face_names: false,
+                for_good: true,
                 asked_text: true,
                 asked_search: true,
                 clever: false,

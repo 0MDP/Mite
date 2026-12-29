@@ -18,7 +18,7 @@ use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::*;
 use windows::core::{Error, HSTRING, PCWSTR, PWSTR, Result, w};
 
-use crate::{meaning, ocr};
+use crate::{meaning, ocr, people};
 
 /// Neural networks that belong together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -33,7 +33,17 @@ pub enum Brain {
     Cutter,
     /// Finds pictures by what they show.
     Search,
+    /// Tells the faces of people apart.
+    People,
 }
+
+/// Their files are only on one server, and on those that pass on what it has.
+const OWN: [&str; 2] = ["breezedeus/", "metrika-labs/"];
+
+const ZOO: &str = "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models";
+
+/// Read text before there was something better.
+const OLD: [&str; 3] = ["text-eslav.onnx", "text-latin.onnx", "text-asian.onnx"];
 
 /// A file that several servers have.
 #[derive(Clone, Debug)]
@@ -45,8 +55,8 @@ pub struct Source {
 }
 
 impl Brain {
-    pub const ALL: [Self; 5] =
-        [Self::Text, Self::Formulas, Self::Eraser, Self::Cutter, Self::Search];
+    pub const ALL: [Self; 6] =
+        [Self::Text, Self::Formulas, Self::Eraser, Self::Cutter, Self::Search, Self::People];
 
     /// The files it consists of.
     pub fn sources(self) -> Vec<Source> {
@@ -54,16 +64,21 @@ impl Brain {
             let servers =
                 ["https://huggingface.co", "https://hf-mirror.com", "https://aifasthub.com"];
             let mut mirrors = servers.map(|s| format!("{s}/{path}")).to_vec();
-            // The formulas are the only ones it does not have.
+            // It does not have those that people have made on their own.
             let copy = match path.split_once("/resolve/main/") {
                 Some(("Carve/LaMa-ONNX", file)) => Some(("libstack/lama-fp32-onnx", file)),
-                Some((from, _)) if from.starts_with("breezedeus/") => None,
+                Some(_) if name == people::FILE => None,
+                Some((from, _)) if OWN.iter().any(|own| from.starts_with(own)) => None,
                 other => other,
             };
             if let Some((from, file)) = copy {
                 mirrors.push(format!(
                     "https://www.modelscope.cn/api/v1/models/{from}/repo?Revision=master&FilePath={file}"
                 ));
+            }
+            // Those who have made it keep it in a second place.
+            if name == people::FILE {
+                mirrors.push(format!("{ZOO}/face_recognition_sface/{}", people::ORIGINAL));
             }
             Source { name: name.to_owned(), bytes, sha256: sha256.to_owned(), mirrors }
         };
@@ -77,21 +92,27 @@ impl Brain {
                 ),
                 one(
                     ocr::WRITINGS[0],
-                    "PaddlePaddle/eslav_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.onnx",
-                    7_887_627,
-                    "b3018ef2b09a0250b6e0c8e871c927098363e5fd4df890cc68e8358eb0aaf1bd",
+                    "metrika-labs/PP-OCRv6_small_rec_cyrillic_onnx/resolve/main/inference.onnx",
+                    12_520_635,
+                    "2a65cb1e61be839195045783d6d85413374232cbaa7c9713a0c163c0ebf76e53",
+                ),
+                one(
+                    ocr::SKIMMERS[0],
+                    "metrika-labs/PP-OCRv6_tiny_rec_cyrillic_onnx/resolve/main/inference.onnx",
+                    2_497_089,
+                    "d771f6c56dcab919552b7e2e86aa502a8aec465d186cb72a47022afd8a829559",
                 ),
                 one(
                     ocr::WRITINGS[1],
-                    "PaddlePaddle/latin_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.onnx",
-                    8_042_023,
-                    "7888113072263cb471b93f66dd5e2ad70548dc526fa1ace760d0d973dd121498",
+                    "PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.onnx",
+                    21_159_378,
+                    "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634",
                 ),
                 one(
-                    ocr::WRITINGS[2],
-                    "PaddlePaddle/PP-OCRv5_mobile_rec_onnx/resolve/main/inference.onnx",
-                    16_534_782,
-                    "da72dc72ca4dc220df0dfde68c1dedc31c58d3e76a25871122e5056227d50092",
+                    ocr::SKIMMERS[1],
+                    "PaddlePaddle/PP-OCRv6_tiny_rec_onnx/resolve/main/inference.onnx",
+                    4_462_639,
+                    "9ef676d6ed3c88256a2d92c640c44f25b0c40947e111b14b8be8f594091563e6",
                 ),
             ],
             Self::Formulas => vec![
@@ -126,6 +147,12 @@ impl Brain {
                 114_538_221,
                 "d39b897ceb16ae654c1731f3dba0cf9b368d9cae74b5a57459b455cc8bfec402",
             )],
+            Self::People => vec![one(
+                people::FILE,
+                &format!("opencv/face_recognition_sface/resolve/main/{}", people::ORIGINAL),
+                38_696_353,
+                "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
+            )],
             Self::Search => vec![
                 one(
                     meaning::FILES[0],
@@ -158,6 +185,18 @@ impl Brain {
         dir.join(&self.sources()[0].name)
     }
 
+    /// Whether an earlier version is there, which somebody has wanted, but not this one.
+    pub fn is_outdated(self, dir: &Path) -> bool {
+        self == Self::Text && OLD.iter().any(|f| dir.join(f).exists()) && !self.is_here(dir)
+    }
+
+    /// Deletes what is left of an earlier version.
+    pub fn tidy(self, dir: &Path) {
+        if self == Self::Text {
+            OLD.iter().for_each(|f| drop(std::fs::remove_file(dir.join(f))));
+        }
+    }
+
     /// Whether all of it has been downloaded.
     pub fn is_here(self, dir: &Path) -> bool {
         self.sources().iter().all(|s| s.is_here(dir))
@@ -168,6 +207,7 @@ impl Brain {
             let _ = std::fs::remove_file(dir.join(format!("{}.part", s.name)));
             let _ = std::fs::remove_file(dir.join(s.name));
         }
+        self.tidy(dir);
     }
 }
 
@@ -563,13 +603,14 @@ mod tests {
 
     /// Servers that only pass on the files of another are of no use without it.
     #[test]
-    fn all_but_the_formulas_are_kept_elsewhere_too() {
-        for brain in Brain::ALL {
-            for s in brain.sources() {
-                let own = s.mirrors.iter().filter(|m| m.contains("//www.modelscope.cn/")).count();
-                assert_eq!(own, usize::from(brain != Brain::Formulas), "{}", s.name);
-                assert_eq!(s.mirrors.len(), 3 + own);
-            }
+    fn most_files_are_kept_elsewhere_too() {
+        for s in Brain::ALL.into_iter().flat_map(Brain::sources) {
+            let own =
+                |m: &&String| ["//www.modelscope.cn/", "//media.git"].iter().any(|h| m.contains(h));
+            let own = s.mirrors.iter().filter(own).count();
+            let alone = OWN.iter().any(|from| s.mirrors[0].contains(from));
+            assert_eq!(own, usize::from(!alone), "{}", s.name);
+            assert_eq!(s.mirrors.len(), 3 + own);
         }
     }
 
@@ -581,10 +622,12 @@ mod tests {
         }
         let part = format!("{}.part", ocr::WRITINGS[1]);
         std::fs::write(dir.join(part), "x").unwrap();
+        std::fs::write(dir.join(OLD[0]), "x").unwrap();
+        assert!(Brain::Text.is_outdated(&dir), "none of them is as large as it should be");
         Brain::Text.delete(&dir);
         let left = |b: Brain| b.sources().iter().filter(|s| dir.join(&s.name).exists()).count();
-        assert_eq!(Brain::ALL.map(left), [0, 3, 1, 1, 3]);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 8);
+        assert_eq!(Brain::ALL.map(left), [0, 3, 1, 1, 3, 1]);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 9);
         let _ = std::fs::remove_dir_all(dir);
     }
 

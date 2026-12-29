@@ -53,7 +53,7 @@ pub type Prints = HashMap<u64, Option<Print>>;
 
 /// Lets several threads do `work` with the numbers up to `count`, each at one of
 /// them. `begin` makes what a thread needs.
-fn share<B, T: Send>(
+pub fn share<B, T: Send>(
     count: usize,
     begin: impl Fn() -> B + Sync,
     work: impl Fn(&B, usize) -> Option<T> + Sync,

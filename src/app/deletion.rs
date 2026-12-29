@@ -38,6 +38,8 @@ pub enum About {
     Finding,
     /// Only the first of them: to find pictures that are like others.
     Likeness,
+    /// The one that tells people apart.
+    People,
     /// Whether pictures are to be read for that.
     Texts,
     /// Whether to forget what was read on them.
@@ -59,14 +61,15 @@ pub struct Question {
 
 impl Question {
     /// No and yes, in words.
-    pub fn answers(&self, s: &'static Strings) -> [&'static str; 2] {
+    pub fn answers(&self, s: &'static Strings, for_good: bool) -> [&'static str; 2] {
         match self.about {
-            About::Deleting(_) | About::DeletingAlike(_) => [s.cancel, s.delete_all],
+            About::Deleting(_) | About::DeletingAlike(_) if for_good => [s.cancel, s.delete_all],
+            About::Deleting(_) | About::DeletingAlike(_) => [s.cancel, s.to_bin],
             About::Leaving => [s.cancel, s.close],
             About::Applying(_) => [s.cancel, s.apply],
             About::Networks => [s.as_it_is, s.get],
             About::Finding => [s.names_only, s.get],
-            About::Likeness => [s.cancel, s.get],
+            About::Likeness | About::People => [s.cancel, s.get],
             About::Texts => [s.not_needed, s.turn_on],
             About::ForgettingTexts => [s.cancel, s.turn_off],
             About::Hiding(_) => [s.skip, s.go_on],
@@ -95,7 +98,8 @@ impl App {
         if paths.len() > 1 && self.browsing && self.only == Only::Alike {
             return self.ask(About::DeletingAlike(paths));
         }
-        if paths.len() > 1 && self.ask_delete {
+        // What is gone for good is always asked about.
+        if self.for_good || paths.len() > 1 && self.ask_delete {
             return self.ask(About::Deleting(paths));
         }
         self.delete_now(paths);
@@ -106,7 +110,8 @@ impl App {
         self.video = self.video.take().filter(|v| !paths.contains(&v.path));
         self.prepared.retain(|p| !paths.contains(&p.path));
         self.preparing.retain(|p| !paths.contains(p));
-        self.effects.push(Effect::Recycle(paths));
+        let gone = if self.for_good { Effect::Destroy } else { Effect::Recycle };
+        self.effects.push(gone(paths));
     }
 
     pub(super) fn ask(&mut self, about: About) {
@@ -122,7 +127,7 @@ impl App {
     pub fn choices(&self, q: &Question) -> Vec<Id> {
         let missing = |n: &u8| !self.has(NETWORKS[usize::from(*n)]);
         match &q.about {
-            About::Deleting(_) => vec![Id::NotAgain],
+            About::Deleting(_) if !self.for_good => vec![Id::NotAgain],
             About::Hiding(folders) => {
                 // As many as there is room for.
                 let most = ((self.height() - 220.0) / 38.0).max(1.0) as usize;
@@ -155,6 +160,7 @@ impl App {
             }
             About::Finding => self.answer_finding(q.wants.map(|w| w && yes)),
             About::Likeness => self.answer_likeness(yes),
+            About::People => self.answer_people(yes),
             About::Texts => self.answer_texts(yes),
             About::Hiding(folders) if yes => self.answer_hiding(folders),
             About::Hiding(_) => self.ask(About::Scanning(Pace::Slow)),

@@ -113,6 +113,8 @@ pub enum Id {
     Clever,
     /// Everything there is, or only what is nearly the same.
     Tab(Tab),
+    /// What the person is called whose pictures are shown.
+    PersonName,
     /// Chooses all but the best of those, or deletes what is chosen.
     Spare,
     Formats,
@@ -140,6 +142,10 @@ pub enum Id {
     PanelMarkdown,
     /// Tells where the code under the pointer leads.
     CodeCard,
+    /// Tells who the pointer is at.
+    FaceCard,
+    /// Leads back to everybody.
+    AllPeople,
     /// Makes the panel wider or narrower.
     PanelEdge,
     Backdrop(Backdrop),
@@ -160,10 +166,15 @@ pub enum Id {
     /// Whether videos start at once.
     Autoplay,
     DefaultVolume,
+    IconSide,
     /// Whether all videos are equally loud.
     Even,
     /// Whether to ask sites that codes lead to for their icon.
     SiteIcons,
+    /// Whether people on pictures are pointed out.
+    FaceNames,
+    /// Whether deleted files are gone for good.
+    ForGood,
     /// Whether deleting several files has to be confirmed.
     AskDelete,
     /// Brings one of the excluded folders back.
@@ -238,11 +249,12 @@ pub enum Id {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tab {
     Photos,
+    People,
     Alike,
 }
 
 impl Tab {
-    pub const ALL: [Self; 2] = [Self::Photos, Self::Alike];
+    pub const ALL: [Self; 3] = [Self::Photos, Self::People, Self::Alike];
 }
 
 /// Settings with more than two values.
@@ -313,6 +325,8 @@ pub const HEADER_H: f32 = 80.0;
 const TABS_H: f32 = 46.0;
 const HEADER_BTN: f32 = 52.0;
 const SEARCH_W: f32 = 176.0;
+/// Of the field for the name of a person.
+const NAME_W: f32 = 236.0;
 /// Width of the timeline at the left edge.
 const RAIL_W: f32 = 74.0;
 /// Room for the time on either side of the bar below a video.
@@ -363,9 +377,15 @@ pub struct Input {
     pub timeline: bool,
     /// Only pictures that are like others are shown: they have an order of their own.
     pub alike: bool,
+    /// Everybody on them, instead of pictures.
+    pub people: bool,
+    /// The pictures of one of them, who may be given a name.
+    pub person: bool,
     /// Widths of the tabs above a gallery, and of the button beside them.
-    pub tabs_w: [f32; 2],
+    pub tabs_w: [f32; 3],
     pub spare_w: Option<f32>,
+    /// Of the button that leads back to everybody.
+    pub back_w: Option<f32>,
     /// Width of the "With subfolders" switch with its label, if there is one.
     pub subfolders_w: Option<f32>,
     /// Something is, or is about to be, searched for.
@@ -511,11 +531,12 @@ impl Layout {
             match *part {
                 Part::Button(id, w) => {
                     self.items.push((id, Rect::new(x, y + PLATE, w, BTN_H)));
-                    x += w + PLATE;
+                    x += w + between(parts);
                 }
                 Part::Line => {
-                    lines.push(Rect::new(x + LINE_W / 2.0 - PLATE, y + 10.0, 1.0, PLATE_H - 20.0));
-                    x += LINE_W - PLATE;
+                    x -= between(parts);
+                    lines.push(Rect::new(x + LINE_W / 2.0, y + 10.0, 1.0, PLATE_H - 20.0));
+                    x += LINE_W;
                 }
             }
         }
@@ -628,18 +649,44 @@ enum Part {
 /// Room for a line between two buttons, with what is on either side of it.
 const LINE_W: f32 = 11.0;
 
+/// Between two buttons without a line, so that what lights up is as far from the
+/// next one as from the edge of the plate. Most of it is 2 pixels inside its button.
+fn between(parts: &[Part]) -> f32 {
+    let has = |id| parts.iter().any(|p| matches!(p, Part::Button(i, _) if *i == id));
+    if has(Id::TrayToggle) {
+        TRAY_EDGE
+    } else if has(Id::Close) || has(Id::KeepMenu) {
+        // These light up as a whole.
+        PLATE
+    } else {
+        0.0
+    }
+}
+
 fn width_of(parts: &[Part]) -> f32 {
+    let gap = between(parts);
     let one = |p: &Part| match p {
-        Part::Button(_, w) => w + PLATE,
-        Part::Line => LINE_W - PLATE,
+        Part::Button(_, w) => w + gap,
+        Part::Line => LINE_W - gap,
     };
-    PLATE + parts.iter().map(one).sum::<f32>()
+    2.0 * PLATE - gap + parts.iter().map(one).sum::<f32>()
 }
 
 fn is_setting(id: Id) -> bool {
     matches!(id, Id::Backdrop(_) | Id::Bars(_) | Id::Wheel | Id::Shades | Id::Rounded)
-        || matches!(id, Id::Autoplay | Id::DefaultVolume | Id::Include(_) | Id::Exclude)
-        || matches!(id, Id::AskDelete | Id::Credit | Id::Choice(_) | Id::Language(_))
+        || matches!(
+            id,
+            Id::Autoplay | Id::DefaultVolume | Id::IconSide | Id::Include(_) | Id::Exclude
+        )
+        || matches!(
+            id,
+            Id::AskDelete
+                | Id::ForGood
+                | Id::FaceNames
+                | Id::Credit
+                | Id::Choice(_)
+                | Id::Language(_)
+        )
         || matches!(id, Id::UiScale(_) | Id::TextScale(_) | Id::QuickDraw | Id::Stored)
         || matches!(id, Id::Even | Id::SiteIcons | Id::Model(_) | Id::Scan(_) | Id::FindText)
 }
@@ -658,8 +705,8 @@ pub fn layout(i: &Input) -> Layout {
             let y = i.h - 64.0;
             let mut x = i.w / 2.0 - 20.0;
             if i.slides {
-                l.items.push((Id::Slideshow, Rect::new(x - 22.0, y, 40.0, 40.0)));
-                x += 22.0;
+                l.items.push((Id::Slideshow, Rect::new(x - 20.0, y, 40.0, 40.0)));
+                x += 20.0;
             }
             l.items.push((Id::Fullscreen, Rect::new(x, y, 40.0, 40.0)));
             if i.player {
@@ -905,7 +952,7 @@ fn board(l: &mut Layout, i: &Input, (left, bottom): (f32, f32)) {
     parts.extend([Line, Button(Id::Extra(Extra::Thickness), BTN_W)]);
     parts.push(Button(Id::Extra(Extra::Colors), BTN_W));
     let long = width_of(&parts);
-    let high: f32 = parts.iter().map(|p| if *p == Line { LINE_W } else { BTN_H + PLATE }).sum();
+    let high: f32 = parts.iter().map(|p| if *p == Line { LINE_W } else { BTN_H }).sum();
     let fits_up = c.h >= high + 80.0;
     let wide = (c.w >= c.h || !fits_up) && c.w >= long + 24.0;
     // Above whatever floats there already.
@@ -928,7 +975,7 @@ fn board(l: &mut Layout, i: &Input, (left, bottom): (f32, f32)) {
         bar
     } else {
         // The button stays where it was, at the lower end.
-        let h = high + PLATE;
+        let h = high + 2.0 * PLATE;
         let bar = Rect::new(left, bottom - h, BTN_W + 2.0 * PLATE, h);
         l.items.push((Id::Board, bar));
         let x = bar.center().0 - BTN_W / 2.0;
@@ -938,11 +985,10 @@ fn board(l: &mut Layout, i: &Input, (left, bottom): (f32, f32)) {
                 Part::Button(id, w) => {
                     y -= BTN_H;
                     l.items.push((id, Rect::new(x, y, w, BTN_H)));
-                    y -= PLATE;
                 }
                 Part::Line => {
                     y -= LINE_W;
-                    let at = y + (LINE_W + PLATE) / 2.0;
+                    let at = y + LINE_W / 2.0;
                     l.board_lines.push(Rect::new(bar.x + 10.0, at, bar.w - 20.0, 1.0));
                 }
             }
@@ -1003,15 +1049,17 @@ pub fn panel_most(w: f32) -> f32 {
 /// Smaller than those of the window, which are right above them.
 fn panel_buttons(l: &mut Layout, panel: Rect, copies: &[Id]) {
     const SIZE: (f32, f32) = (30.0, 26.0);
-    let count = 1.0 + copies.len() as f32;
-    let w = count * SIZE.0 + 2.0 * PLATE + (count - 1.0) * 5.0;
+    let step = SIZE.0 + PLATE;
+    // Before the last one is a line.
+    let last = if copies.is_empty() { 0.0 } else { copies.len() as f32 * step + 5.0 - PLATE };
+    let w = last + SIZE.0 + 2.0 * PLATE;
     let plate = Rect::new(panel.right() - 9.0 - w, panel.y + 9.0, w, SIZE.1 + 2.0 * PLATE);
     let y = plate.y + PLATE;
     let close = Rect::new(plate.right() - PLATE - SIZE.0, y, SIZE.0, SIZE.1);
     l.items.push((Id::PanelClose, close));
     let mut lines = Vec::new();
     for (n, id) in copies.iter().enumerate() {
-        let x = plate.x + PLATE + n as f32 * (SIZE.0 + 5.0);
+        let x = plate.x + PLATE + n as f32 * step;
         l.items.push((*id, Rect { x, ..close }));
     }
     if !copies.is_empty() {
@@ -1054,12 +1102,18 @@ fn settings(l: &mut Layout, panel: Rect, i: &Input) {
         (Section::Bars, Bars::ALL.map(|b| (Id::Bars(b), TALL)).to_vec()),
         (
             Section::Viewing,
-            [Id::Wheel, Id::Shades, Id::Rounded, Id::QuickDraw, Id::SiteIcons]
-                .map(|id| (id, LOW))
-                .to_vec(),
+            vec![
+                (Id::Wheel, LOW),
+                (Id::Shades, LOW),
+                (Id::Rounded, LOW),
+                (Id::QuickDraw, LOW),
+                (Id::SiteIcons, LOW),
+                (Id::FaceNames, LOW),
+                (Id::IconSide, 62.0),
+            ],
         ),
         (Section::Video, vec![(Id::Autoplay, LOW), (Id::DefaultVolume, 62.0), (Id::Even, LOW)]),
-        (Section::Deleting, vec![(Id::AskDelete, LOW)]),
+        (Section::Deleting, vec![(Id::AskDelete, LOW), (Id::ForGood, LOW)]),
         (Section::Hidden, hidden),
         (Section::Models, models),
     ];
@@ -1103,7 +1157,7 @@ fn settings(l: &mut Layout, panel: Rect, i: &Input) {
     l.settings = Some(area);
 }
 
-/// The line in the row of the default volume.
+/// The line in the row of the default volume, and of the size of icons.
 pub fn volume_track(row: Rect) -> Rect {
     Rect::new(row.x + 18.0, row.y + 30.0, row.w - 36.0, 26.0)
 }
@@ -1173,6 +1227,7 @@ fn header(l: &mut Layout, i: &Input, head: Rect) {
     let button = if tight { BTN_H } else { HEADER_BTN };
     let menus = [Id::Formats, Id::Sort, Id::Group, Id::Look].into_iter();
     let menus = menus.filter(|id| !(i.alike && matches!(id, Id::Sort | Id::Group)));
+    let menus = menus.filter(|id| !(i.people && *id == Id::Look));
     let menus: Vec<_> = menus.map(|id| Part::Button(id, button)).collect();
     let menus_w = width_of(&menus) + APART;
     let small = if i.subfolders_w.is_some() { H + APART } else { 0.0 };
@@ -1210,12 +1265,21 @@ fn header(l: &mut Layout, i: &Input, head: Rect) {
     l.header = Rect { w: (x - 12.0 - head.x).max(0.0), ..head };
 
     let y = head.y + HEADER_H - 2.0;
-    let beside = i.spare_w.map_or(0.0, |w| w + APART);
+    let beside = if i.person { Some(NAME_W) } else { i.spare_w };
+    let beside: f32 = [beside, i.back_w].iter().flatten().map(|w| w + APART).sum();
     l.tabs_compact = i.tabs_w.iter().sum::<f32>() + 2.0 * PLATE + beside > head.w;
     let wide = |n: usize| if l.tabs_compact { HEADER_BTN } else { i.tabs_w[n] };
     let tabs = Tab::ALL.map(|t| Part::Button(Id::Tab(t), wide(t as usize)));
-    let end = l.island(head.x, y, &tabs).right() + APART;
-    if let Some(w) = i.spare_w {
+    let mut end = l.island(head.x, y, &tabs).right() + APART;
+    if let Some(w) = i.back_w {
+        let w = if l.tabs_compact { H } else { w };
+        l.items.push((Id::AllPeople, Rect::new(end, y, w, H)));
+        end += w + APART;
+    }
+    if i.person {
+        let w = NAME_W.min(head.right() - end);
+        l.items.push((Id::PersonName, Rect::new(end, y, w, H)));
+    } else if let Some(w) = i.spare_w {
         l.items.push((Id::Spare, Rect::new(end, y, w.min(head.right() - end), H)));
     }
 }
@@ -1255,15 +1319,15 @@ fn video_place(canvas: Rect, bottom: f32, length: f32) -> Rect {
 /// between them on a plate, unless they are on the floating bar.
 fn video_bar(l: &mut Layout, bar: Rect, plate: bool) {
     const VOLUME: f32 = 92.0;
-    let (edge, gap) = if plate { (PLATE, LINE_W) } else { (6.0, 0.0) };
+    let (edge, gap, apart) = if plate { (PLATE, LINE_W, 0.0) } else { (6.0, 0.0, TRAY_EDGE) };
     l.items.push((Id::VideoBar, bar));
     let mut put = |id, x: f32, w: f32| {
         l.items.push((id, Rect::new(x, bar.y + (bar.h - BTN_H) / 2.0, w, BTN_H)));
         x + w
     };
-    let mut left = put(Id::Play, bar.x + edge, BTN_W);
+    let mut left = put(Id::Play, bar.x + PLATE, BTN_W);
     if bar.w >= 360.0 {
-        left = put(Id::Repeat, left + PLATE, BTN_W);
+        left = put(Id::Repeat, left + apart, BTN_W);
     }
     let mut right = bar.right() - edge;
     if bar.w >= 490.0 {
@@ -1351,8 +1415,11 @@ mod tests {
             gallery: false,
             timeline: false,
             alike: false,
-            tabs_w: [90.0, 120.0],
+            people: false,
+            person: false,
+            tabs_w: [90.0, 100.0, 120.0],
             spare_w: None,
+            back_w: None,
             subfolders_w: None,
             searching: false,
             search_text: false,
@@ -1672,6 +1739,27 @@ mod tests {
             assert!(l.rect(Id::Info).is_some() && l.rect(Id::Fullscreen).is_some());
             let l = layout(&Input { floating: true, ..sound });
             assert!(l.rect(Id::ZoomLabel).is_none() && l.tray_lines.len() == 1);
+        }
+    }
+
+    /// What lights up of a button is 2 pixels inside it.
+    #[test]
+    fn buttons_are_as_far_apart_as_from_the_edge() {
+        for floating in [false, true] {
+            let l = layout(&Input { floating, ..input(1500.0, 800.0) });
+            let edge = |plate: Rect, id| l.rect(id).unwrap().x - plate.x;
+            let gap = |a, b| l.rect(b).unwrap().x - l.rect(a).unwrap().right();
+            if floating {
+                let side = edge(l.tray.unwrap(), Id::Edit) + 2.0;
+                assert_eq!(side, gap(Id::Edit, Id::Rotate) + 4.0);
+            } else {
+                let plate = l.islands.iter().find(|i| i.contains(EDGE + 60.0, EDGE + 9.0));
+                let side = edge(*plate.unwrap(), Id::Edit) + 2.0;
+                assert_eq!(side, gap(Id::Rotate, Id::Delete) + 4.0);
+            }
+            // These light up as a whole.
+            let plate = *l.islands.iter().find(|i| i.right() == 1500.0 - EDGE).unwrap();
+            assert_eq!(edge(plate, Id::Minimize), gap(Id::Minimize, Id::Maximize));
         }
     }
 

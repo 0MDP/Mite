@@ -22,10 +22,11 @@ use crate::fetch::{self, Brain, Progress};
 use crate::folder::{self, Entry};
 use crate::loudness;
 use crate::meaning::Pace;
+use crate::people;
 use crate::remembered;
 use crate::rescue::{self, Rescued};
 use crate::search::{self, Engine};
-use crate::seeker::{self, Scan, Seeker, Senses};
+use crate::seeker::{self, Scan, Seeker, Senses, Sight};
 use crate::shell;
 use crate::sizes::{self, Sizes};
 use crate::studio::{Made, Studio};
@@ -46,6 +47,8 @@ const MEASURED_BESIDE: usize = 25;
 
 /// Longer side of a picture that is searched for codes.
 const CODES_SIDE: u32 = 2000;
+/// Side of a face in the list of people.
+const PORTRAIT: u32 = 190;
 
 /// A frame of a video, taken at this moment. The number tells it from others.
 #[derive(Clone)]
@@ -96,6 +99,14 @@ pub enum Job {
     SiteIcon(String),
     /// How loud a video is.
     Loudness(PathBuf),
+    /// A face, and where on a picture it is; see [`people::corner`].
+    Portrait(people::Id, PathBuf, [i32; 4]),
+    /// These faces are of somebody with this name.
+    Name(Vec<people::Id>, String),
+    /// These faces, and maybe their name, are to be hidden, or shown again.
+    HidePerson(Vec<people::Id>, String, bool),
+    /// Who is on a picture.
+    Who(PathBuf),
     /// Get a search for this picture ready, turned this often.
     Find(Engine, Subject, u8),
     /// List the folder this file is in.
@@ -144,8 +155,12 @@ pub enum Done {
     SiteIcon(String, Option<Pixels>),
     /// In LUFS.
     Loudness(PathBuf, f32),
+    Portrait(Box<Job>, Option<Pixels>),
+    Named,
+    /// Without an answer if somebody else is wanted by now.
+    Who(PathBuf, Option<Vec<Sight>>),
     /// With the address of the page that begins the search.
-    Find(Job, Result<String, String>),
+    Find(Box<Job>, Result<String, String>),
     /// Something files can be shown on, and that there will be no more.
     Device(Device),
     Looked,
@@ -241,7 +256,11 @@ impl Shared {
             Job::Sizes(..) | Job::Remember(_) => &self.slow,
             Job::Loudness(_) => &self.sound,
             Job::Gallery(query) if query.by.any() || query.only != Only::Everything => &self.looks,
-            Job::Look(..) | Job::StopLooking => &self.looks,
+            Job::Look(..)
+            | Job::StopLooking
+            | Job::Name(..)
+            | Job::HidePerson(..)
+            | Job::Who(_) => &self.looks,
             Job::WarmWords(_) | Job::ForgetLooks(..) => &self.looks,
             _ => &self.work,
         }
@@ -432,6 +451,10 @@ impl Loader {
                     | Job::Encode(..)
                     | Job::Rescue(_)
                     | Job::SiteIcon(_)
+                    | Job::Portrait(..)
+                    | Job::Name(..)
+                    | Job::HidePerson(..)
+                    | Job::Who(_)
                     | Job::Loudness(_)
                     | Job::Find(..)
                     | Job::Folder(_)
@@ -560,6 +583,10 @@ fn run(wic: &IWICImagingFactory, job: Job, shared: &Shared) -> Option<Done> {
             let icon = data.and_then(|d| decode::from_memory(wic, &d, 48).ok()).map(|i| i.0);
             Done::SiteIcon(host, icon)
         }
+        Job::Portrait(id, path, at) => {
+            let face = people::portrait(wic, &path, at, PORTRAIT);
+            Done::Portrait(Job::Portrait(id, path, at).into(), face)
+        }
         Job::Find(engine, subject, turns) => {
             let picture = match &subject {
                 Subject::File(path) => upright(wic, path, turns, Some(shared.screen)),
@@ -568,7 +595,7 @@ fn run(wic: &IWICImagingFactory, job: Job, shared: &Shared) -> Option<Done> {
                 }
             };
             let page = picture.and_then(|p| search::prepare(wic, engine, &p));
-            Done::Find(Job::Find(engine, subject, turns), page)
+            Done::Find(Job::Find(engine, subject, turns).into(), page)
         }
         Job::Folder(file) => {
             let list = file.parent().map(folder::list).unwrap_or_default();
@@ -605,7 +632,13 @@ fn run(wic: &IWICImagingFactory, job: Job, shared: &Shared) -> Option<Done> {
         Job::Sizes(list, files) => Done::Sizes(list, measure(shared, &files)),
         Job::Thumb(path, side) => Done::Thumb { path, side, pixels: None, edge: 0.0, length: None },
         Job::Remember(_) | Job::WarmUp => return None,
-        Job::Look(..) | Job::StopLooking | Job::WarmWords(_) | Job::ForgetLooks(..) => return None,
+        Job::Look(..)
+        | Job::StopLooking
+        | Job::Name(..)
+        | Job::HidePerson(..)
+        | Job::Who(_)
+        | Job::WarmWords(_)
+        | Job::ForgetLooks(..) => return None,
     })
 }
 
@@ -634,6 +667,20 @@ fn seek(shared: &Shared) {
                 tell(&seeker);
             }
             Some(Job::WarmWords(by)) => seeker.warm_up(by),
+            Some(Job::Name(faces, name)) => {
+                seeker.name(&faces, &name);
+                shared.finish(Done::Named);
+            }
+            Some(Job::HidePerson(faces, name, hidden)) => {
+                seeker.hide(&faces, &name, hidden);
+                shared.finish(Done::Named);
+            }
+            Some(Job::Who(path)) => {
+                let newer = |j: &Job| matches!(j, Job::Who(_));
+                let late = shared.looks.jobs.lock().unwrap().iter().any(newer);
+                let who = (!late).then(|| seeker.who(&path));
+                shared.finish(Done::Who(path, who));
+            }
             Some(Job::ForgetLooks(brain, networks)) => {
                 seeker.forget(brain, networks);
                 shared.finish(Done::Studio(Made::Forgotten));

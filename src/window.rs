@@ -150,6 +150,13 @@ fn run(hwnd: HWND, effect: Effect) {
                 }
                 with(hwnd, |a| a.resume_video());
             }
+            Effect::Destroy(files) => {
+                shell::destroy(hwnd, &files);
+                for p in files.iter().filter(|p| !p.exists()) {
+                    with(hwnd, |a| a.on_deleted(p));
+                }
+                with(hwnd, |a| a.resume_video());
+            }
             Effect::Restore(files) => {
                 let back = shell::restore(&files);
                 with(hwnd, |a| a.on_restored(&back));
@@ -872,6 +879,10 @@ fn on_key(hwnd: HWND, key: VIRTUAL_KEY) -> bool {
         if a.path.active && !alt && path_key(a, key) {
             return true;
         }
+        if a.who.active && !alt && matches!(key, VK_RETURN | VK_TAB | VK_DOWN | VK_ESCAPE) {
+            a.end_name(key != VK_ESCAPE);
+            return true;
+        }
         if a.browsing && ctrl && key == VK_V && !a.typing() {
             // Most likely a path.
             a.act(Action::EditPath);
@@ -1135,8 +1146,8 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         WM_SETCURSOR if l.0 as u32 & 0xffff == HTCLIENT => {
             let (hide, shape) = with(hwnd, |a| {
                 let shape = match a.hover {
-                    Some(Id::Search | Id::Path | Id::Side(_)) => Some(IDC_IBEAM),
-                    Some(Id::Credit | Id::CodeCard) => Some(IDC_HAND),
+                    Some(Id::Search | Id::Path | Id::PersonName | Id::Side(_)) => Some(IDC_IBEAM),
+                    Some(Id::Credit | Id::CodeCard | Id::FaceCard) => Some(IDC_HAND),
                     Some(Id::Canvas) if a.on_letters() => Some(IDC_IBEAM),
                     // The size of the pen is drawn instead.
                     Some(Id::Canvas) if a.pen_shown() => return (true, None),

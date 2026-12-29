@@ -97,6 +97,7 @@ impl App {
         if !self.asked_text && missing {
             return self.ask(About::Networks);
         }
+        self.renew();
         self.read_again();
     }
 
@@ -485,6 +486,9 @@ impl App {
     pub(super) fn forget_model(&mut self, brain: Brain) {
         if brain == Brain::Search {
             return self.forget_looks();
+        }
+        if brain == Brain::People {
+            return self.forget_people();
         }
         if brain == Brain::Text {
             self.forget_texts(true);

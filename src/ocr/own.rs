@@ -1,8 +1,10 @@
-//! Reads text with networks of our own: PP-OCRv5. One finds the lines, at any
+//! Reads text with networks of our own: PP-OCR. One finds the lines, at any
 //! angle; one for each kind of writing says what is in them.
 
 use std::path::Path;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::AI::MachineLearning::LearningModelDeviceKind;
 use windows::Win32::Foundation::E_FAIL;
@@ -23,14 +25,18 @@ const NARROW: usize = 320;
 const WIDE: usize = 3200;
 
 /// The kinds of writing, by the name of their files.
-pub const WRITINGS: [&str; 3] = ["text-eslav.onnx", "text-latin.onnx", "text-asian.onnx"];
+/// The second one knows Latin as well as Chinese and Japanese.
+pub const WRITINGS: [&str; 2] = ["text-cyrillic.onnx", "text-world.onnx"];
 pub const FINDER: &str = "text-find.onnx";
+/// For the same kinds. They are five times as quick, and good enough for most lines.
+pub const SKIMMERS: [&str; 2] = ["text-quick.onnx", "text-world-quick.onnx"];
 
+/// Of the first writing, and of the second in full and for skimming.
 static LETTERS: LazyLock<[Vec<&str>; 3]> = LazyLock::new(|| {
     [
-        include_str!("../../assets/models/letters-eslav.txt"),
-        include_str!("../../assets/models/letters-latin.txt"),
-        include_str!("../../assets/models/letters-asian.txt"),
+        include_str!("../../assets/models/letters-cyrillic.txt"),
+        include_str!("../../assets/models/letters-world.txt"),
+        include_str!("../../assets/models/letters-world-quick.txt"),
     ]
     .map(|t| t.split('\n').collect())
 });
@@ -41,15 +47,81 @@ pub const SKIMMED: u32 = 1600;
 const GLANCE: f32 = 960.0;
 /// Nobody searches for what is in the last lines of a full page of tiny text.
 const SKIMMED_LINES: usize = 160;
+/// Lines at least this high at the first glance are found well enough by it.
+const CLEAR: f32 = 20.0;
+/// The least width of a line that is only skimmed.
+const SHORT: usize = 160;
+
+/// A graphics card that needs longer for the first glance is no help.
+const QUICK: Duration = Duration::from_millis(80);
+/// So many threads may look for lines at the same time. That is all about memory:
+/// more of them would only wait for it, while others can read lines.
+const FINDERS: usize = 4;
+/// Of one picture, so many lines are tried with other writings than the usual one.
+const DOUBTS: usize = 8;
+/// Lines it is not quite sure of are read again by the better one. If it cannot read
+/// them at all, they are seldom text.
+const UNSURE: std::ops::Range<f32> = 0.5..0.92;
 
 /// The networks, opened when they are first needed. Several threads can read with
 /// the same ones.
 #[derive(Default)]
 pub struct Reader {
     finder: OnceLock<Network>,
-    writings: [OnceLock<Network>; 3],
+    writings: [OnceLock<Network>; 2],
+    skimmers: [OnceLock<Network>; 2],
     /// For work in the background: every thread that asks does its own work.
     gentle: bool,
+    /// Finds the lines when skimming, if there is one that can. It is ten times as
+    /// quick at that as the processor, but not at reading them.
+    card: OnceLock<Option<Card>>,
+    /// How many threads look for lines without it.
+    finding: Mutex<usize>,
+    found: Condvar,
+}
+
+/// Finds lines with the graphics card. That is only quick if the size of what it is
+/// given stays the same, so there is a network for each of two sizes.
+#[derive(Default)]
+struct Card {
+    /// For the first glance and the second.
+    finders: [OnceLock<Network>; 2],
+    /// It does one thing at a time.
+    turn: Mutex<()>,
+    /// It has stopped working.
+    broken: AtomicBool,
+}
+
+impl Card {
+    /// Where text may be in a picture of this size, which gets a margin.
+    fn find(&self, dir: &Path, data: &[f32], (w, h): (usize, usize)) -> Result<Vec<f32>> {
+        let sides = [GLANCE as usize, SKIMMED as usize];
+        let n = sides.iter().position(|s| w.max(h) <= *s).ok_or(E_FAIL)?;
+        let side = sides[n];
+        // The edge goes on in the margin. Anything else there would look like text.
+        let mut square = Vec::with_capacity(3 * side * side);
+        for plane in data.chunks_exact(w * h) {
+            for y in 0..side {
+                let row = &plane[y.min(h - 1) * w..][..w];
+                square.extend_from_slice(row);
+                square.resize(square.len() + side - w, row[w - 1]);
+            }
+        }
+        let _turn = self.turn.lock().unwrap();
+        let network = match self.finders[n].get() {
+            Some(network) => network,
+            None => {
+                let kind = LearningModelDeviceKind::DirectXHighPerformance;
+                let new = Network::open(&dir.join(FINDER), kind)?;
+                self.finders[n].get_or_init(|| new)
+            }
+        };
+        let map = network.run(&[(&[1, 3, side as i64, side as i64], &square)])?;
+        if map.len() != side * side {
+            return Err(E_FAIL.into());
+        }
+        Ok(map.chunks_exact(side).take(h).flat_map(|row| &row[..w]).copied().collect())
+    }
 }
 
 /// What one of them has read, and how sure it is.
@@ -86,6 +158,28 @@ impl Reader {
         Self { gentle: true, ..Self::default() }
     }
 
+    /// The card, after trying whether it is quick and comes to the same result.
+    fn card(&self, dir: &Path) -> Option<&Card> {
+        let open = || {
+            let card = Card::default();
+            let side = GLANCE as usize;
+            // Something with edges.
+            let data: Vec<f32> = (0..3 * side * side)
+                .map(|i| if (i / 24 + i / side / 24).is_multiple_of(2) { 1.5 } else { -1.5 })
+                .collect();
+            let try_it = || card.find(dir, &data, (side, side)).ok();
+            try_it()?;
+            let begun = Instant::now();
+            let map = try_it()?;
+            let quick = begun.elapsed() < QUICK;
+            let net = self.network(&self.finder, &dir.join(FINDER)).ok()?;
+            let own = net.run(&[(&[1, 3, side as i64, side as i64], &data)]).ok()?;
+            let same = own.iter().zip(&map).all(|(a, b)| (a - b).abs() < 0.1);
+            (quick && same).then_some(card)
+        };
+        self.card.get_or_init(open).as_ref().filter(|c| !c.broken.load(Ordering::Relaxed))
+    }
+
     fn network<'a>(&self, cell: &'a OnceLock<Network>, file: &Path) -> Result<&'a Network> {
         if let Some(network) = cell.get() {
             return Ok(network);
@@ -99,59 +193,107 @@ impl Reader {
     }
 
     /// The kinds of writing, beginning with the one these lines are most likely in.
-    fn order(&self, dir: &Path, p: &Pixels, found: &[Slab], some: usize) -> Result<[usize; 3]> {
+    fn order(&self, dir: &Path, p: &Pixels, found: &[Slab], some: usize) -> Result<[usize; 2]> {
         // It can be seen from a few long lines.
         let mut long: Vec<&Slab> = found.iter().collect();
         long.sort_by(|a, b| (b.w / b.h).total_cmp(&(a.w / a.h)));
-        let mut points = [0.0f32; 3];
+        let mut points = [0.0f32; 2];
         for at in long.into_iter().take(some) {
             for (n, points) in points.iter_mut().enumerate() {
                 // Many letters are the same; then the first one is as good.
                 *points += self.guess(dir, n, p, at)?.worth(at) - n as f32 * 0.004;
             }
         }
-        let mut order = [0, 1, 2];
-        order.sort_by(|a, b| points[*b].total_cmp(&points[*a]));
-        Ok(order)
+        Ok(if points[1] > points[0] { [1, 0] } else { [0, 1] })
     }
 
     /// Only what somebody might search for: quicker, without small or upside down
     /// writing, and with some mistakes.
     pub fn skim(&self, dir: &Path, p: &Pixels) -> Result<Vec<Line>> {
-        let mut found = self.find(dir, p, GLANCE, GLANCE)?;
+        let Some(card) = self.card(dir) else { return self.skim_with(None, dir, p) };
+        self.skim_with(Some(card), dir, p).or_else(|_| {
+            // It may have been reset, or its memory is full: goes on without it.
+            card.broken.store(true, Ordering::Relaxed);
+            self.skim_with(None, dir, p)
+        })
+    }
+
+    fn skim_with(&self, card: Option<&Card>, dir: &Path, p: &Pixels) -> Result<Vec<Line>> {
+        let mut found = self.find_with(card, dir, p, GLANCE, GLANCE)?;
         if found.is_empty() {
             return Ok(Vec::new());
         }
-        if p.w.max(p.h) as f32 > 1.15 * GLANCE {
-            found = self.find(dir, p, SKIMMED as f32, GLANCE)?;
+        let k = GLANCE / p.w.max(p.h) as f32;
+        let mut heights: Vec<f32> = found.iter().map(|s| s.w.min(s.h) * k).collect();
+        heights.sort_by(f32::total_cmp);
+        if k < 0.87 && heights[heights.len() / 4] < CLEAR {
+            found = self.find_with(card, dir, p, SKIMMED as f32, GLANCE)?;
         }
-        let order = self.order(dir, p, &found, 2)?;
         found.truncate(SKIMMED_LINES);
-        let mut lines = Vec::new();
-        for at in found {
-            let quarter = std::f32::consts::FRAC_PI_2;
-            let ways = if at.h > 1.6 * at.w {
-                let tall = |by| Slab { w: at.h, h: at.w, angle: at.angle + by, ..at };
-                vec![tall(-quarter), tall(quarter)]
-            } else {
-                vec![at]
-            };
-            let (mut best, mut place) = (Guess::default(), at);
-            'all: for n in order {
-                for way in &ways {
-                    let guess = self.guess(dir, n, p, way)?;
-                    if guess.beats(&best, 0.05) {
-                        (best, place) = (guess, *way);
-                    }
-                    if best.sure > 0.85 {
-                        break 'all;
+        let guesses = |n: usize, all: &[Slab]| -> Result<Vec<Guess>> {
+            all.iter().map(|at| self.skimmed(dir, n, p, at)).collect()
+        };
+        let quarter = std::f32::consts::FRAC_PI_2;
+        let is_tall = |at: &Slab| at.h > 1.6 * at.w;
+        let turned = |at: &Slab, by| Slab { w: at.h, h: at.w, angle: at.angle + by, ..*at };
+        // Up is more common than down.
+        let mut places: Vec<Slab> =
+            found.iter().map(|at| if is_tall(at) { turned(at, -quarter) } else { *at }).collect();
+        // Nearly always it is the usual writing.
+        let mut best = Vec::new();
+        for at in &places {
+            best.push(self.skimmed(dir, 0, p, at)?);
+        }
+        let mut long: Vec<usize> = (0..found.len()).collect();
+        let length = |i: usize| places[i].w / places[i].h.max(1.0);
+        long.sort_by(|a, b| length(*b).total_cmp(&length(*a)));
+        let two = &long[..long.len().min(2)];
+        let mut order = [0, 1];
+        if two.iter().any(|i| best[*i].worth(&places[*i]) < 0.96) {
+            // It can be seen from a few long lines whether it is another one.
+            let some: Vec<Slab> = two.iter().map(|i| places[*i]).collect();
+            let sum =
+                |all: &[Guess]| -> f32 { all.iter().zip(&some).map(|(g, at)| g.worth(at)).sum() };
+            let usual: Vec<Guess> = two.iter().map(|i| best[*i].clone()).collect();
+            if sum(&guesses(1, &some)?) - 0.008 > sum(&usual) {
+                order = [1, 0];
+            }
+        }
+        let better =
+            |n: usize, some: Vec<(usize, Slab)>, best: &mut Vec<Guess>, places: &mut Vec<Slab>| {
+                let slabs: Vec<Slab> = some.iter().map(|s| s.1).collect();
+                for ((i, at), guess) in some.into_iter().zip(guesses(n, &slabs)?) {
+                    if guess.beats(&best[i], 0.05) {
+                        (best[i], places[i]) = (guess, at);
                     }
                 }
-            }
+                Ok::<_, windows::core::Error>(())
+            };
+        let down: Vec<_> = (0..found.len())
+            .filter(|i| is_tall(&found[*i]) && best[*i].sure <= 0.85)
+            .map(|i| (i, turned(&found[i], quarter)))
+            .collect();
+        better(0, down, &mut best, &mut places)?;
+        for n in order.into_iter().filter(|n| *n != 0) {
+            let some: Vec<usize> = if n == order[0] {
+                (0..found.len()).collect()
+            } else {
+                // What is short and unclear is seldom text at all.
+                let doubt = |i: &usize| {
+                    (0.3..0.85).contains(&best[*i].sure)
+                        && (found.len() < 4 || places[*i].w > 4.0 * places[*i].h)
+                };
+                long.iter().copied().filter(doubt).take(DOUBTS).collect()
+            };
+            let some = some.into_iter().map(|i| (i, places[i])).collect();
+            better(n, some, &mut best, &mut places)?;
+        }
+        let mut lines = Vec::new();
+        for (best, at) in best.into_iter().zip(places) {
             let least = if best.letters() > 3 { 0.7 } else { 0.93 };
             if best.letters() > 1 && best.sure > least {
                 let Guess { text, stops, .. } = best;
-                lines.push(Line { text, at: place, stops, ..Line::default() });
+                lines.push(Line { text, at, stops, ..Line::default() });
             }
         }
         Ok(lines)
@@ -226,8 +368,8 @@ impl Reader {
             return Ok(true);
         }
         let mut same = 0;
-        for n in 0..WRITINGS.len() {
-            let guess = self.guess(dir, n, p, at)?;
+        for (n, quick) in [(0, false), (1, false), (1, true)] {
+            let guess = self.guess_by((n, quick), dir, p, at, NARROW)?;
             same += usize::from(alike(&guess.text) == alike(text));
         }
         // Letters that only one of them knows have to be quite clear.
@@ -236,15 +378,52 @@ impl Reader {
     }
 
     fn guess(&self, dir: &Path, n: usize, p: &Pixels, at: &Slab) -> Result<Guess> {
-        let net = self.network(&self.writings[n], &dir.join(WRITINGS[n]))?;
-        let (data, wide, all) = strip(p, at);
+        self.guess_by((n, false), dir, p, at, NARROW)
+    }
+
+    /// Only lines that are not clear are read by the better network.
+    fn skimmed(&self, dir: &Path, n: usize, p: &Pixels, at: &Slab) -> Result<Guess> {
+        let quick = self.guess_by((n, true), dir, p, at, SHORT)?;
+        // Of the second kind, the quick one knows fewer letters.
+        let least = if n == 0 { UNSURE.start } else { 0.3 };
+        match (least..UNSURE.end).contains(&quick.sure) {
+            true => self.guess_by((n, false), dir, p, at, SHORT),
+            false => Ok(quick),
+        }
+    }
+
+    /// The network is given at least this much width.
+    fn guess_by(
+        &self,
+        (n, quick): (usize, bool),
+        dir: &Path,
+        p: &Pixels,
+        at: &Slab,
+        least: usize,
+    ) -> Result<Guess> {
+        let (cells, files) =
+            if quick { (&self.skimmers, SKIMMERS) } else { (&self.writings, WRITINGS) };
+        let net = self.network(&cells[n], &dir.join(files[n]))?;
+        let letters = &LETTERS[if n == 0 { 0 } else { 1 + usize::from(quick) }];
+        let (data, wide, all) = strip(p, at, least);
         let out = net.run(&[(&[1, 3, TALL as i64, all as i64], &data)])?;
-        Ok(spell(&out, &LETTERS[n], all as f32 / wide as f32))
+        Ok(spell(&out, letters, all as f32 / wide as f32))
     }
 
     /// Where the lines are, in a picture no larger than this, and a small one enlarged
     /// to `least`.
     fn find(&self, dir: &Path, p: &Pixels, most: f32, least: f32) -> Result<Vec<Slab>> {
+        self.find_with(None, dir, p, most, least)
+    }
+
+    fn find_with(
+        &self,
+        card: Option<&Card>,
+        dir: &Path,
+        p: &Pixels,
+        most: f32,
+        least: f32,
+    ) -> Result<Vec<Slab>> {
         const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
         const SPREAD: [f32; 3] = [0.229, 0.224, 0.225];
         let longest = p.w.max(p.h) as f32;
@@ -257,8 +436,18 @@ impl Reader {
         let one =
             |c: usize| pixels.iter().map(move |p| (f32::from(p[c]) / 255.0 - MEAN[c]) / SPREAD[c]);
         let data: Vec<f32> = (0..3).flat_map(one).collect();
-        let net = self.network(&self.finder, &dir.join(FINDER))?;
-        let map = net.run(&[(&[1, 3, i64::from(h), i64::from(w)], &data)])?;
+        let map = match card {
+            Some(card) => card.find(dir, &data, (w as usize, h as usize))?,
+            None => {
+                let net = self.network(&self.finder, &dir.join(FINDER))?;
+                let full = |n: &mut usize| *n >= FINDERS;
+                *self.found.wait_while(self.finding.lock().unwrap(), full).unwrap() += 1;
+                let map = net.run(&[(&[1, 3, i64::from(h), i64::from(w)], &data)]);
+                *self.finding.lock().unwrap() -= 1;
+                self.found.notify_one();
+                map?
+            }
+        };
         if map.len() != (w * h) as usize {
             return Err(E_FAIL.into());
         }
@@ -297,7 +486,7 @@ fn alike(text: &str) -> String {
 /// Whether it is a full circle, such as the one on a switch. A letter that is round
 /// is empty in the middle.
 fn is_dot(p: &Pixels, at: &Slab) -> bool {
-    let (data, wide, all) = strip(p, at);
+    let (data, wide, all) = strip(p, at, NARROW);
     let far = |a: usize, b: usize| {
         (0..3).map(|c| (data[c * TALL * all + a] - data[c * TALL * all + b]).abs()).sum::<f32>()
     };
@@ -310,10 +499,21 @@ fn is_dot(p: &Pixels, at: &Slab) -> bool {
 
 /// A line cut out of the picture, level and as high as it has to be. Returns how
 /// wide it is as well, and with what was added to its right.
-fn strip(p: &Pixels, at: &Slab) -> (Vec<f32>, usize, usize) {
-    let wide = ((TALL as f32 * at.w / at.h.max(1.0)).round() as usize).clamp(8, WIDE);
-    let all = wide.max(NARROW).next_multiple_of(8);
+fn strip(p: &Pixels, at: &Slab, least: usize) -> (Vec<f32>, usize, usize) {
+    let wide = width_of(at);
+    let all = wide.max(least).next_multiple_of(8);
     let mut data = vec![0.0f32; 3 * TALL * all];
+    cut(p, at, all, &mut data);
+    (data, wide, all)
+}
+
+fn width_of(at: &Slab) -> usize {
+    ((TALL as f32 * at.w / at.h.max(1.0)).round() as usize).clamp(8, WIDE)
+}
+
+/// Into rows of this width.
+fn cut(p: &Pixels, at: &Slab, all: usize, data: &mut [f32]) {
+    let wide = width_of(at);
     let (sx, sy) = (at.w / wide as f32, at.h / TALL as f32);
     // So many points for each pixel that nothing in between is missed.
     let n = |s: f32| (s.ceil() as usize).clamp(1, 4);
@@ -336,7 +536,6 @@ fn strip(p: &Pixels, at: &Slab) -> (Vec<f32>, usize, usize) {
             }
         }
     }
-    (data, wide, all)
 }
 
 /// The colour between four pixels; the edge goes on outside.
@@ -494,7 +693,7 @@ mod tests {
 
     #[test]
     fn every_letter_has_a_name() {
-        assert_eq!(LETTERS.each_ref().map(Vec::len), [517, 836, 18_383]);
+        assert_eq!(LETTERS.each_ref().map(Vec::len), [850, 18_708, 6_904]);
         assert!(LETTERS.iter().all(|l| l.contains(&"%")));
     }
 

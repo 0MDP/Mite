@@ -16,7 +16,7 @@ use crate::decode::Pixels;
 use crate::ui::Rect;
 
 pub use formula::{FILES as FORMULAS, Formulas};
-pub use own::{FINDER, Reader, SKIMMED, WRITINGS};
+pub use own::{FINDER, Reader, SKIMMED, SKIMMERS, WRITINGS};
 
 /// A rectangle that may be turned, by its middle.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

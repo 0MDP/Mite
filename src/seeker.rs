@@ -25,6 +25,8 @@ use crate::loader::THUMBS;
 use crate::meaning::{self, Pace, Shelf, worth};
 use crate::model::Network;
 use crate::ocr::{self, Reading};
+use crate::people::{self, Faces, Met, Names, Person};
+use crate::ui::Rect;
 use crate::written::{Fit, Texts, Wanted};
 use crate::{shell, sizes};
 
@@ -32,8 +34,6 @@ use crate::{shell, sizes};
 pub const REST: Duration = Duration::from_secs(60);
 /// Something has to have this much in common with a picture to be like it.
 const LIKE: f32 = 0.72;
-/// Threads that read at the same time: each of them needs much memory.
-const READERS: usize = 6;
 
 /// What can be done with a picture.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -43,6 +43,8 @@ pub enum Task {
     See,
     /// Read what is written on it.
     Read,
+    /// Find the faces on it.
+    Meet,
 }
 
 /// What is wanted to be known about all pictures.
@@ -50,12 +52,26 @@ pub enum Task {
 pub struct Senses {
     pub seen: bool,
     pub written: bool,
+    /// Who is on it.
+    pub met: bool,
 }
 
 impl Senses {
     pub fn any(self) -> bool {
-        self.seen || self.written
+        self.seen || self.written || self.met
     }
+}
+
+/// Somebody on a picture who is known from others.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sight {
+    pub id: people::Id,
+    /// Both axes run from 0 to 1.
+    pub at: Rect,
+    /// Empty if nobody has said it.
+    pub name: String,
+    /// The number of pictures they are on.
+    pub count: usize,
 }
 
 /// How far it is with the task it is at.
@@ -72,6 +88,7 @@ enum Outcome {
     /// Without a direction if there is nothing to be seen.
     Way(Option<Vec<f32>>),
     Text(String),
+    Faces(Vec<Met>),
     /// It could not be done now, but maybe the next time.
     Later,
 }
@@ -87,11 +104,14 @@ struct Tools {
     dir: PathBuf,
     eye: OnceLock<Option<Network>>,
     reader: ocr::Reader,
+    /// Finds faces, and tells them apart.
+    faces: OnceLock<Option<(Network, Network)>>,
 }
 
 impl Tools {
     fn new(dir: PathBuf) -> Self {
-        Self { dir, eye: OnceLock::new(), reader: ocr::Reader::gentle() }
+        let (eye, faces) = Default::default();
+        Self { dir, eye, reader: ocr::Reader::gentle(), faces }
     }
 
     fn way(&self, wic: &IWICImagingFactory, e: &Entry) -> Outcome {
@@ -112,6 +132,21 @@ impl Tools {
         };
         match self.reader.skim(&self.dir, &p) {
             Ok(lines) => Outcome::Text(Reading::new(lines, (p.w, p.h), Vec::new()).text()),
+            Err(_) => Outcome::Later,
+        }
+    }
+}
+
+impl Tools {
+    fn faces(&self, wic: &IWICImagingFactory, e: &Entry) -> Outcome {
+        let open = || {
+            let teller = Network::gentle(&self.dir.join(people::FILE), 1).ok()?;
+            Some((Network::finder().ok()?, teller))
+        };
+        let Some((finder, teller)) = self.faces.get_or_init(open) else { return Outcome::Later };
+        match decode::without_lock(wic, &e.path, people::LOOKED_AT) {
+            Ok(p) => people::meet(finder, teller, &p).map_or(Outcome::Later, Outcome::Faces),
+            Err(_) if e.path.exists() => Outcome::Faces(Vec::new()),
             Err(_) => Outcome::Later,
         }
     }
@@ -150,6 +185,7 @@ impl Crew {
                     let outcome = match task {
                         Task::See => tools.way(&wic, &e),
                         Task::Read => tools.text(&wic, &e),
+                        Task::Meet => tools.faces(&wic, &e),
                     };
                     if tell.send(Done { key: sizes::key(&e), task, outcome }).is_err() {
                         return;
@@ -165,7 +201,7 @@ impl Crew {
     fn most(&self, task: Task) -> usize {
         match task {
             Task::See => 2 * self.pace.threads(),
-            Task::Read => self.pace.threads().min(READERS),
+            Task::Read | Task::Meet => self.pace.threads(),
         }
     }
 
@@ -186,16 +222,22 @@ pub struct Seeker {
     pace: Option<Pace>,
     shelf: Option<Shelf>,
     texts: Option<Texts>,
+    faces: Option<Faces>,
+    names: Option<Names>,
+    /// Everybody anywhere, and what that was made of.
+    whole: Option<((u32, u32), Vec<Person>)>,
+    /// For a single picture that somebody looks at.
+    own: Option<Tools>,
     prints: Prints,
     /// For each task, what is left of it, and how much was done since there was
     /// nothing to do.
-    todo: [VecDeque<Entry>; 2],
-    done: [usize; 2],
+    todo: [VecDeque<Entry>; TASKS.len()],
+    done: [usize; TASKS.len()],
     waiting: usize,
     asked: Option<Instant>,
 }
 
-const TASKS: [Task; 2] = [Task::See, Task::Read];
+const TASKS: [Task; 3] = [Task::See, Task::Read, Task::Meet];
 
 /// Whether it is likely to have text on it that one searches for: these come first.
 fn is_page(e: &Entry) -> bool {
@@ -219,6 +261,69 @@ impl Seeker {
         self.texts.get_or_insert_with(|| Texts::open(Texts::place().as_deref()))
     }
 
+    fn faces(&mut self) -> &mut Faces {
+        self.faces.get_or_insert_with(|| Faces::open(Faces::place().as_deref()))
+    }
+
+    fn names(&mut self) -> &mut Names {
+        self.names.get_or_insert_with(|| Names::open(Names::place()))
+    }
+
+    /// Somebody has said who this is.
+    pub fn name(&mut self, faces: &[people::Id], name: &str) {
+        self.names().give(faces, name);
+    }
+
+    pub fn hide(&mut self, faces: &[people::Id], name: &str, hidden: bool) {
+        self.names().hide(faces, name, hidden);
+    }
+
+    /// Everybody on all pictures there are, wherever.
+    fn whole(&mut self) -> &[Person] {
+        let state = (self.faces().changes(), self.names().changes());
+        if self.whole.as_ref().is_none_or(|w| w.0 != state)
+            && let (Some(faces), Some(names)) = (&self.faces, &self.names)
+        {
+            self.whole = Some((state, faces.everybody(names)));
+        }
+        self.whole.as_ref().map_or(&[], |w| &w.1)
+    }
+
+    /// Who is on a picture, of those who are on others too. It is looked at first if
+    /// nobody has done that yet.
+    pub fn who(&mut self, path: &Path) -> Vec<Sight> {
+        self.asked = Some(Instant::now());
+        let e = Entry::read(path.to_owned());
+        let (key, ext) = (sizes::key(&e), e.extension());
+        let still = !e.is_video() && ext != "gif" && ext != "ico";
+        let Some(dir) = Self::dir(Brain::People).filter(|_| still) else { return Vec::new() };
+        if !self.faces().has(key) {
+            let Ok(wic) = decode::factory() else { return Vec::new() };
+            let tools = self.own.get_or_insert_with(|| Tools::new(dir));
+            let Outcome::Faces(all) = tools.faces(&wic, &e) else { return Vec::new() };
+            self.faces().add(key, all);
+        }
+        let on: Vec<_> = self.faces().on(key).collect();
+        if on.is_empty() {
+            return Vec::new();
+        }
+        let everybody = self.whole();
+        let one = |(id, at): (people::Id, Rect)| {
+            let p = everybody.iter().find(|p| !p.hidden && p.faces.contains(&id))?;
+            Some(Sight { id, at, name: p.name.clone(), count: p.files.len() })
+        };
+        on.into_iter().filter_map(one).collect()
+    }
+
+    fn everybody(&mut self, query: &Query, found: &Found) -> Vec<Person> {
+        self.faces();
+        self.names();
+        let (Some(faces), Some(names)) = (&self.faces, &self.names) else { return Vec::new() };
+        let shown = query.files(found).filter(|e| query.how.shows(&e.extension()));
+        let files: Vec<_> = shown.map(|e| (sizes::key(e), &*e.path)).collect();
+        people::everybody(&files, faces, names)
+    }
+
     /// Gets ready for a search: that takes a moment.
     pub fn warm_up(&mut self, by: Senses) {
         self.asked = Some(Instant::now());
@@ -231,6 +336,9 @@ impl Seeker {
         if by.written {
             self.texts();
         }
+        if by.met {
+            self.names();
+        }
     }
 
     /// The pictures that are searched for, the best ones first.
@@ -240,7 +348,35 @@ impl Seeker {
             Only::Everything => {
                 self.warm_up(query.by);
                 let (written, nearly) = self.written(query, found);
-                Hits { written, nearly, seen: self.seen(query, found), ..Hits::default() }
+                let words = &query.how.search;
+                let mut called = Vec::new();
+                if query.by.met && self.names().has(words) {
+                    let everybody = self.everybody(query, found).into_iter();
+                    let these =
+                        everybody.filter(|p| !p.hidden && people::is_called(&p.name, words));
+                    called = these.map(|p| (p.name, p.files)).collect();
+                }
+                Hits { written, nearly, called, seen: self.seen(query, found), ..Hits::default() }
+            }
+            Only::People(hidden) => {
+                self.asked = Some(Instant::now());
+                let mut people = self.everybody(query, found);
+                let all = people.len();
+                people.retain(|p| p.hidden == *hidden);
+                Hits { unseen: all - people.len(), people, ..Hits::default() }
+            }
+            Only::Person(id) => {
+                self.asked = Some(Instant::now());
+                let mut people = self.everybody(query, found);
+                if people.iter().any(|p| p.faces.contains(id)) {
+                    people.retain(|p| p.faces.contains(id));
+                } else {
+                    // It is on a picture that is somewhere else.
+                    let same = self.whole().iter().find(|p| p.faces.contains(id));
+                    let same: HashSet<_> = same.into_iter().flat_map(|p| &p.faces).collect();
+                    people.retain(|p| p.faces.iter().any(|f| same.contains(f)));
+                }
+                Hits { people, ..Hits::default() }
             }
             Only::Alike => {
                 self.asked = Some(Instant::now());
@@ -318,20 +454,22 @@ impl Seeker {
     /// Of the new ones there have to be fewer than `limit`.
     pub fn look_at(&mut self, query: &Query, found: &Found, pace: Pace, limit: usize) {
         if self.scan().left == 0 {
-            self.done = [0; 2];
+            self.done = Default::default();
         }
         self.pace = Some(pace);
         // Others go on with it.
         self.crew.take_if(|c| c.pace != pace);
         let hidden = |e: &Entry| query.excluded.iter().any(|dir| within(&e.path, dir));
         let busy = self.crew.as_ref().map(|c| c.busy.clone()).unwrap_or_default();
-        let mut todo: [(Vec<Entry>, Vec<Entry>); 2] = Default::default();
-        let (mut still, mut most_new) = ([HashSet::new(), HashSet::new()], 0);
+        let mut todo: [(Vec<Entry>, Vec<Entry>); TASKS.len()] = Default::default();
+        let mut still: [HashSet<u64>; TASKS.len()] = Default::default();
+        let mut waiting = [0; TASKS.len()];
         for (n, task) in TASKS.into_iter().enumerate() {
             let before = std::mem::take(&mut self.todo[n]);
             let wanted = match task {
                 Task::See => query.by.seen && Self::dir(Brain::Search).is_some(),
                 Task::Read => query.by.written && Self::dir(Brain::Text).is_some(),
+                Task::Meet => query.by.met && Self::dir(Brain::People).is_some(),
             };
             if !wanted {
                 self.done[n] = 0;
@@ -340,20 +478,22 @@ impl Seeker {
             match task {
                 Task::See => drop(self.shelf()),
                 Task::Read => drop(self.texts()),
+                Task::Meet => drop(self.faces()),
             }
-            let (shelf, texts) = (self.shelf.as_ref(), self.texts.as_ref());
+            let (shelf, texts, faces) = (&self.shelf, &self.texts, &self.faces);
             let known = |key: u64| match task {
-                Task::See => shelf.is_some_and(|s| s.has(key)),
-                Task::Read => texts.is_some_and(|t| t.has(key)),
+                Task::See => shelf.as_ref().is_some_and(|s| s.has(key)),
+                Task::Read => texts.as_ref().is_some_and(|t| t.has(key)),
+                Task::Meet => faces.as_ref().is_some_and(|f| f.has(key)),
             };
             let mut listed = HashSet::new();
             let mut new = |e: &Entry| {
                 let key = sizes::key(e);
                 let ext = e.extension();
-                // On these there is nothing to be read, or it moves.
-                let text = !e.is_video() && ext != "gif" && ext != "ico";
+                // On these there is nothing to be read, nor anybody, or it moves.
+                let still = !e.is_video() && ext != "gif" && ext != "ico";
                 // Nothing is downloaded only for this.
-                (task == Task::See || text)
+                (task == Task::See || still)
                     && !known(key)
                     && !busy.contains(&(task, key))
                     && !e.is_in_cloud()
@@ -366,16 +506,26 @@ impl Seeker {
             });
             // What was allowed before is not asked about again.
             let allowed: HashSet<u64> = before.iter().map(sizes::key).collect();
+            let was_there = |key: u64| {
+                task == Task::Meet && self.faces.as_ref().is_some_and(|f| f.was_there(key))
+            };
+            let allowed: HashSet<u64> = files
+                .iter()
+                .map(sizes::key)
+                .filter(|key| allowed.contains(key) || was_there(*key))
+                .collect();
             let known = files.iter().filter(|e| allowed.contains(&sizes::key(e))).count();
-            most_new = most_new.max(files.len() - known);
+            // Each of them is asked about on its own: a few new pictures do not wait
+            // because there is much to be read.
+            waiting[n] = Some(files.len() - known).filter(|new| *new >= limit).unwrap_or(0);
             let rest = before.into_iter().filter(|e| !hidden(e) && new(e)).collect();
             todo[n] = (files, rest);
             let all: HashSet<u64> = todo[n].0.iter().map(sizes::key).collect();
             still[n] = allowed.intersection(&all).copied().collect();
         }
-        self.waiting = if most_new < limit { 0 } else { most_new };
+        self.waiting = waiting.into_iter().max().unwrap_or(0);
         for (n, (mut files, rest)) in todo.into_iter().enumerate() {
-            if self.waiting > 0 {
+            if waiting[n] > 0 {
                 files.retain(|e| still[n].contains(&sizes::key(e)));
             }
             self.todo[n] = files.into_iter().chain(rest).collect();
@@ -437,6 +587,10 @@ impl Seeker {
                     let open = || Texts::open(Texts::place().as_deref());
                     self.texts.get_or_insert_with(open).add(key, &text);
                 }
+                Outcome::Faces(all) => {
+                    let open = || Faces::open(Faces::place().as_deref());
+                    self.faces.get_or_insert_with(open).add(key, all);
+                }
                 Outcome::Later => {}
             }
             next = crew.done.try_recv().map_err(|_| RecvTimeoutError::Timeout);
@@ -460,11 +614,18 @@ impl Seeker {
     pub fn forget(&mut self, brain: Brain, networks: bool) {
         self.crew.take().into_iter().for_each(Crew::end);
         self.todo = Default::default();
-        self.done = [0; 2];
+        self.done = Default::default();
         let kept = match brain {
             Brain::Search => {
                 (self.shelf, self.words, self.prints) = (None, None, HashMap::new());
                 Shelf::place()
+            }
+            Brain::People => {
+                (self.faces, self.names, self.whole, self.own) = Default::default();
+                Faces::place().map(|p| std::fs::remove_file(Faces::old_place(&p)));
+                // Without the faces, nobody knows whose names these were.
+                Names::place().map(std::fs::remove_file);
+                Faces::place()
             }
             _ => {
                 self.texts = None;
