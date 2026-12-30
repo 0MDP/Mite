@@ -1,0 +1,16 @@
+name: Idea
+description: Something Mite could do, or do better
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What would you like to do?
+      description: You can write in English or in Russian.
+    validations:
+      required: true
+  - type: textarea
+    id: now
+    attributes:
+      label: How do you do it now?
+      description: Another program that does it well is a good example, too.

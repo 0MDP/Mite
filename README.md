@@ -2,6 +2,13 @@
 <h1 align="center">Mite</h1>
 <p align="center">A photo and video viewer for Windows 11 with a gallery and an editor,<br>written in Rust. 5 MB, no web view, no account.</p>
 
+<p align="center">
+<a href="https://github.com/0MDP/Mite/releases/latest"><img src="https://img.shields.io/github/v/release/0MDP/Mite?label=version" alt="Latest version"></a>
+<a href="https://github.com/0MDP/Mite/releases"><img src="https://img.shields.io/github/downloads/0MDP/Mite/total" alt="Downloads"></a>
+<a href="https://github.com/0MDP/Mite/stargazers"><img src="https://img.shields.io/github/stars/0MDP/Mite?style=flat" alt="Stars"></a>
+<a href="https://rustyard.store/apps/mite/"><img src="https://rustyard.store/badge.svg" alt="Listed on Rustyard"></a>
+</p>
+
 ![A photo in Mite with the filmstrip and the context menu](docs/viewer.webp)
 
 Mite opens the pictures and videos on your computer, keeps them in a gallery and edits
@@ -11,14 +18,14 @@ recognition, search, people and the editor work on your computer: no picture is 
 anywhere unless you ask for it.
 
 Mite is young. Expect rough edges, and please
-[report them](https://github.com/0MDP/Mite/issues).
+[report them](https://github.com/0MDP/Mite/issues/new/choose).
 
 ## Download
 
 | | Installer | Portable |
 | --- | --- | --- |
-| Windows 11, Intel and AMD (x64) | `Mite-…-x64-setup.exe` | `Mite-…-x64-portable.zip` |
-| Windows 11 on ARM (arm64) | `Mite-…-arm64-setup.exe` | `Mite-…-arm64-portable.zip` |
+| Windows 11, Intel and AMD (x64) | [Mite-setup-x64.exe](https://github.com/0MDP/Mite/releases/latest/download/Mite-setup-x64.exe) | [Mite-portable-x64.zip](https://github.com/0MDP/Mite/releases/latest/download/Mite-portable-x64.zip) |
+| Windows 11 on ARM (arm64) | [Mite-setup-arm64.exe](https://github.com/0MDP/Mite/releases/latest/download/Mite-setup-arm64.exe) | [Mite-portable-arm64.zip](https://github.com/0MDP/Mite/releases/latest/download/Mite-portable-arm64.zip) |
 
 All files are on the [page of the latest release](https://github.com/0MDP/Mite/releases/latest),
 together with their SHA-256 checksums.
@@ -150,6 +157,8 @@ ARM, add `--target aarch64-pc-windows-msvc` and the ARM64 tools of Visual Studio
 
 Mite is made of the interfaces of Windows from the window to the decoders, so there is no
 version for Linux or macOS, and none is planned (for now).
+
+Help is welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 HEIC, AVIF, RAW and some videos may need a free or paid extension from the Microsoft
 Store, as in every program that uses the decoders of Windows.

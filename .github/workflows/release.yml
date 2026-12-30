@@ -104,6 +104,15 @@ jobs:
           wait-for-completion-timeout-in-seconds: 7200
           output-artifact-directory: target/dist
 
+      # The README links to releases/latest/download, so those names stay the same in every
+      # release. Mite looks for its updates under the names with the version, and RustYard
+      # must find only one setup file for each processor that matches Mite-*-setup.exe.
+      - working-directory: target/dist
+        run: |
+          foreach ($arch in 'x64', 'arm64') {
+              Copy-Item "Mite-${{ steps.about.outputs.version }}-$arch-setup.exe" "Mite-setup-$arch.exe"
+          }
+
       # Of the files as they are now.
       - working-directory: target/dist
         run: |

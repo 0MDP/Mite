@@ -1,5 +1,10 @@
 # Changes
 
+## Not released yet
+
+- The files to download have the same names in every release, so links to the latest
+  version keep working.
+
 ## 0.1.0, 30 December 2026
 
 The first release. These are the changes since the first version of the code.

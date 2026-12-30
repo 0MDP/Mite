@@ -1,0 +1,11 @@
+name: Question or something else
+description: Whatever does not fit the other two
+labels: [question]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What is it about?
+      description: You can write in English or in Russian.
+    validations:
+      required: true

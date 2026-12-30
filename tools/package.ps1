@@ -21,7 +21,7 @@ New-Item -ItemType Directory -Force $dist | Out-Null
 cargo run --quiet --manifest-path "$root\Cargo.toml" --example pack -- "$built\mite.exe" $(if ($NoIcons) { '-' } else { "$built\mite.icons" }) "$name-setup.exe"
 if ($LASTEXITCODE) { throw 'The setup file could not be packed.' }
 
-$folder = "$name-portable"
+$folder = "$dist\Mite-portable-$arch"
 if (Test-Path $folder) { Remove-Item -Recurse -Force $folder }
 New-Item -ItemType Directory "$folder\data" | Out-Null
 Copy-Item "$built\mite.exe", "$root\LICENSE" $folder
