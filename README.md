@@ -149,7 +149,7 @@ Without a path Mite opens the gallery, and with `--welcome` the pages of the fir
 ARM, add `--target aarch64-pc-windows-msvc` and the ARM64 tools of Visual Studio.
 
 Mite is made of the interfaces of Windows from the window to the decoders, so there is no
-version for Linux or macOS, and none is planned.
+version for Linux or macOS, and none is planned (for now).
 
 HEIC, AVIF, RAW and some videos may need a free or paid extension from the Microsoft
 Store, as in every program that uses the decoders of Windows.
