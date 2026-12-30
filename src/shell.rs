@@ -15,7 +15,9 @@ use std::time::SystemTime;
 use windows::ApplicationModel::DataTransfer::{DataRequestedEventArgs, DataTransferManager};
 use windows::Foundation::TypedEventHandler;
 use windows::Storage::{IStorageItem, StorageFile};
-use windows::Win32::Foundation::{FILETIME, HANDLE, HGLOBAL, HWND, PROPERTYKEY, SIZE, SYSTEMTIME};
+use windows::Win32::Foundation::{
+    FILETIME, HANDLE, HGLOBAL, HMODULE, HWND, PROPERTYKEY, SIZE, SYSTEMTIME,
+};
 use windows::Win32::Globalization::{
     DATE_LONGDATE, GetDateFormatEx, GetTimeFormatEx, GetUserDefaultLocaleName, TIME_NOSECONDS,
 };
@@ -26,6 +28,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
+use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
@@ -483,6 +486,13 @@ pub fn edit(owner: HWND, path: &Path) -> bool {
 }
 
 /// Only for addresses made here, never for something read from a file.
+/// Only from the folder of Windows: a file of that name next to the program or in the
+/// current folder could be anything.
+pub fn system_library(name: PCWSTR) -> Result<HMODULE> {
+    // SAFETY: the name is a string that ends with a zero.
+    unsafe { LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+}
+
 pub fn open_link(owner: HWND, url: &str) -> bool {
     execute(owner, w!("open"), &HSTRING::from(url), &HSTRING::new())
 }

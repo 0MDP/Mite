@@ -33,6 +33,11 @@ instead of in your user folder. Delete it to have Mite work as usual.
 Compress-Archive -Force "$folder\*" "$folder.zip"
 Remove-Item -Recurse -Force $folder
 
+# Tells which lines of the code the addresses in a report of a crash belong to.
+if (Test-Path "$built\mite.pdb") {
+    Compress-Archive -Force "$built\mite.pdb" "$dist\Mite-symbols-$arch.zip"
+}
+
 # Mite gets them again from here if somebody agrees to their terms later.
 Copy-Item "$built\mite.icons" $dist
 $sums = Get-ChildItem $dist -File | Where-Object Name -notlike 'SHA256*' | Sort-Object Name | ForEach-Object {

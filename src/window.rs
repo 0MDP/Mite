@@ -24,6 +24,7 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
 
+use crate::app::parts::FocusKey;
 use crate::app::{Action, App, EditCursor, Effect, PrintStep, Step, Timer};
 use crate::field::{Edit, Step as Caret};
 use crate::gfx::{self, Composition, Fonts, Gfx, Kind};
@@ -31,6 +32,7 @@ use crate::loader::WM_LOADED;
 use crate::settings::{Backdrop, Settings};
 use crate::ui::{self, Id, Press};
 use crate::video::{Player, WM_PREPARED, WM_VIDEO};
+use crate::voice::{self, WM_PRESS};
 use crate::{icons, setup, shell, trace};
 
 /// How long the window waits for its first picture before it appears without.
@@ -63,7 +65,7 @@ thread_local! {
 /// Runs `f` on the state, then carries out the effects it asked for.
 /// `None` if the state is in use, which means Windows called us from inside
 /// one of our own calls; such messages get the default treatment.
-fn with<R>(hwnd: HWND, f: impl FnOnce(&mut App) -> R) -> Option<R> {
+pub(crate) fn with<R>(hwnd: HWND, f: impl FnOnce(&mut App) -> R) -> Option<R> {
     let (result, effects) = APP.with(|cell| {
         let mut guard = cell.try_borrow_mut().ok()?;
         let app = guard.as_mut()?;
@@ -546,6 +548,7 @@ fn render(hwnd: HWND) {
     if draw(hwnd).is_err() {
         recover(hwnd);
     }
+    voice::follow(hwnd);
 }
 
 /// Draws one frame. An error means the graphics device is lost.
@@ -554,8 +557,12 @@ fn draw(hwnd: HWND) -> Result<()> {
         let mut moving = a.step();
         // Taken out so that painting can borrow the rest.
         let Some(mut g) = a.gfx.take() else { return Ok(()) };
+        if voice::is_heard() {
+            g.listen();
+        }
         let drawn = g.begin(a.size, a.scale * 96.0).and_then(|()| {
             a.paint(&g);
+            g.heard().into_iter().for_each(|words| a.note_words(words));
             moving |= a.flow.end_frame();
             g.end(moving)
         });
@@ -859,7 +866,6 @@ fn export_key(a: &mut App, key: VIRTUAL_KEY, ctrl: bool, shift: bool) {
         VK_ESCAPE => a.act(Action::Escape),
         VK_UP | VK_DOWN | VK_RETURN if a.menu_key(step, key == VK_RETURN) => {}
         VK_RETURN => a.act(Action::Export(Step::Save { copy: false })),
-        VK_TAB => a.next_side(),
         VK_UP | VK_DOWN => {}
         _ if a.typing() => drop(search_key(a, key, (ctrl, shift, false))),
         _ => {}
@@ -923,6 +929,18 @@ fn on_key(hwnd: HWND, key: VIRTUAL_KEY) -> bool {
     let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0.into()) } < 0;
     let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
     with(hwnd, |a| {
+        let focus = match key {
+            _ if ctrl || alt => None,
+            VK_TAB => Some(FocusKey::Tab { back: shift }),
+            VK_RETURN | VK_SPACE => Some(FocusKey::Press),
+            VK_LEFT | VK_DOWN if !shift => Some(FocusKey::Step(-1.0)),
+            VK_RIGHT | VK_UP if !shift => Some(FocusKey::Step(1.0)),
+            VK_HOME | VK_END | VK_PRIOR | VK_NEXT | VK_ESCAPE => Some(FocusKey::Away),
+            _ => None,
+        };
+        if focus.is_some_and(|key| a.focus_key(key)) {
+            return true;
+        }
         if let Some(q) = a.question.as_ref().filter(|_| !alt) {
             let usual = !q.prefers_no();
             match key {
@@ -948,7 +966,6 @@ fn on_key(hwnd: HWND, key: VIRTUAL_KEY) -> bool {
                 VK_W if ctrl => a.act(Action::Close),
                 VK_UP => a.act(Action::Go(-1)),
                 VK_DOWN => a.act(Action::Go(1)),
-                VK_TAB => a.act(Action::Go(if shift { -1 } else { 1 })),
                 VK_PRIOR => a.scroll_settings(4.0),
                 VK_NEXT => a.scroll_settings(-4.0),
                 _ => {}
@@ -1163,6 +1180,18 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
             trace::finish();
             DONE
         }
+        WM_GETOBJECT => {
+            let (answer, first) = voice::answer(hwnd, w, l)?;
+            if first {
+                // Without a frame, the texts are not known yet.
+                render(hwnd);
+            }
+            Some(answer)
+        }
+        WM_PRESS => {
+            with(hwnd, |a| a.press_number(l.0 as i32));
+            DONE
+        }
         WM_LOADED => {
             with(hwnd, |a| a.on_loaded());
             DONE
@@ -1292,6 +1321,7 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
             let active = w.0 & 0xffff != 0;
             if active {
                 learn_hidden(hwnd);
+                voice::forget();
             }
             with(hwnd, |a| {
                 a.hold_original(false);
@@ -1328,6 +1358,7 @@ fn handle(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
             None
         }
         WM_DESTROY => {
+            voice::leave(hwnd);
             if let Some(mut app) = APP.with(|a| a.borrow_mut().take()) {
                 app.leave_tv();
                 if app.updater.restart {

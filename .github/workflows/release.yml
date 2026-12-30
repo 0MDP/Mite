@@ -29,7 +29,7 @@ jobs:
       - run: cargo build --release --locked --target $env:TARGET
       - run: |
           New-Item -ItemType Directory "built\$env:TARGET\release"
-          Copy-Item "target\$env:TARGET\release\mite.exe", "target\$env:TARGET\release\mite.icons" "built\$env:TARGET\release"
+          Copy-Item "target\$env:TARGET\release\mite.exe", "target\$env:TARGET\release\mite.icons", "target\$env:TARGET\release\mite.pdb" "built\$env:TARGET\release"
       - uses: actions/upload-artifact@v7
         with:
           name: built-${{ matrix.target }}

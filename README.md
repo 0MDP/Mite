@@ -105,7 +105,8 @@ be applied to many, and the original can be restored after saving.
 
 At the first start a few pages with a live example ask for the language, the font and its
 size, the theme, the background and the arrangement of the buttons. One click takes the
-usual values instead. The interface is in English and Russian.
+usual values instead. The interface is in English and Russian, can be used with the
+keyboard alone, and works with screen readers such as Narrator.
 
 ## Models and privacy
 
@@ -126,7 +127,8 @@ About once a day Mite asks GitHub which version is the latest one. GitHub sees y
 address and the version you have, as with any download, and nothing else; the settings
 turn this off. Otherwise, Mite goes online only for the map and for the icons of sites
 that QR codes lead to, and for visual search with Google, Yandex or Bing, which opens in
-your browser. There is no telemetry.
+your browser. There is no telemetry. After a crash Mite offers to open a report on GitHub:
+you see what is in it, and post it yourself or not.
 
 ## Code signing policy
 
@@ -176,6 +178,7 @@ Store, as in every program that uses the decoders of Windows.
 | `R`, `Shift+R` | rotate |
 | `F`, `F5` | full screen, slideshow |
 | `G`, `Ctrl+F` | gallery, search |
+| `Tab`, `Shift+Tab` | from one button to the next; `Enter` or `Space` presses it, `←` `→` move a slider |
 | Side buttons of the mouse | back to the gallery, forward to the picture |
 | `Ctrl`+click, `Shift`+drag | pick several files in the gallery, everything in between |
 | `Ctrl`+wheel on the filmstrip | larger or smaller thumbnails (or drag its handle) |

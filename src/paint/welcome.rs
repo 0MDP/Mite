@@ -114,6 +114,7 @@ impl App {
         g.fill(r, PLATE_RADIUS, self.theme.ink(0.06 * self.glow_of(Id::Mark)));
         let mark = Rect::new(r.x + 12.0, r.center().1 - 10.0, 20.0, 20.0);
         self.check(g, mark, on);
+        self.note_state(Id::Mark, on);
         let line = Rect::new(r.x + 44.0, r.y, r.w - 52.0, r.h);
         g.text(name, Font::Body, line, Align::Left, self.theme.text());
     }
@@ -188,6 +189,7 @@ impl App {
             g.stroke(r, 7.0, 1.0, if w.ahead[n] { t.accent(0.7) } else { t.faint() });
             let mark = Rect::new(r.x + 14.0, r.center().1 - 9.0, 18.0, 18.0);
             self.check(g, mark, w.ahead[n] || here);
+            self.note_state(id, w.ahead[n] || here);
             let line = Rect::new(mark.right() + 12.0, r.y, r.right() - mark.right() - 26.0, r.h);
             let size = format!("{} {}", (brain.bytes() as f64 / 1e6).round(), s.mb);
             let aside = if here { s.model_here } else { &size };
@@ -286,6 +288,7 @@ impl App {
             g.stroke(r, 7.0, 1.5, t.accent(if w.agreed { 1.0 } else { 0.55 }));
             let mark = Rect::new(r.x + 14.0, r.center().1 - 11.0, 22.0, 22.0);
             self.check(g, mark, w.agreed);
+            self.note_state(Id::Consent, w.agreed);
             let line = |y: f32, h: f32| Rect::new(r.x + 50.0, r.y + y, r.w - 62.0, h);
             g.text(s.consent, Font::Strong, line(10.0, 20.0), Align::Left, t.text());
             g.text(s.consent_note, Font::Caption, line(31.0, 18.0), Align::Left, t.dim());
@@ -303,6 +306,7 @@ impl App {
     ) {
         let (Some(r), t) = (self.layout.rect(id), &self.theme) else { return };
         g.fill(r, 9.0, t.ink(0.035 + 0.04 * self.glow_of(id)));
+        self.note_state(id, chosen);
         if chosen {
             g.stroke(r, 9.0, 1.5, t.accent(1.0));
         } else {

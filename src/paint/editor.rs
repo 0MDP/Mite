@@ -674,6 +674,8 @@ impl App {
             _ => self.flow.motion.follow(Key::Scale(e.room), scale.value, SMOOTH),
         };
         let t = &self.theme;
+        let part = (scale.value - scale.from) / (scale.to - scale.from).max(0.001);
+        self.note_track(Id::Ruler, r, part.clamp(0.0, 1.0));
         let half = r.w / 2.0;
         // This far from the mark and as long as `size`.
         let line = |d: f32, size: f32, wide: f32, c: Color| {

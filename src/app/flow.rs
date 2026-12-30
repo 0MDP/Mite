@@ -188,6 +188,8 @@ pub struct Flight {
     pub path: PathBuf,
     pub from: Rect,
     pub way: Way,
+    /// The part of the window it can be seen in at first.
+    pub seen: Rect,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -345,7 +347,7 @@ impl App {
     /// What the current picture is the view of flies into the editor or out of it.
     pub(super) fn keep_for_editor(&mut self, from: Option<Rect>) {
         let flight = self.current.clone().zip(from);
-        let flight = flight.map(|(path, from)| Flight { path, from, way: Way::Edit });
+        let flight = flight.map(|(path, from)| Flight { path, from, way: Way::Edit, seen: from });
         let time = if flight.is_some() { FLIGHT } else { TURN };
         self.keep_view(time, flight);
     }
@@ -382,11 +384,20 @@ impl App {
     /// The same if the picture at this place of the gallery is opened.
     pub(super) fn keep_gallery(&mut self, index: usize) {
         let Some(path) = self.gallery.files().get(index).map(|e| e.path.clone()) else { return };
-        let seen = |r: &Rect| self.tile(&path).is_some() && r.meet(self.layout.canvas).h > 0.0;
-        let from = self.gallery.cell_of(index).filter(seen);
-        let flight = from.map(|from| Flight { path, from, way: Way::Out });
+        let seen = self.gallery_window();
+        let there = |r: &Rect| self.tile(&path).is_some() && r.meet(seen).h > 0.0;
+        let from = self.gallery.cell_of(index).filter(there);
+        let flight = from.map(|from| Flight { path, from, way: Way::Out, seen });
         let time = if flight.is_some() { FLIGHT } else { TURN };
         self.keep_view(time, flight);
+    }
+
+    /// Where the pictures of the gallery can be seen: from one side of the window to the
+    /// other, below everything that stays when they are scrolled.
+    pub fn gallery_window(&self) -> Rect {
+        let area = self.layout.canvas;
+        let top = self.gallery.band().map_or(area.y, |b| b.bottom());
+        Rect::new(0.0, top, self.width(), area.bottom() - top)
     }
 
     /// The same if the current picture is left for a gallery, which may be known.
@@ -399,7 +410,8 @@ impl App {
         };
         let path = self.current.clone().filter(there);
         let from = self.photo_place();
-        let flight = path.zip(from).map(|(path, from)| Flight { path, from, way: Way::Back });
+        let flight =
+            path.zip(from).map(|(path, from)| Flight { path, from, way: Way::Back, seen: from });
         self.keep_view(RETURN, flight);
     }
 
@@ -414,6 +426,7 @@ impl App {
             path,
             from: Rect { x: r.x + corner.0, y: r.y + corner.1, ..r },
             way: Way::Leap,
+            seen: r,
         });
         self.keep_view(LEAP, flight);
         if let Some(past) = &mut self.flow.past {

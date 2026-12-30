@@ -17,6 +17,7 @@ use windows::core::Interface;
 use windows_numerics::Matrix3x2;
 
 use crate::app::flow::{Card, Key, Marked, between_rects};
+use crate::app::parts::What;
 use crate::app::{
     About, Action, App, Block, Export, FINDERS, INFO_TOP, INKS, Info, MAP_CREDIT, Menu, MenuItem,
     NETWORKS, PERCENTS, Panel, Question, TRAIL, TextScan, Trail, model_rows, rainbow, shortened,
@@ -35,6 +36,7 @@ use crate::meaning::Pace;
 use crate::motion::{LIVELY, QUICK, SMOOTH, between, mix};
 use crate::ocr::Slab;
 use crate::people::Person;
+use crate::rescue::Harm;
 use crate::seeker::Scan;
 use crate::settings::{
     Backdrop, Bars, FACES, Language, Motion, Repeat, SCALES, SLIDES, Scheme, TEXT_SCALES, Updates,
@@ -92,6 +94,11 @@ impl Theme {
     /// Black on light, white on dark, with the given opacity.
     fn ink(&self, a: f32) -> Color {
         let v = if self.dark { 1.0 } else { 0.0 };
+        rgba(v, v, v, a)
+    }
+    /// The other way round: to set something off from what is below.
+    fn contrary(&self, a: f32) -> Color {
+        let v = if self.dark { 0.0 } else { 1.0 };
         rgba(v, v, v, a)
     }
     fn text(&self) -> Color {
@@ -154,11 +161,35 @@ impl Theme {
 impl App {
     pub fn paint(&self, g: &Gfx) {
         g.transform(&Matrix3x2::identity());
+        self.forget_drawn();
         self.view(g);
         if let Some(past) = &self.flow.past {
             self.past_view(g, past);
         }
+        // The picture has not flown over these: they lie on it.
+        if let Some(part) = self.flying_in() {
+            let whole = Rect::new(0.0, 0.0, self.width(), self.height());
+            self.blended(g, whole, part, || self.on_picture(g));
+        }
+        self.focus_ring(g);
         self.ghosts(g);
+    }
+
+    /// Around what the keyboard has got to.
+    fn focus_ring(&self, g: &Gfx) {
+        let Some(what) = self.focus.filter(|_| self.menu.is_none()) else { return };
+        let (r, id) = match what {
+            What::Button(id) => (self.layout.rect(id), Some(id)),
+            _ => (self.parts().into_iter().find(|p| p.what == what).map(|p| p.rect), None),
+        };
+        let Some(r) = r else { return };
+        let area = self.layout.settings.filter(|_| id.is_some_and(ui::is_setting));
+        let area = area.unwrap_or(Rect::new(0.0, 0.0, self.width(), self.height()));
+        g.clipped(area, 0.0, || {
+            // Dark and light: seen on any picture.
+            g.stroke(r.inset(-0.5), STATE_RADIUS + 1.0, 4.0, self.theme.contrary(0.55));
+            g.stroke(r.inset(-0.5), STATE_RADIUS + 1.0, 2.0, self.theme.accent(1.0));
+        });
     }
 
     fn view(&self, g: &Gfx) {
@@ -166,12 +197,9 @@ impl App {
         if self.fullscreen {
             g.clear(rgba(0.0, 0.0, 0.0, 1.0));
             self.canvas(g);
-            if self.controls {
-                self.side_buttons(g);
-                self.fullscreen_bar(g);
+            if self.flying_in().is_none() {
+                self.on_picture(g);
             }
-            self.video_bar(g);
-            self.board(g);
         } else if self.welcome.is_some() {
             g.clear(if t.mica { rgba(0.0, 0.0, 0.0, 0.0) } else { t.background() });
             self.welcome_window(g);
@@ -227,15 +255,12 @@ impl App {
             }
             self.title_bar(g);
             self.canvas(g);
-            self.side_buttons(g);
-            if self.layout.tray.is_none() {
-                self.video_bar(g);
-            }
             self.film(g);
             self.panel(g);
             self.status_bar(g);
-            self.tray(g);
-            self.board(g);
+            if self.flying_in().is_none() {
+                self.on_picture(g);
+            }
         }
         self.notice_card(g);
         self.export_window(g);
@@ -246,6 +271,23 @@ impl App {
             self.menu(g, m);
         }
         self.tooltip(g);
+    }
+
+    /// What lies on the picture.
+    fn on_picture(&self, g: &Gfx) {
+        if !self.fullscreen || self.controls {
+            self.side_buttons(g);
+        }
+        if self.fullscreen && self.controls {
+            self.fullscreen_bar(g);
+        }
+        if self.fullscreen || self.layout.tray.is_none() {
+            self.video_bar(g);
+        }
+        if !self.fullscreen {
+            self.tray(g);
+        }
+        self.board(g);
     }
 
     fn glow_of(&self, id: Id) -> f32 {
@@ -578,7 +620,7 @@ impl App {
             return g.icon('\u{E70E}', Font::IconCaption, bar, t.ink(0.75 + 0.2 * near));
         }
         let part = self.opened(Card::Tray);
-        self.arriving(g, bar.inset(-16.0), (0.0, 26.0), part, || {
+        self.floating(g, bar, BAR_RADIUS, 26.0, part, || {
             self.flyout(g, bar, BAR_RADIUS);
             self.video_bar(g);
             self.dividers(g, &self.layout.tray_lines);
@@ -1109,12 +1151,7 @@ impl App {
         }
         if let Some(r) = self.layout.rect(Id::ZoomLabel) {
             let c = self.button(g, Id::ZoomLabel, r, false);
-            let p = self.percent();
-            let digits = if p < 10.0 { 1 } else { 0 };
-            let s = match self.picture() {
-                Some(_) => format!("{} %", self.s.number(p.into(), digits)),
-                None => "—".to_owned(),
-            };
+            let s = self.zoom_text().unwrap_or_else(|| "—".to_owned());
             let label = Rect::new(r.x + 3.0, r.y, r.w - 21.0, r.h);
             g.text(&s, Font::Digits, label, Align::Center, c);
             let arrow = Rect::new(r.right() - 20.0, r.y + 1.0, 16.0, r.h);
@@ -1138,6 +1175,7 @@ impl App {
     fn zoom_slider(&self, g: &Gfx, r: Rect) {
         let Some(stage) = self.stage() else { return };
         let part = view::slider_from_scale(stage.scale_range(), self.view.target_scale());
+        self.note_track(Id::Slider, r.inset_xy(10.0, 0.0), part);
         let part = match self.slides() {
             true => self.flow.motion.set(Key::Zoom, part),
             false => self.flow.motion.follow(Key::Zoom, part, SMOOTH),
@@ -1456,8 +1494,21 @@ impl App {
                 t.dim(),
             );
         }
-        let title = if self.is_video() { self.s.cannot_play } else { self.s.cannot_open };
+        let title = match self.harm() {
+            Some(_) => self.s.damaged_video,
+            None if self.is_video() => self.s.cannot_play,
+            None => self.s.cannot_open,
+        };
         g.text(title, Font::Strong, line(0.0, 26.0), Align::Center, t.text());
+        if let Some(harm) = self.harm() {
+            // Neither the words of Windows nor a codec would help.
+            let why = match harm {
+                Harm::Empty => self.s.empty_file,
+                Harm::Unfinished => self.s.unfinished_video,
+                Harm::Other => self.s.incomplete_video,
+            };
+            return g.text(why, Font::Caption, line(26.0, 20.0), Align::Center, t.dim());
+        }
         let reason = self.error().unwrap_or_default().trim();
         g.text(reason, Font::Caption, line(26.0, 20.0), Align::Center, t.dim());
         let ext = self.current.as_ref().and_then(|p| p.extension()).unwrap_or_default();
@@ -1517,7 +1568,7 @@ impl App {
         // On the floating bar, they are part of it.
         let Some(plate) = self.layout.video_plate else { return self.player(g) };
         let part = self.opened(Card::Player);
-        self.arriving(g, plate.inset(-16.0), (0.0, 14.0), part, || {
+        self.floating(g, plate, PLATE_RADIUS, 14.0, part, || {
             self.flyout(g, plate, PLATE_RADIUS);
             self.player(g);
         });
@@ -1562,6 +1613,7 @@ impl App {
 
     /// A line filled up to `at`, with a knob.
     fn track(&self, g: &Gfx, id: Id, r: Rect, at: f32) {
+        self.note_track(id, r, at);
         let t = &self.theme;
         let wide = if self.pressed == Some(id) { 1.0 } else { self.glow_of(id) };
         let (h, y, x) = (4.0 + 1.5 * wide, r.center().1, r.x + r.w * at);
@@ -2290,6 +2342,7 @@ impl App {
     /// Begins at `x`, with its middle at `y`.
     fn toggle(&self, g: &Gfx, id: Id, (x, y): (f32, f32), on: bool) {
         let (t, track) = (&self.theme, Rect::new(x, y - 10.0, 40.0, 20.0));
+        self.note_state(id, on);
         let held = self.pressed == Some(id) && self.hover == Some(id);
         let to = if on { 1.0 } else { 0.0 };
         let part = self.flow.motion.follow(Key::Knob(id), to, SMOOTH).clamp(0.0, 1.0);
@@ -2691,6 +2744,7 @@ impl App {
             About::ForgettingTexts => (s.forget_texts.to_owned(), s.forget_texts_note),
             About::Hiding(_) => (s.ask_hide.to_owned(), s.ask_hide_note),
             About::Resetting => (s.ask_reset.to_owned(), s.ask_reset_note),
+            About::Crashed(_) => (s.crashed.to_owned(), s.crashed_note),
             About::NoIcons => (s.ask_no_icons.to_owned(), s.ask_no_icons_note),
             About::Scanning(_) if self.unseen.waiting > 0 => {
                 (s.ask_scan.to_owned(), many_new.as_str())
@@ -2766,6 +2820,7 @@ impl App {
                 _ => (q.not_again, s.not_again.to_owned()),
             };
             g.fill(r, 6.0, t.ink(0.06 * self.glow_of(id)));
+            self.note_state(id, on);
             let mark = Rect::new(r.x + 8.0, r.center().1 - 9.0, 18.0, 18.0);
             if id == Id::HideOther {
                 g.symbol(Symbol::Plus, 18.0, mark, t.text());

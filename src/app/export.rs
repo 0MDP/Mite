@@ -385,7 +385,7 @@ impl App {
     // ---- The fields for the size ----
 
     /// Begins to type in one of them. Everything is selected first.
-    fn type_side(&mut self, side: usize) {
+    pub(super) fn type_side(&mut self, side: usize) {
         self.leave_sides();
         let Some(e) = &mut self.export else { return };
         e.sides[side].active = true;
@@ -412,12 +412,6 @@ impl App {
             return self.type_side(side);
         }
         self.click_typed(Id::Side(side as u8), x);
-    }
-
-    /// To the other one.
-    pub fn next_side(&mut self) {
-        let Some(e) = &self.export else { return };
-        self.type_side(usize::from(e.sides[0].active));
     }
 
     /// Something typed (`Ok`) or changed in one of them.

@@ -512,6 +512,13 @@ impl App {
         self.end_shift();
         self.start_wave();
         let before = std::mem::replace(&mut self.only, only);
+        // Whoever comes back finds the place again.
+        if self.gallery.loaded {
+            self.left_at.retain(|(tab, _)| *tab != before);
+            self.left_at.push((before.clone(), self.gallery.target));
+        }
+        let down = self.left_at.iter().find(|(tab, _)| *tab == self.only);
+        self.resume = down.map(|(_, down)| *down);
         if self.only.is_above(&before) {
             self.ahead.push(before);
         } else if self.ahead.last() == Some(&self.only) {

@@ -1,7 +1,22 @@
 # Changes
 
-## Not released yet
+## 0.1.1, 30 December 2026
 
+- Mite and its installer start on computers without the Visual C++ runtime, too.
+- Screen readers such as Narrator tell what is in the window: the picture, the gallery,
+  menus, buttons, settings, and messages that come and go.
+- Everything can be reached with the keyboard: `Tab` and `Shift+Tab` go from one button to
+  the next, `Enter` or `Space` presses it, and the arrow keys move a slider.
+- After a crash, Mite offers to report it at the next start. The report opens on GitHub in
+  the browser, names no files, and is only sent if you post it there.
+- Videos that are empty, incomplete or damaged are called that. Mite no longer sends you to
+  the Microsoft Store for them.
+- Gallery: going to another tab and back leads to where you were, not to the picture that
+  was opened last.
+- A picture that opens from the edge of the gallery no longer jumps in front of the buttons
+  at first.
+- The controls of a video stay in front while it opens, and have no dark frame for a moment.
+- Libraries are only loaded from the folder of Windows.
 - The files to download have the same names in every release, so links to the latest
   version keep working.
 

@@ -15,6 +15,7 @@ mod app;
 mod cast;
 mod catalog;
 mod codes;
+mod crash;
 mod data;
 mod decode;
 mod drawing;
@@ -58,6 +59,7 @@ mod ui;
 mod update;
 mod video;
 mod view;
+mod voice;
 mod web;
 mod window;
 mod written;
@@ -67,9 +69,10 @@ use std::path::PathBuf;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, MB_ICONERROR, MessageBoxW, SM_CXSCREEN, SM_CYSCREEN,
+    GetSystemMetrics, IDYES, MB_ICONERROR, MB_ICONWARNING, MB_YESNO, MessageBoxW, SM_CXSCREEN,
+    SM_CYSCREEN,
 };
-use windows::core::{HSTRING, Result, w};
+use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use catalog::{Place, Query};
 use loader::{Job, Loader};
@@ -81,6 +84,7 @@ pub const APP_NAME: &str = "Mite";
 pub const APP_ID: &str = "mite";
 
 fn main() {
+    crash::watch();
     let (mut path, mut welcome) = (None, false);
     let (mut task, mut quiet) = (setup::is_setup().then_some(Task::Install), false);
     for arg in std::env::args_os().skip(1) {
@@ -141,6 +145,11 @@ fn run_setup(task: Task) -> Result<()> {
 
 fn run(path: Option<PathBuf>, welcome: bool) -> Result<()> {
     trace::mark("main");
+    let mut crash = if trace::enabled() { None } else { crash::take() };
+    if let Some(crash) = crash.take_if(|c| c.early) {
+        // In a plain box: a window of Mite may be what does not work.
+        offer_report(&crash);
+    }
     // SAFETY: first COM call of this thread; plain queries.
     let screen = unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
@@ -195,6 +204,9 @@ fn run(path: Option<PathBuf>, welcome: bool) -> Result<()> {
         Some(p) => app.open(p),
         None => app.open_gallery(Place::Home),
     }
+    if let Some(crash) = crash {
+        app.offer_report(crash.link(&windows_version()));
+    }
     if !trace::enabled() {
         app.look_for_updates();
     }
@@ -209,6 +221,28 @@ pub fn fonts() -> Result<std::rc::Rc<gfx::Fonts>> {
 }
 
 fn is_windows_11() -> bool {
+    about_windows(w!("CurrentBuildNumber")).parse::<u32>().is_ok_and(|build| build >= 22000)
+}
+
+/// Such as "25H2, 26200".
+fn windows_version() -> String {
+    let [name, build] = [w!("DisplayVersion"), w!("CurrentBuildNumber")].map(about_windows);
+    format!("{name}, {build}")
+}
+
+/// Asks whether to report a crash, without any window of our own.
+fn offer_report(crash: &crash::Crash) {
+    let s = i18n::strings(settings::Settings::load().language);
+    let text = HSTRING::from(format!("{}\n\n{}", s.crashed, s.crashed_note));
+    // SAFETY: the strings outlive the call.
+    let answer =
+        unsafe { MessageBoxW(None, &text, &HSTRING::from(APP_NAME), MB_YESNO | MB_ICONWARNING) };
+    if answer == IDYES {
+        shell::open_link(Default::default(), &crash.link(&windows_version()));
+    }
+}
+
+fn about_windows(value: PCWSTR) -> String {
     let mut buf = [0u16; 16];
     let mut len = size_of_val(&buf) as u32;
     // SAFETY: `len` holds the size of `buf` in bytes.
@@ -216,7 +250,7 @@ fn is_windows_11() -> bool {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
             w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
-            w!("CurrentBuildNumber"),
+            value,
             RRF_RT_REG_SZ,
             None,
             Some(buf.as_mut_ptr() as *mut _),
@@ -224,7 +258,7 @@ fn is_windows_11() -> bool {
         )
     };
     let text = String::from_utf16_lossy(&buf);
-    r.is_ok() && text.trim_end_matches('\0').parse::<u32>().is_ok_and(|build| build >= 22000)
+    if r.is_ok() { text.trim_end_matches('\0').to_owned() } else { String::new() }
 }
 
 /// Reports an error there is no way to continue from.

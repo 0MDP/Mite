@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 
+use crate::app::parts::{FocusKey, Part, Role, What};
 use crate::app::{About, Action, App, Deed, Does, Effect, ICONS_BY, MenuItem, TextScan, Timer};
 use crate::cast::Device;
 use crate::catalog::{Group, Hits, Only, Place, Sort};
@@ -203,6 +204,18 @@ impl Scene {
             self.settle();
         }
         panic!("{id:?} is never reached");
+    }
+
+    /// What a screen reader finds.
+    fn parts(&mut self) -> Vec<Part> {
+        let mut g = self.app.gfx.take().unwrap();
+        g.listen();
+        g.begin(self.app.size, self.app.scale * 96.0).unwrap();
+        self.app.paint(&g);
+        self.app.note_words(g.heard().unwrap());
+        g.discard();
+        self.app.gfx = Some(g);
+        self.app.parts()
     }
 
     fn draw(&mut self, name: &str) -> Pixels {
@@ -1297,6 +1310,60 @@ fn wheel_and_side_buttons() {
 }
 
 #[test]
+fn video_that_was_cut_off() {
+    let folder = Folder::new("video-cut");
+    let clip = folder.0.join("clip.mp4");
+    let mut data = b"\0\0\0\x18ftypmp42\0\0\0\0mp41isom\0\0\0\0mdat".to_vec();
+    data.resize(100_000, 7);
+    std::fs::write(&clip, data).unwrap();
+    let mut s = Scene::new_with(&folder.file(3), true, PICTURES + 1);
+    s.app.allow_video();
+    s.app.show(clip.clone());
+    let player = crate::video::Player::new(Default::default(), &clip, None, true);
+    s.app.on_player(clip, player);
+    let begun = Instant::now();
+    while s.app.error().is_none() {
+        assert!(begun.elapsed() < Duration::from_secs(10), "it is never given up");
+        s.app.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(s.app.harm(), Some(crate::rescue::Harm::Unfinished));
+    s.settle();
+    s.draw("video cut off");
+    s.app.act(Action::Go(1));
+    assert_eq!(s.app.harm(), None);
+}
+
+/// Every tab of the gallery is found again where it was left.
+#[test]
+fn tabs_remember_the_place() {
+    let folder = Folder::new("tabplace");
+    let mut s = Scene::new(&folder.file(3), true, Backdrop::Mica);
+    s.app.act(Action::Gallery);
+    s.wait(|a| a.gallery.loaded);
+    s.settle();
+    let (x, y) = s.app.layout.canvas.center();
+    s.app.on_wheel(x, y, -4.0, false, false);
+    s.settle();
+    let down = s.app.gallery.scroll;
+    assert!(down > 100.0);
+    for tab in [Only::Alike, Only::People(false)] {
+        s.app.set_only(tab);
+        s.wait(|a| a.gallery.loaded);
+        s.settle();
+        s.app.act(Action::Tab(Tab::Photos));
+        s.wait(|a| a.gallery.loaded);
+        s.settle();
+        assert_eq!(s.app.gallery.scroll, down);
+    }
+    // Another folder begins at its top.
+    s.app.open_gallery(Place::Tree(folder.0.clone()));
+    s.app.set_only(Only::Alike);
+    s.app.open_gallery(Place::Folder(std::env::temp_dir().join("mite-nothing")));
+    assert!(s.app.gallery.scroll == 0.0);
+}
+
+#[test]
 fn video_plays() {
     play_video(Kind::Software);
 }
@@ -1904,7 +1971,7 @@ fn saving_in_another_format() {
     let e = s.app.export.as_ref().unwrap();
     assert_eq!((e.size, e.sides[1].text()), ((250, 600), "600"));
     s.draw("save typing");
-    s.app.next_side();
+    assert!(s.app.focus_key(FocusKey::Tab { back: false }));
     s.app.edit_text(Edit::Delete);
     s.app.act(Action::Go(1));
     assert_eq!(s.app.current, Some(folder.file(3)), "nothing else reacts");
@@ -3173,6 +3240,150 @@ fn only_many_new_pictures_are_asked_about() {
 }
 
 /// Pictures of a few pixels can be left out, whatever their format.
+/// Whoever cannot see the window is told what is in it, and can use it.
+#[test]
+fn a_screen_reader_knows_everything() {
+    let folder = Folder::new("voice");
+    let mut s = Scene::new(&folder.file(4), true, Backdrop::Mica);
+    let wrong = std::cell::RefCell::new(Vec::new());
+    let check = |s: &mut Scene, at: &str| {
+        let mut wrong = wrong.borrow_mut();
+        let mut ensure = |good: bool, what: String| {
+            if !good {
+                wrong.push(format!("{at}: {what}"));
+            }
+        };
+        let all = s.parts();
+        if std::env::var_os("MITE_SHOTS").is_some() {
+            println!("---- {at}");
+            for p in &all {
+                let (on, value) = (p.on, p.at.map(|v| (v * 100.0).round()));
+                println!("{:?} {:?} on {on:?} at {value:?} of {:?}", p.role, p.name, p.count);
+            }
+        }
+        for p in &all {
+            ensure(!p.name.is_empty(), format!("{:?} has no name", p.what));
+            let known = p.on.is_some() || !matches!(p.role, Role::Switch | Role::Option);
+            ensure(known, format!("{:?} is neither on nor off", p.what));
+            ensure(p.at.is_some() || p.role != Role::Slider, format!("where is {:?}", p.what));
+        }
+        let mut numbers: Vec<_> = all.iter().map(|p| p.what.number()).collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        ensure(numbers.len() == all.len(), "two parts are the same".to_owned());
+        all
+    };
+    let all = check(&mut s, "picture");
+    assert_eq!(all[0].count, Some((5, PICTURES)));
+    s.app.act(Action::Info);
+    s.settle();
+    check(&mut s, "information");
+    s.app.act(Action::Info);
+    s.click(Id::More);
+    let all = check(&mut s, "menu");
+    assert!(all.iter().any(|p| p.role == Role::MenuItem));
+    s.app.act(Action::Escape);
+
+    // The keyboard alone: to a button, and to press it.
+    let tab = |back: bool| FocusKey::Tab { back };
+    for _ in 0..60 {
+        assert!(s.app.focus_key(tab(false)));
+        if s.app.focused() == What::Button(Id::Filmstrip) {
+            break;
+        }
+    }
+    s.settle();
+    s.draw("focus");
+    let film = s.app.layout.rect(Id::Film).is_some();
+    assert!(s.app.focus_key(FocusKey::Press));
+    s.settle();
+    assert_ne!(s.app.layout.rect(Id::Film).is_some(), film);
+    assert_eq!(s.app.focused(), What::Button(Id::Filmstrip), "it stays there");
+    // The arrow keys still turn the pages.
+    assert!(!s.app.focus_key(FocusKey::Step(1.0)));
+    assert!(matches!(s.app.focused(), What::Content(_)));
+    s.app.focus_on(Some(What::Button(Id::Slider)));
+    let zoom = s.app.view.target_scale();
+    assert!(s.app.focus_key(FocusKey::Step(1.0)));
+    assert!(s.app.view.target_scale() > zoom);
+    s.settle();
+
+    s.app.act(Action::SaveAs);
+    s.wait(|a| a.export.as_ref().is_some_and(|e| e.is_ready()));
+    s.settle();
+    check(&mut s, "saving");
+    s.app.act(Action::Escape);
+    s.app.act(Action::Edit);
+    s.edited();
+    for room in [Room::Light, Room::Color, Room::Look, Room::Crop, Room::Draw, Room::Hide] {
+        s.click(Id::Room(room));
+        s.edited();
+        check(&mut s, &format!("editor {room:?}"));
+    }
+    s.app.act(Action::Escape);
+    s.settle();
+    s.app.act(Action::Draw);
+    s.settle();
+    check(&mut s, "drawing");
+    s.app.act(Action::Draw);
+
+    s.app.act(Action::Settings);
+    for topic in Topic::ALL {
+        s.app.act(Action::Topic(topic));
+        s.settle();
+        check(&mut s, &format!("settings {topic:?}"));
+    }
+    // What is reached can be seen.
+    for _ in 0..80 {
+        s.app.focus_key(tab(false));
+        s.settle();
+        if let (What::Button(id), Some(area)) = (s.app.focused(), s.app.layout.settings)
+            && crate::ui::is_setting(id)
+        {
+            let r = s.app.layout.rect(id).unwrap();
+            assert!(r.y >= area.y - 1.0 && r.bottom() <= area.bottom() + 1.0, "{id:?}");
+        }
+    }
+    s.app.act(Action::Settings);
+    s.settle();
+    s.app.act(Action::Welcome);
+    s.settle();
+    for page in 0..8 {
+        if s.app.welcome.is_none() {
+            break;
+        }
+        check(&mut s, &format!("welcome {page}"));
+        s.app.act(Action::Onward);
+        s.settle();
+    }
+    s.app.welcome = None;
+    s.app.question = None;
+    s.app.relayout();
+
+    s.app.act(Action::Gallery);
+    s.wait(|a| a.gallery.loaded);
+    s.settle();
+    let all = check(&mut s, "gallery");
+    let tiles: Vec<_> = all.iter().filter(|p| p.role == Role::Tile).collect();
+    assert!(tiles.len() > 5);
+    let (number, name) = (tiles[2].what.number(), tiles[2].name.clone());
+    s.app.focus_number(number);
+    let now = s.parts();
+    assert_eq!(s.app.focused_in(&now).map(|p| &p.name), Some(&name));
+    s.app.press_number(number);
+    s.settle();
+    assert!(!s.app.browsing);
+    assert_eq!(s.parts()[0].name, name);
+
+    // After a crash.
+    s.app.offer_report("https://example.com".to_owned());
+    s.settle();
+    s.draw("crashed");
+    check(&mut s, "crashed");
+    let wrong = wrong.take();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn icons_are_left_out() {
     let folder = Folder::new("icons");
@@ -4534,4 +4745,69 @@ fn reading_keeps_no_memory() {
     }
     drop(reader);
     println!("{} MB without the networks", private());
+}
+
+/// A picture that is partly below the heading of the gallery is opened, and a video whose
+/// controls are there at once.
+#[test]
+#[ignore]
+fn on_the_way_to_a_video() {
+    let folder = Folder::new("wayvideo");
+    let clip = folder.0.join("clip.mp4");
+    std::fs::copy("testdata/clip.mp4", &clip).unwrap();
+    let mut s = Scene::new_with(&folder.file(3), true, PICTURES + 1);
+    s.app.allow_video();
+    s.app.act(Action::Gallery);
+    s.wait(|a| a.gallery.loaded);
+    s.app.act(Action::Kind { videos: true });
+    s.wait(|a| a.counts == (PICTURES, 1, 0));
+    s.settle();
+    for (name, path) in [("picture", folder.file(9)), ("video", clip.clone())] {
+        let i = s.app.gallery.index_of(&path).unwrap();
+        let r = s.app.gallery.cell(i);
+        let down = s.app.gallery.target + r.y - s.app.layout.canvas.y + r.h * 0.6;
+        s.app.gallery.target = s.app.gallery.clamp(down);
+        s.app.gallery.scroll = s.app.gallery.target;
+        s.settle();
+        s.draw(&format!("way to {name}"));
+        let r = s.app.gallery.cell(i);
+        let area = s.app.layout.canvas;
+        let (x, y) = r.meet(area).center();
+        s.app.on_mouse_move(x, y);
+        s.app.on_mouse_down(x, y);
+        s.app.on_mouse_up(x, y);
+        assert!(!s.app.browsing);
+        s.app.on_mouse_move(x - 90.0, y - 10.0);
+        if path == clip {
+            let made = crate::video::Player::new(Default::default(), &clip, None, true);
+            let Ok(player) = made else { return eprintln!("no video here") };
+            s.app.set_silent();
+            s.app.on_player(clip.clone(), Ok(player));
+            let begun = Instant::now();
+            while s.app.video.as_ref().is_some_and(|v| !v.has_frame()) {
+                assert!(begun.elapsed() < Duration::from_secs(10));
+                s.app.step_by(0.0);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (x, y) = s.app.layout.canvas.center();
+            s.app.on_mouse_move(x, y);
+            assert!(s.app.video_controls());
+        }
+        watch(
+            &mut s,
+            &format!("to {name}"),
+            &[0.016, 0.03, 0.03, 0.04, 0.05, 0.06, 0.08, 0.08, 0.05, 0.05],
+        );
+        if path == clip {
+            s.app.on_timer(Timer::Controls);
+            watch(&mut s, "without controls", &[0.3, 0.3]);
+            s.app.on_mouse_move(x - 200.0, y - 200.0);
+            let (x, y) = s.app.layout.canvas.center();
+            s.app.on_mouse_move(x, y);
+            watch(&mut s, "to the controls", &SIX);
+        }
+        s.app.act(Action::Gallery);
+        s.wait(|a| a.gallery.loaded);
+        watch(&mut s, &format!("from {name}"), &SIX);
+    }
 }

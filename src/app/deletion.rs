@@ -56,6 +56,8 @@ pub enum About {
     Resetting,
     /// Whether to delete a network.
     Forgetting(Brain),
+    /// Whether to report that Mite has crashed, and the link that does it.
+    Crashed(String),
 }
 
 pub struct Question {
@@ -84,6 +86,7 @@ impl Question {
             About::NoIcons => [s.go_back, s.without_them],
             About::Forgetting(_) => [s.cancel, s.delete_all],
             About::Resetting => [s.cancel, s.reset_it],
+            About::Crashed(_) => [s.not_needed, s.report_it],
             // "Cancel" could mean either of the two here.
             About::Discarding => [s.go_back, s.discard],
         }
@@ -137,6 +140,11 @@ impl App {
         self.relayout();
     }
 
+    /// The last time, Mite has crashed.
+    pub fn offer_report(&mut self, link: String) {
+        self.ask(About::Crashed(link));
+    }
+
     /// What can be ticked in a question.
     pub fn choices(&self, q: &Question) -> Vec<Id> {
         let missing = |n: &u8| !self.has(NETWORKS[usize::from(*n)]);
@@ -185,6 +193,7 @@ impl App {
             _ if !yes => {}
             About::NoIcons => self.answer_no_icons(),
             About::Resetting => self.reset(),
+            About::Crashed(link) => self.effects.push(Effect::OpenLink(link)),
             About::Forgetting(brain) => self.forget_model(brain),
             About::ForgettingTexts => self.forget_texts(false),
             About::Leaving => self.give_up_drawing(),

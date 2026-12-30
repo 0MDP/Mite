@@ -167,6 +167,9 @@ fn main() {
     }
     println!("cargo:rerun-if-changed={}", beside.display());
     println!("cargo:rerun-if-changed=build.rs");
+    // Windows looks for the libraries Mite needs only in its own folder, not in the one
+    // with the program: next to a downloaded file there may be anything.
+    println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
 }
 
 /// As in FIPS 180-4.

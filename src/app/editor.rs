@@ -1282,7 +1282,7 @@ impl App {
     }
 
     /// Does not make a step of it yet.
-    fn set_scale(&mut self, value: f32) {
+    pub(super) fn set_scale(&mut self, value: f32) {
         let Some(scale) = self.scale_now() else { return };
         if self.board.is_keeping() {
             return;
@@ -1309,11 +1309,10 @@ impl App {
         self.render();
     }
 
-    fn commit_scale(&mut self) {
-        let Some(scale) = self.scale_now() else { return };
-        let s = self.s;
-        let Some(e) = &self.editor else { return };
-        let (name, by) = match e.room {
+    /// What the scale changes.
+    fn scaled(&self) -> Option<(&'static str, Control)> {
+        let (s, e) = (self.s, self.editor.as_ref()?);
+        Some(match e.room {
             Room::Crop => (s.angle, Control::Angle),
             Room::Light => (self.dial_name(e.light), Control::Dial(e.light)),
             Room::Color => match e.color {
@@ -1323,7 +1322,19 @@ impl App {
             Room::Look => (s.look_strength, Control::Look(e.recipe.look)),
             Room::Behind => (s.behind_blur, Control::Blur),
             Room::Hide => (s.room_hide, Control::Find(Subject::Faces)),
-            Room::Draw | Room::Erase => return self.dirty = true,
+            Room::Draw | Room::Erase => return None,
+        })
+    }
+
+    pub fn scale_name(&self) -> &'static str {
+        self.scaled().map_or(self.s.thickness, |(name, _)| name)
+    }
+
+    pub(super) fn commit_scale(&mut self) {
+        let Some(scale) = self.scale_now() else { return };
+        let Some((name, by)) = self.scaled() else {
+            self.dirty = true;
+            return;
         };
         if let Some(e) = &mut self.editor {
             e.commit_as(e.room, name, &scale.text, Some(by));
@@ -1331,7 +1342,7 @@ impl App {
         self.after_step();
     }
 
-    fn nudge(&mut self, by: f32) {
+    pub(super) fn nudge(&mut self, by: f32) {
         if let Some(scale) = self.scale_now().filter(|_| self.missing().is_none()) {
             // Beyond the place that holds it.
             let least =

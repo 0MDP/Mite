@@ -95,7 +95,7 @@ impl App {
         g.within(&shrink, || {
             g.lift(v, radius);
             self.backdrop_sample(g, v, radius, look.backdrop, &look.theme);
-            g.clipped(v, radius, || inside(v));
+            g.unheard(|| g.clipped(v, radius, || inside(v)));
             g.stroke(v, radius, 1.0 / k, look.theme.ink(0.16));
         });
     }

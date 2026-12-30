@@ -15,12 +15,13 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::GetProcAddress;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::{BSTR, HRESULT, HSTRING, Interface, PCSTR, PCWSTR, Result, implement, s, w};
 
 use crate::decode::Pixels;
 use crate::gfx::{Gfx, Texture};
+use crate::shell;
 use crate::sound::{BANDS, Bands, Listener};
 
 /// Posted when something about the video has changed.
@@ -50,7 +51,7 @@ fn platform() -> Result<Platform> {
     // SAFETY: the signatures are those of the Windows SDK. The library stays
     // loaded, and starting it again only counts.
     unsafe {
-        let dll = LoadLibraryW(w!("mfplat.dll"))?;
+        let dll = shell::system_library(w!("mfplat.dll"))?;
         let get =
             |name: PCSTR| GetProcAddress(dll, name).ok_or_else(windows::core::Error::from_thread);
         let startup: Startup = std::mem::transmute::<Address, Startup>(get(s!("MFStartup"))?);
@@ -95,7 +96,7 @@ pub fn reader(path: &Path) -> Result<(IMFSourceReader, IMFMediaType)> {
     let stream = stream(&mf, path)?;
     // SAFETY: as in `platform`; the functions return these interfaces.
     unsafe {
-        let dll = LoadLibraryW(w!("mfreadwrite.dll"))?;
+        let dll = shell::system_library(w!("mfreadwrite.dll"))?;
         let make = GetProcAddress(dll, s!("MFCreateSourceReaderFromByteStream"))
             .ok_or_else(windows::core::Error::from_thread)?;
         let make = std::mem::transmute::<Address, CreateReader>(make);

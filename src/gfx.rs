@@ -558,6 +558,8 @@ pub struct Gfx {
     pub device: ID3D11Device,
     /// Scratch space for text, to avoid an allocation per label.
     text: RefCell<Vec<u16>>,
+    /// Everything that is written, and where, while somebody wants to know it.
+    words: RefCell<Option<Vec<(String, Rect)>>>,
     /// The lines of a drawing, which only change when somebody draws.
     traces: RefCell<HashMap<usize, (Arc<Stroke>, ID2D1PathGeometry)>>,
     /// The icons, unless those of the font are to be used.
@@ -615,6 +617,7 @@ impl Gfx {
                 device: d3d.clone(),
                 text: RefCell::default(),
                 traces: RefCell::default(),
+                words: RefCell::default(),
                 pack: RefCell::default(),
                 symbols: RefCell::default(),
                 size: (0, 0),
@@ -1133,7 +1136,9 @@ impl Gfx {
             let (Ok(a), Ok(b)) = (from.1.cast::<ID2D1Bitmap>(), to.1.cast::<ID2D1Bitmap>()) else {
                 return;
             };
-            self.ctx.PushAxisAlignedClip(&rect_f(at.meet(from.0)), D2D1_ANTIALIAS_MODE_ALIASED);
+            // Its smoothed edges do not cover the first pixels, which would become dark.
+            let sure = at.inset(if moved { 1.0 } else { 0.0 });
+            self.ctx.PushAxisAlignedClip(&rect_f(sure.meet(from.0)), D2D1_ANTIALIAS_MODE_ALIASED);
             self.ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
             self.ctx.DrawBitmap(&a, Some(&rect_f(from.0)), 1.0 - part, near, None, None);
             self.ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
@@ -1231,6 +1236,7 @@ impl Gfx {
     /// The same on the left, with colours that change from its start to its end.
     pub fn text_colored(&self, s: &str, font: Font, r: Rect, stops: &[(f32, Color)]) {
         let end = r.x + self.text_width(s, font);
+        self.note(s, r);
         let Ok(brush) = self.gradient((r.x, r.y), (end, r.y), stops) else { return };
         let (buf, format) = (s.encode_utf16().collect::<Vec<_>>(), self.fonts.get(font));
         // SAFETY: plain COM calls on live objects.
@@ -1258,6 +1264,7 @@ impl Gfx {
         if r.w <= 0.0 {
             return;
         }
+        self.note(s, r);
         // Clipped at the sides only: a line may be a little lower than its letters.
         let r = r.inset_xy(0.0, -6.0);
         let align = match align {
@@ -1279,6 +1286,33 @@ impl Gfx {
                 D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
+        }
+    }
+
+    /// From now on, what is written is kept until it is asked for.
+    pub fn listen(&self) {
+        *self.words.borrow_mut() = Some(Vec::new());
+    }
+
+    pub fn heard(&self) -> Option<Vec<(String, Rect)>> {
+        self.words.borrow_mut().take()
+    }
+
+    /// What `f` writes is only there to be looked at.
+    pub fn unheard(&self, f: impl FnOnce()) {
+        let kept = self.words.borrow_mut().take();
+        f();
+        *self.words.borrow_mut() = kept;
+    }
+
+    fn note(&self, s: &str, r: Rect) {
+        // The icons of a font are letters without a meaning.
+        let icon = |c: char| ('\u{E000}'..='\u{F8FF}').contains(&c);
+        if let Some(words) = self.words.borrow_mut().as_mut()
+            && !s.trim().is_empty()
+            && !s.chars().any(icon)
+        {
+            words.push((s.trim().to_owned(), r));
         }
     }
 

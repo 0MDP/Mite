@@ -612,7 +612,7 @@ impl Layout {
     }
 }
 
-fn in_dialog(id: Id) -> bool {
+pub fn in_dialog(id: Id) -> bool {
     matches!(id, Id::Dialog | Id::Format(_) | Id::Quality | Id::Side(_) | Id::Percent(_))
         || matches!(id, Id::KeepExif | Id::Save | Id::SaveMenu | Id::Cancel)
         || matches!(
@@ -732,7 +732,7 @@ fn width_of(parts: &[Part]) -> f32 {
     2.0 * PLATE - gap + parts.iter().map(one).sum::<f32>()
 }
 
-fn is_setting(id: Id) -> bool {
+pub fn is_setting(id: Id) -> bool {
     matches!(id, Id::Backdrop(_) | Id::Bars(_) | Id::Wheel | Id::Shades | Id::Rounded)
         || matches!(
             id,

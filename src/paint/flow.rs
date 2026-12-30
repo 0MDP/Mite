@@ -42,6 +42,42 @@ impl App {
         }
     }
 
+    /// The same for a card of frosted glass on a picture. What is around it stays as it
+    /// is, except for the shadow.
+    pub(super) fn floating(
+        &self,
+        g: &Gfx,
+        card: Rect,
+        radius: f32,
+        down: f32,
+        part: f32,
+        draw: impl FnOnce(),
+    ) {
+        if part >= 0.995 {
+            return draw();
+        }
+        let (part, around) = (part.max(0.0), card.inset(-16.0));
+        let Ok(before) = g.snapshot(around) else { return };
+        draw();
+        let after = g.snapshot(card);
+        g.put_back(&before);
+        if let Ok((r, bitmap)) = after {
+            let r = Rect { y: r.y + down * (1.0 - part), ..r };
+            g.faint(r.inset(-16.0), part, || g.lift(r, radius));
+            g.faint_tile(&bitmap, r, radius, part);
+        }
+    }
+
+    /// How much of what lies on the picture is there while that flies to its place.
+    pub(super) fn flying_in(&self) -> Option<f32> {
+        let past = self.flow.past.as_ref().filter(|p| p.flight.is_some())?;
+        let away = self.browsing
+            || self.prefs.is_some()
+            || self.welcome.is_some()
+            || self.editor.is_some();
+        (!away).then(|| ease(past.t * 1.5))
+    }
+
     /// How much of a card is there, from the moment it is drawn for the first time.
     pub(super) fn opened(&self, card: Card) -> f32 {
         self.flow.motion.from(Key::Card(card), 0.0, 1.0, SMOOTH)
@@ -153,6 +189,13 @@ impl App {
         let k = if flight.way == Way::Leap { ease(t) } else { bounce(t) };
         let r = between_rects(flight.from, to, k);
         let radius = mix(radii[0], radii[1], ease(t)).max(0.1);
+        // In the gallery it was partly below the heading, or is going to be.
+        let whole = self.whole();
+        let seen = match flight.way {
+            Way::Out => between_rects(flight.seen, whole, ease(between(t, 0.0, 0.7))),
+            Way::Back => between_rects(whole, self.gallery_window(), ease(between(t, 0.3, 1.0))),
+            Way::Leap | Way::Edit => whole,
+        };
         // Its shadow goes along, and is as deep as where it is.
         let deep = match flight.way {
             Way::Back => 1.0 - between(t, 0.0, 0.7),
@@ -160,22 +203,24 @@ impl App {
             Way::Edit => 1.0,
             _ => between(t, 0.0, 0.7),
         };
-        if self.shades && deep > 0.0 {
-            let c = self.theme.shadow(self.edge_brightness());
-            g.shadow(r, SHADOW.min(r.w.min(r.h) * 0.6), Color { a: c.a * deep, ..c });
-        }
         let tile = self.tile(&flight.path).filter(|_| matches!(flight.way, Way::Out | Way::Back));
-        if let Some(thumb) = tile {
-            g.lift(r, radius);
-            g.faint_tile(thumb, r, radius, 1.0);
-        }
         // It is sharper as soon as it is there.
         let part = match flight.way {
             Way::Out => between(t, 0.0, 0.3),
             Way::Back => 1.0 - between(t, 0.5, 0.9),
             Way::Leap | Way::Edit => 1.0,
         };
-        self.picture_in(g, r, radius, part);
+        g.clipped(seen, 0.0, || {
+            if self.shades && deep > 0.0 {
+                let c = self.theme.shadow(self.edge_brightness());
+                g.shadow(r, SHADOW.min(r.w.min(r.h) * 0.6), Color { a: c.a * deep, ..c });
+            }
+            if let Some(thumb) = tile {
+                g.lift(r, radius);
+                g.faint_tile(thumb, r, radius, 1.0);
+            }
+            self.picture_in(g, r, radius, part);
+        });
     }
 
     /// Cards that are gone, on their way out.
@@ -222,12 +267,14 @@ impl App {
 
     /// How much of something is there that only shows itself when it is needed.
     pub(super) fn near(&self, id: Id, wanted: bool) -> f32 {
+        self.note_state(id, wanted);
         let to = if wanted { 1.0 } else { 0.0 };
         self.flow.motion.from(Key::Near(id), 0.0, to, SMOOTH).clamp(0.0, 1.0)
     }
 
     /// How far something is switched on.
     pub(super) fn on_part(&self, id: Id, on: bool) -> f32 {
+        self.note_state(id, on);
         self.flow.motion.follow(Key::On(id), if on { 1.0 } else { 0.0 }, QUICK).clamp(0.0, 1.0)
     }
 

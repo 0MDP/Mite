@@ -1,6 +1,6 @@
 [package]
 name = "mite"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 description = "A fast, native photo viewer for Windows 11 with a Mica interface"
@@ -52,6 +52,7 @@ windows = { version = "0.101", features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
     "Win32_System_Memory",
@@ -64,6 +65,7 @@ windows = { version = "0.101", features = [
     "Win32_System_Time",
     "Win32_System_WinRT_ML",
     "Win32_System_Variant",
+    "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
@@ -88,4 +90,5 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
-strip = true
+# Goes into a file of its own, which makes sense of the addresses in reports of crashes.
+debug = "line-tables-only"

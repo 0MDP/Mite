@@ -15,6 +15,7 @@ pub mod flow;
 mod info;
 mod installing;
 mod outside;
+pub mod parts;
 mod people;
 mod prefs;
 mod printing;
@@ -24,7 +25,7 @@ mod updating;
 mod waiting;
 mod welcome;
 
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -54,6 +55,7 @@ use crate::meaning::Pace;
 use crate::ocr::Spot;
 use crate::paint::Theme;
 use crate::people::Person;
+use crate::rescue::{self, Harm};
 use crate::search::Engine;
 use crate::seeker::Sight;
 use crate::seeker::{Scan, Senses};
@@ -866,6 +868,8 @@ pub struct App {
     opened: Option<Instant>,
     pictures: HashMap<PathBuf, Picture>,
     errors: HashMap<PathBuf, String>,
+    /// Videos no program could play, because a part of the file is missing.
+    harmed: HashMap<PathBuf, Harm>,
     pending: HashSet<Job>,
     thumbs: HashMap<PathBuf, Thumb>,
     /// Thumbnails that are still to be unpacked, and when that was done last.
@@ -970,6 +974,12 @@ pub struct App {
     onward: Vec<(Place, f32)>,
     /// Where to go on in the gallery that is about to be listed.
     resume: Option<f32>,
+    /// How far down one was in the tabs of this gallery that were left.
+    left_at: Vec<(Only, f32)>,
+    /// What the keyboard has got to, unless that is the picture or the gallery itself.
+    pub focus: Option<parts::What>,
+    /// What painting has told about the parts of the window.
+    drawn: RefCell<parts::Drawn>,
     /// There is a timeline beside the gallery.
     railed: bool,
     scan_on: Option<PathBuf>,
@@ -1148,6 +1158,7 @@ impl App {
             opened: None,
             pictures: HashMap::new(),
             errors: HashMap::new(),
+            harmed: HashMap::new(),
             pending: HashSet::new(),
             thumbs: HashMap::new(),
             arrived: VecDeque::new(),
@@ -1212,6 +1223,9 @@ impl App {
             trail: Vec::new(),
             onward: Vec::new(),
             resume: None,
+            left_at: Vec::new(),
+            focus: None,
+            drawn: RefCell::default(),
             railed: false,
             scan_on: settings.scan_on,
             spin: 0.0,
@@ -1863,6 +1877,7 @@ impl App {
             self.end_search();
             self.only = Only::Everything;
             self.ahead.clear();
+            self.left_at.clear();
         }
         if !kept {
             self.gallery = Gallery::new(place.clone());
@@ -2867,9 +2882,17 @@ impl App {
     fn video_failed(&mut self, path: PathBuf, reason: String) {
         self.video = None;
         self.pictures.remove(&path);
+        if let Some(harm) = rescue::harm(&path) {
+            self.harmed.insert(path.clone(), harm);
+        }
         self.errors.insert(path, reason);
         self.learn_basics();
         self.relayout();
+    }
+
+    /// What is wrong with the video on screen, if it is not just of an unknown kind.
+    pub fn harm(&self) -> Option<Harm> {
+        self.harmed.get(self.current.as_ref()?).copied()
     }
 
     /// Finds out what there is to say about a file without a picture.
@@ -4200,6 +4223,7 @@ impl App {
     pub fn on_mouse_down(&mut self, x: f32, y: f32) {
         self.forget_name();
         self.tip = None;
+        self.focus = None;
         self.dirty = true;
         let in_menu = self.menu.as_ref().is_some_and(|m| m.covers(x, y));
         if self.path.active && !in_menu && self.hit(x, y) == Some(Id::Path) {
@@ -5071,6 +5095,9 @@ impl App {
                     // One is there already.
                     self.gallery.selected = None;
                     return self.travel_to(0.0);
+                }
+                if self.browsing && self.gallery.place == Place::Home {
+                    return self.set_only(Only::Everything);
                 }
                 self.gallery.loaded &= everything;
                 self.only = Only::Everything;

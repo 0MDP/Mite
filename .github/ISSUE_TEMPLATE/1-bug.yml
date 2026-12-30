@@ -24,7 +24,7 @@ body:
     attributes:
       label: Version of Mite
       description: It is in the settings, under About.
-      placeholder: "0.1.0"
+      placeholder: "0.1.1"
     validations:
       required: true
   - type: dropdown
@@ -47,6 +47,12 @@ body:
       placeholder: Windows 11 25H2, 26200.1234
     validations:
       required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Report of a crash
+      description: Mite fills this in if it has crashed.
+      render: text
   - type: textarea
     id: more
     attributes:
