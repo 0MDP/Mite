@@ -10,15 +10,13 @@ param([string]$Target = '', [switch]$NoIcons)
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path $PSScriptRoot
-$version = [regex]::Match((Get-Content "$root\Cargo.toml" -Raw), '(?m)^version = "(.+?)"').Groups[1].Value
 $arch = if ($Target -like 'aarch64*') { 'arm64' } else { 'x64' }
 $built = if ($Target) { "$root\target\$Target\release" } else { "$root\target\release" }
 $dist = "$root\target\dist"
-$name = "$dist\Mite-$version-$arch"
 New-Item -ItemType Directory -Force $dist | Out-Null
 
 # The tool runs here, whatever the program is built for.
-cargo run --quiet --manifest-path "$root\Cargo.toml" --example pack -- "$built\mite.exe" $(if ($NoIcons) { '-' } else { "$built\mite.icons" }) "$name-setup.exe"
+cargo run --quiet --manifest-path "$root\Cargo.toml" --example pack -- "$built\mite.exe" $(if ($NoIcons) { '-' } else { "$built\mite.icons" }) "$dist\Mite-setup-$arch.exe"
 if ($LASTEXITCODE) { throw 'The setup file could not be packed.' }
 
 $folder = "$dist\Mite-portable-$arch"

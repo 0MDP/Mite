@@ -4401,7 +4401,7 @@ fn a_newer_version_is_offered() {
     use crate::fetch::Progress;
     let folder = Folder::new("update");
     let source = Source {
-        name: "Mite-0.2.0-x64-setup.exe".to_owned(),
+        name: "Mite-setup-x64.exe".to_owned(),
         bytes: 5_600_000,
         sha256: String::new(),
         mirrors: Vec::new(),

@@ -5,10 +5,10 @@
     <parameter name="version" required="true" />
   </parameters>
   <zip-file>
-    <pe-file path="Mite-${version}-x64-setup.exe" product-name="Mite" product-version="${version}">
+    <pe-file path="Mite-setup-x64.exe" product-name="Mite" product-version="${version}">
       <authenticode-sign />
     </pe-file>
-    <pe-file path="Mite-${version}-arm64-setup.exe" product-name="Mite" product-version="${version}">
+    <pe-file path="Mite-setup-arm64.exe" product-name="Mite" product-version="${version}">
       <authenticode-sign />
     </pe-file>
   </zip-file>

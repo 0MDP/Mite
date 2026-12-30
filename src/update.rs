@@ -74,7 +74,7 @@ fn newer(answer: &str, own: &str) -> Option<Option<Found>> {
     }
     let version = tag.trim_start_matches('v').to_owned();
     let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
-    let name = format!("Mite-{version}-{arch}-setup.exe");
+    let name = format!("Mite-setup-{arch}.exe");
     for file in &answer.GetNamedArray(&HSTRING::from("assets")).ok()? {
         let file = file.GetObject().ok()?;
         let text =
@@ -135,7 +135,7 @@ mod tests {
     #[test]
     fn only_newer_versions_are_found() {
         let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
-        let file = format!("Mite-0.10.0-{arch}-setup.exe");
+        let file = format!("Mite-setup-{arch}.exe");
         let there = answer("v0.10.0", &file);
         let found = newer(&there, "0.9.1").unwrap().unwrap();
         assert_eq!((found.version.as_str(), found.file.bytes), ("0.10.0", 5_600_000));

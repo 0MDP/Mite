@@ -88,7 +88,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: unsigned-installers
-          path: target/dist/*-setup.exe
+          path: target/dist/Mite-setup-*.exe
           if-no-files-found: error
       - if: env.SIGNED == 'true'
         uses: signpath/github-action-submit-signing-request@v3
@@ -104,13 +104,13 @@ jobs:
           wait-for-completion-timeout-in-seconds: 7200
           output-artifact-directory: target/dist
 
-      # The README links to releases/latest/download, so those names stay the same in every
-      # release. Mite looks for its updates under the names with the version, and RustYard
-      # must find only one setup file for each processor that matches Mite-*-setup.exe.
+      # The README links to releases/latest/download, so the names stay the same in every
+      # release. Only Mite 0.1.0 looks for its updates under names with the version: these
+      # copies can go once hardly anybody has it any more.
       - working-directory: target/dist
         run: |
           foreach ($arch in 'x64', 'arm64') {
-              Copy-Item "Mite-${{ steps.about.outputs.version }}-$arch-setup.exe" "Mite-setup-$arch.exe"
+              Copy-Item "Mite-setup-$arch.exe" "Mite-${{ steps.about.outputs.version }}-$arch-setup.exe"
           }
 
       # Of the files as they are now.
